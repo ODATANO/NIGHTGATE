@@ -195,13 +195,21 @@ export function isSubmitTransportFailure(err: unknown): boolean {
     return classifySubmitFailure(err).code === 'transport';
 }
 
+/** Longest pause between two lookups of one transaction. */
+const POLL_MAX_MS = 30_000;
+
+/** The pause after `previous`: doubled, at most `POLL_MAX_MS`. */
+export function nextPollDelay(previous: number): number {
+    return Math.min(previous * 2, POLL_MAX_MS);
+}
+
 export async function waitLandedOnIndexer(entry: FacadeEntry, identifier: string, windowMs: number) {
     const deadline = Date.now() + windowMs;
-    for (; ;) {
+    for (let pause = 5_000; ; pause = nextPollDelay(pause)) {
         const found = await indexerBlockOfIdentifier(entry.indexerHttpUrl, identifier);
         if (found) return found;
         if (Date.now() >= deadline) return null;
-        await sleep(Math.min(5_000, Math.max(0, deadline - Date.now())));
+        await sleep(Math.min(pause, Math.max(0, deadline - Date.now())));
     }
 }
 
@@ -384,12 +392,26 @@ interface TxBlockAnswer {
 }
 const TX_BLOCK_QUERY = 'query($offset: TransactionOffset!) { transactions(offset: $offset) { block { height } ... on RegularTransaction { transactionResult { status segments { id success } } } } }';
 
-export async function indexerBlockOfIdentifier(indexerHttpUrl: string, identifier: string): Promise<{ height: string; status: string | null; failedSegments: number[] } | null> {
+export async function indexerBlockOfIdentifier(indexerHttpUrl: string, identifier: string): Promise<TxBlock | null> {
     try { return await readTxBlock(indexerHttpUrl, identifier); } catch { return null; }
 }
 
+type TxBlock = { height: string; status: string | null; failedSegments: number[] };
+// An aborted lookup may still run in the indexer, so callers that ask for the same tx share one request.
+const txBlockLookups = new Map<string, Promise<TxBlock | null>>();
+
 /** Like `indexerBlockOfIdentifier`, but throws when the indexer gave no answer. Null then means the indexer does not have the tx. */
-async function readTxBlock(indexerHttpUrl: string, identifier: string): Promise<{ height: string; status: string | null; failedSegments: number[] } | null> {
+function readTxBlock(indexerHttpUrl: string, identifier: string): Promise<TxBlock | null> {
+    const key = `${indexerHttpUrl}
+${identifier}`;
+    const running = txBlockLookups.get(key);
+    if (running) return running;
+    const lookup = queryTxBlock(indexerHttpUrl, identifier).finally(() => txBlockLookups.delete(key));
+    txBlockLookups.set(key, lookup);
+    return lookup;
+}
+
+async function queryTxBlock(indexerHttpUrl: string, identifier: string): Promise<TxBlock | null> {
     const data = await indexerQuery<TxBlockAnswer | null>(indexerHttpUrl, TX_BLOCK_QUERY, { variables: { offset: { identifier } } });
     const t = data?.transactions?.[0];
     const h = t?.block?.height;
@@ -463,14 +485,14 @@ export async function waitIndexerVisible(indexerHttpUrl: string, identifier: str
     const windowMs = configMs('NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS');
     if (windowMs === 0) return;
     const t0 = Date.now();
-    while (Date.now() - t0 < windowMs) {
+    for (let pause = 1_500; Date.now() - t0 < windowMs; pause = nextPollDelay(pause)) {
         const found = await indexerBlockOfIdentifier(indexerHttpUrl, identifier);
         if (found) {
             log('debug', `${site}: indexer has the transaction in block ${found.height} (${found.status ?? 'status n/a'}) after ${Date.now() - t0}ms`);
             assertApplied(found, identifier);
             return;
         }
-        await sleep(1500);
+        await sleep(Math.min(pause, Math.max(0, windowMs - (Date.now() - t0))));
     }
     log('warn', `${site}: transaction in block but not visible on the indexer after ${windowMs}ms; reporting landed anyway`);
 }

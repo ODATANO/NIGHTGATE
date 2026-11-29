@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.47.9 - 2026-11-29
+
+### Fixes
+
+- The worker asks the indexer about a sent transaction with one request at
+  a time. Callers that ask about the same transaction share it. A request
+  that timed out on our side can still run in the indexer, so the old
+  polling stacked slow queries until the indexer ran out of connections.
+- The pause between two lookups doubles, from 5 s while a send waits for
+  its block and 1.5 s after it, up to 30 s.
+
+No schema change. `@odatano/nightgate-tx` unchanged.
+
 ## 0.47.8 - 2026-11-28
 
 ### Fixes
