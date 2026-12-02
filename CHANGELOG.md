@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.47.10 - 2026-12-02
+
+### Changes
+
+- `@odatano/contract-kit` and the contract packages are pinned at 0.3.0. The
+  compiled contracts and their digests are unchanged, so nothing is redeployed.
+- Each contract package names the SHA-256 of its compiler manifest as
+  `manifestHash` in `contract.json`. `connectContract` takes it as
+  `expectedManifestHash`.
+
+No schema change. `@odatano/nightgate-tx` 0.26.2 ships with it.
+
 ## 0.47.9 - 2026-11-29
 
 ### Fixes

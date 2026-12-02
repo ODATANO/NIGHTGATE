@@ -43,7 +43,7 @@ const tx = await counter.call({ circuitId: 'increment' });
 | `proving` | no | `'server'` (default), `'wallet'` or `'auto'` |
 | `proofServerUrl` | no | a proof server for `'server'` and `'auto'`. Default: the one the wallet reports |
 | `ttlMinutes` | no | default 30. The transaction expires after it |
-| `expectedManifestHash` | no | SHA-256 of the compiler manifest under `/zk-config/<contract>`. Proving files from another build are refused |
+| `expectedManifestHash` | no | SHA-256 of the build's `compiler/contract-manifest.json` as 64 hex. A contract package names it as `manifestHash` in its `contract.json`. Proving files from another build are refused |
 | `fetchFn`, `webSocket` | no | replacements for `fetch` and `WebSocket` outside a browser |
 
 The returned object has `contractAddress`, `networkId`, `provingModality` and
