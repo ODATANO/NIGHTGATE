@@ -8,7 +8,8 @@ import { walletSessionViewingKeyBinding } from '../utils/envelope-bindings';
 import { deriveAccountId, deriveStoragePassword } from './wallet-material-factory';
 import { resolveAccountDek, privateStatePasswordFromDek } from './account-keys';
 import { decryptWithPassword } from '../utils/storage-encryption';
-import { buildSigningKeyExport, readStoredSigningKey, SigningKeyExport } from '../midnight/CapDbPrivateStateProvider';
+import type { SigningKeyExport } from '@midnightntwrk/midnight-js-types';
+import { buildSigningKeyExport, readStoredSigningKey } from '../utils/export-file';
 import type { DbRunner } from '../utils/db-types';
 import { NightgateError, SessionNotFoundError } from '../utils/errors';
 

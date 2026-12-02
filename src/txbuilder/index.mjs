@@ -16,7 +16,8 @@ import {
 import * as compactRuntime from '@midnight-ntwrk/compact-runtime';
 
 const require = createRequire(import.meta.url);
-const { assertSeedHex, HEX64_ANY_CASE_RE } = require('../../srv/utils/hex-patterns.js');
+const { assertSeedHex, bareHex, HEX64_ANY_CASE_RE } = require('../../srv/utils/hex-patterns.js');
+const { openSigningKeyExport } = require('../../srv/utils/export-file.js');
 const { isLedger8Runtime } = require('../../srv/utils/runtime-version.js');
 const { fetchBody } = require('../../srv/utils/fetch-body.js');
 
@@ -344,6 +345,21 @@ export async function computeRecordKey(attesterId, payloadHash) {
     }
     const kit = await import('@odatano/contract-kit');
     return kit.computeRecordKey(attesterId, payloadHash);
+}
+
+/** Opens an exported contract signing key with its password. The key never leaves this process. */
+export async function openContractSigningKey(exported, password) {
+    const keys = await openSigningKeyExport(exported, password);
+    const addresses = Object.keys(keys);
+    const wanted = exported.contractAddress == null ? undefined : bareHex(exported.contractAddress);
+    const address = wanted === undefined ? addresses[0] : addresses.find((a) => bareHex(a) === wanted);
+    if (wanted === undefined && addresses.length > 1) {
+        throw new Error(`the file holds ${addresses.length} signing keys, pass contractAddress to choose one`);
+    }
+    if (address === undefined) {
+        throw new Error(wanted === undefined ? 'the file holds no signing key' : `the file holds no signing key for contract ${wanted}`);
+    }
+    return { contractAddress: bareHex(address), signingKey: keys[address] };
 }
 
 /** Derives the attester id, attestation secret and addresses of a seed, as `createTxBuilder` does, without a network. */

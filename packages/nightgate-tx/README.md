@@ -95,7 +95,7 @@ The reference is [`docs/txbuilder.md`](https://github.com/ODATANO/NIGHTGATE/blob
 - [Unshielded transfers](https://github.com/ODATANO/NIGHTGATE/blob/main/docs/txbuilder.md#unshielded-transfers): `createUnshieldedWallet` pays NIGHT to an address, a sponsor pays the fee.
 - [Token factory](https://github.com/ODATANO/NIGHTGATE/blob/main/docs/txbuilder.md#token-factory): mint named tokens from your own seed.
 - [Holder registry](https://github.com/ODATANO/NIGHTGATE/blob/main/docs/txbuilder.md#holder-registry): register a token holding with `holderClaimKey`.
-- Your own contract: `createTxBuilder({ package: '@odatano/contract-<name>' })` or `{ contractClass, zkConfigDir }`. `buildDeploySponsorable()` builds a sponsored deploy. `buildMaintenanceSponsorable({ update })` a sponsored maintenance update of it.
+- Your own contract: `createTxBuilder({ package: '@odatano/contract-<name>' })` or `{ contractClass, zkConfigDir }`. `buildDeploySponsorable()` builds a sponsored deploy. `buildMaintenanceSponsorable({ update })` a sponsored maintenance update of it. [`openContractSigningKey`](https://github.com/ODATANO/NIGHTGATE/blob/main/docs/txbuilder.md#exported-signing-keys) opens a maintenance key the server exported.
 - [Contracts deployed before ledger 9](https://github.com/ODATANO/NIGHTGATE/blob/main/docs/txbuilder.md#contracts-deployed-before-ledger-9): build with the contract package tagged `ledger8`.
 - `ng.waitForReceipt({ jobId, sessionId })` waits for the receipt of a sponsored transfer or swap.
 - [Self-funded submission](https://github.com/ODATANO/NIGHTGATE/blob/main/docs/txbuilder.md#self-funded-submission): pay your own dust and submit to the node. Runnable: [`example/self-funded.mjs`](./example/self-funded.mjs).

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.47.11 - 2026-12-02
+
+### Changes
+
+- `openContractSigningKey(exported, password)` in
+  `@odatano/nightgate-tx/txbuilder` opens the answer of
+  `exportContractSigningKey` on the caller's machine and returns
+  `{ contractAddress, signingKey }` for a maintenance update. It also reads a
+  file that holds the key as hex text.
+- The type `ContractSigningKey` is the ledger's `SigningKey`.
+
+No schema change. `@odatano/nightgate-tx` 0.27.0 ships with it.
+
 ## 0.47.10 - 2026-12-02
 
 ### Changes

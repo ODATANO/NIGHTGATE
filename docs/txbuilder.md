@@ -264,6 +264,29 @@ await connect(api).sponsorUnbound({ unboundTxB64 });
 - One update per transaction. Byte ceiling: `NIGHTGATE_SPONSOR_MAX_MAINTENANCE_BYTES`, default 40960.
 - `update` must come from the copy of `@midnightntwrk/ledger-v9` this package uses. `npm ls @midnightntwrk/ledger-v9` shows one.
 
+## Exported signing keys
+
+A contract deployed through the server has its maintenance key in the server's
+database. The admin action `exportContractSigningKey` hands it out sealed under
+a password, see [Contract signing keys](operations.md#contract-signing-keys).
+`openContractSigningKey(exported, password)` opens that answer on your machine
+and returns `{ contractAddress, signingKey }`.
+
+```js
+import { readFile } from 'node:fs/promises';
+import { openContractSigningKey } from '@odatano/nightgate-tx/txbuilder';
+
+const exported = JSON.parse(await readFile('vault-key.json', 'utf8'));
+const { contractAddress, signingKey } = await openContractSigningKey(exported, password);
+```
+
+- `signingKey` is the ledger's `{ tag, value }`. It signs a maintenance update as in the example above.
+- `exported` is the action's answer as it is. A signing key export of midnight-js opens too.
+- A file with several keys needs `contractAddress` on `exported`.
+- A file that holds the key as hex text opens as a Schnorr key.
+- A wrong password or a damaged file throws `Failed to decrypt export`.
+- The key and the password stay in this process.
+
 ## Proving files
 
 `ensureZkAssets({ zkConfigBaseUrl, cacheDir, circuits? })` or

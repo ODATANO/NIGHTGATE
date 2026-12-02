@@ -1,7 +1,7 @@
 // Types for `@odatano/nightgate-tx/txbuilder`. It builds a transaction on your machine,
 // with your own key, for a NIGHTGATE server to pay the fee and submit.
 import type { ConnectOptions, NightgateClient } from '../sdk/client';
-import type { ContractDeploy, MaintenanceUpdate } from '@midnightntwrk/ledger-v9';
+import type { ContractDeploy, MaintenanceUpdate, SigningKey } from '@midnightntwrk/ledger-v9';
 
 /** A started shielded wallet of the SDK, as a swap wallet hands it out and a builder takes it. */
 export interface ShieldedWalletInstance {
@@ -341,8 +341,17 @@ export interface TxBuilder {
     close(): Promise<void>;
 }
 
-/** A signing key of the ledger: its kind and the key as hex. */
-export interface ContractSigningKey { tag: string; value: string }
+/** A signing key of the ledger: its kind and the key as hex. It goes into the ledger's `signData` as it is. */
+export type ContractSigningKey = SigningKey;
+
+/** An exported contract signing key: the answer of the server's `exportContractSigningKey`, or a signing key export of midnight-js. */
+export interface ContractSigningKeyExport {
+    format: string;
+    encryptedPayload: string;
+    salt: string;
+    /** The contract whose key is wanted. Needed when the file holds several keys. */
+    contractAddress?: string;
+}
 
 export interface BuildDeploySponsorableInput {
     /** The contract's private state before the constructor; default `{}`. Stays in this process. */
@@ -545,6 +554,8 @@ export declare function createTxBuilder(opts: CreateTxBuilderInput): Promise<TxB
 export declare function deriveIdentity(opts: DeriveIdentityInput): Promise<Identity>;
 /** The key under which the vault stores an attester's attestation of a payload, as hex. Both arguments are 64 hex characters. */
 export declare function computeRecordKey(attesterId: string, payloadHash: string): Promise<string>;
+/** Opens an exported contract signing key with its password, in this process. A wrong password or a damaged file throws. */
+export declare function openContractSigningKey(exported: ContractSigningKeyExport, password: string): Promise<{ contractAddress: string; signingKey: ContractSigningKey }>;
 /** Derives the night, zswap and dust seeds from a BIP39 seed. These are secret keys. */
 export declare function deriveRoleSeeds(seedHex: string, accountIndex?: number): Promise<{ night: Uint8Array; zswap: Uint8Array; dust: Uint8Array }>;
 

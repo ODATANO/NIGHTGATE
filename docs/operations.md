@@ -324,7 +324,9 @@ POST /odata/v4/midnight-admin/exportContractSigningKey
 { "sessionId": "<deploying session>", "contractAddress": "<address>", "password": "<16+ characters>" }
 ```
 
-The result is an envelope sealed under the password, in the shape midnight-js writes: its `importSigningKeys` takes it, and the key inside is `{ tag, value }`. NIGHTGATE has no action that imports it.
+The result is an envelope sealed under the password, in the shape midnight-js writes: its `importSigningKeys` takes it, and the key inside is `{ tag, value }`. Save the answer as JSON.
+
+`openContractSigningKey` of `@odatano/nightgate-tx/txbuilder` opens it for a maintenance update, see [Exported signing keys](txbuilder.md#exported-signing-keys). The server has no action that takes a key back. It never signs a maintenance update, so it needs none.
 
 ## Database resets
 

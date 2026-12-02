@@ -5,6 +5,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, rm, readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { buildSigningKeyExport } from '../../srv/utils/export-file';
 
 // The wallet's sealed handles are replaced by plain records, so a test sees what went in and what came out.
 vi.mock('../../src/txbuilder/wallet-tx.mjs', () => ({
@@ -649,12 +650,52 @@ describe('txbuilder: computeRecordKey', () => {
         expect(await computeRecordKey(PAYLOAD, ATTESTER)).not.toBe(key);
     });
 
-    it('refuses a value that is not 32 bytes of hex, also one the kit would pad', async () => {
+    it('refuses a value that is not 32 bytes of hex, also one with a 0x prefix', async () => {
         const { computeRecordKey } = await importTxBuilder();
         for (const bad of ['11'.repeat(31), '11'.repeat(33), '0x' + ATTESTER, 'zz'.repeat(32), undefined, 42]) {
             await expect(computeRecordKey(bad, PAYLOAD)).rejects.toThrow('attesterId must be 64 hex chars (32 bytes)');
             await expect(computeRecordKey(ATTESTER, bad)).rejects.toThrow('payloadHash must be 64 hex chars (32 bytes)');
         }
+    });
+});
+
+describe('txbuilder: openContractSigningKey', () => {
+    const PASSWORD = 'export-pass-of-sufficient-length';
+    const ADDRESS = 'ab'.repeat(32);
+    const OTHER = 'cd'.repeat(32);
+    const KEY = { tag: 'schnorr' as const, value: '11'.repeat(32) };
+    const OTHER_KEY = { tag: 'ecdsa' as const, value: '22'.repeat(32) };
+
+    it('returns the key of a file as the server exports it', async () => {
+        const { openContractSigningKey } = await importTxBuilder();
+        const answer = { ...buildSigningKeyExport({ [ADDRESS]: KEY }, PASSWORD), contractAddress: `0x${ADDRESS.toUpperCase()}`, accountId: 'account' };
+        expect(await openContractSigningKey(answer, PASSWORD)).toEqual({ contractAddress: ADDRESS, signingKey: KEY });
+        const { contractAddress: _unused, ...withoutAddress } = answer;
+        expect(await openContractSigningKey(withoutAddress, PASSWORD)).toEqual({ contractAddress: ADDRESS, signingKey: KEY });
+    });
+
+    it('reads a file of an older version, whose key is hex text', async () => {
+        const { openContractSigningKey } = await importTxBuilder();
+        const older = buildSigningKeyExport({ [ADDRESS]: KEY.value as never }, PASSWORD);
+        expect(await openContractSigningKey(older, PASSWORD)).toEqual({ contractAddress: ADDRESS, signingKey: { tag: 'schnorr', value: KEY.value } });
+    });
+
+    it('needs the contract address when the file holds several keys', async () => {
+        const { openContractSigningKey } = await importTxBuilder();
+        const several = buildSigningKeyExport({ [ADDRESS]: KEY, [OTHER]: OTHER_KEY }, PASSWORD);
+        await expect(openContractSigningKey(several, PASSWORD)).rejects.toThrow('the file holds 2 signing keys, pass contractAddress to choose one');
+        expect(await openContractSigningKey({ ...several, contractAddress: OTHER }, PASSWORD)).toEqual({ contractAddress: OTHER, signingKey: OTHER_KEY });
+        await expect(openContractSigningKey({ ...several, contractAddress: 'ef'.repeat(32) }, PASSWORD))
+            .rejects.toThrow(`the file holds no signing key for contract ${'ef'.repeat(32)}`);
+    });
+
+    it('refuses a wrong password, a file of another kind and a file without keys', async () => {
+        const { openContractSigningKey } = await importTxBuilder();
+        const file = buildSigningKeyExport({ [ADDRESS]: KEY }, PASSWORD);
+        await expect(openContractSigningKey(file, `${PASSWORD}x`)).rejects.toMatchObject({ code: 'PRIVATE_STATE_EXPORT_UNREADABLE', message: 'Failed to decrypt export' });
+        await expect(openContractSigningKey({ ...file, format: 'midnight-private-state-export' }, PASSWORD)).rejects.toThrow('Unrecognized export format');
+        await expect(openContractSigningKey(undefined, PASSWORD)).rejects.toThrow('Unrecognized export format');
+        await expect(openContractSigningKey(buildSigningKeyExport({}, PASSWORD), PASSWORD)).rejects.toThrow('the file holds no signing key');
     });
 });
 

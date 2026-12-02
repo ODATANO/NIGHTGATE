@@ -9,13 +9,8 @@
 
 import crypto from 'node:crypto';
 import { decryptWithPassword, StorageEncryption } from '../../srv/utils/storage-encryption';
-import {
-    CapDbPrivateStateProvider,
-    privateStateStableSalt,
-    ExportDecryptionError,
-    InvalidExportFormatError,
-    ImportConflictError
-} from '../../srv/midnight/CapDbPrivateStateProvider';
+import { CapDbPrivateStateProvider, privateStateStableSalt, ImportConflictError } from '../../srv/midnight/CapDbPrivateStateProvider';
+import { ExportDecryptionError, InvalidExportFormatError } from '../../srv/utils/export-file';
 import { HEX64_ANY_CASE_RE } from '../../srv/utils/hex-patterns';
 
 // ---- In-memory fake CAP DB --------------------------------------------------

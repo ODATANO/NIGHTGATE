@@ -62,6 +62,11 @@ const FILES = [
     { path: 'srv/utils/runtime-version.d.ts', buildOutput: true },
     { path: 'srv/utils/fetch-body.js', buildOutput: true },
     { path: 'srv/utils/fetch-body.d.ts', buildOutput: true },
+    // the signing key file and its encryption, for openContractSigningKey
+    { path: 'srv/utils/export-file.js', buildOutput: true },
+    { path: 'srv/utils/export-file.d.ts', buildOutput: true },
+    { path: 'srv/utils/storage-encryption.js', buildOutput: true },
+    { path: 'srv/utils/storage-encryption.d.ts', buildOutput: true },
     // offer files and addresses (bech32m); @scure/base only
     { path: 'srv/utils/bech32m.js', buildOutput: true },
     { path: 'srv/utils/bech32m.d.ts', buildOutput: true },

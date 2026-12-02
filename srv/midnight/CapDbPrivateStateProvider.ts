@@ -7,12 +7,11 @@ import type { SuperJSON } from 'superjson';
 import { NightgateError } from '../utils/errors';
 import cds from '@sap/cds';
 const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
+import { StorageEncryption, extractEncryptedComponents } from '../utils/storage-encryption';
 import {
-    StorageEncryption,
-    decryptWithPassword,
-    extractEncryptedComponents,
-    SALT_LENGTH
-} from '../utils/storage-encryption';
+    PRIVATE_STATE_EXPORT, MAX_EXPORT_SIGNING_KEYS, InvalidExportFormatError, buildSigningKeyExport, openExport, openSigningKeyExport,
+    readStoredSigningKey, sealExport, validateExportPassword, type SigningKey
+} from '../utils/export-file';
 import { DEK_SCHEME } from '../submission/account-keys';
 import { PrivateStates, ContractSigningKeys, type PrivateState, type ContractSigningKey } from '#cds-models/midnight';
 import type { DbRunner } from '../utils/db-types';
@@ -22,38 +21,9 @@ import type {
     ImportSigningKeysOptions, ImportSigningKeysResult, PrivateStateExport, PrivateStateId, PrivateStateProvider, SigningKeyExport
 } from '@midnightntwrk/midnight-js-types';
 
-export type { SigningKeyExport };
-
 const MAX_EXPORT_STATES = 10_000;
-const MAX_EXPORT_SIGNING_KEYS = 10_000;
-const PRIVATE_STATE_EXPORT_FORMAT = 'midnight-private-state-export';
-const SIGNING_KEY_EXPORT_FORMAT = 'midnight-signing-key-export';
-const CURRENT_EXPORT_VERSION = 1;
-const SUPPORTED_EXPORT_VERSIONS = [1];
 
 type ContractAddress = string;
-type SigningKey = Parameters<PrivateStateProvider['setSigningKey']>[1];
-
-const LEGACY_SIGNING_KEY = /^[0-9a-fA-F]{64}$/;
-
-/** `value` as a signing key, or undefined when it is none. */
-function asSigningKey(value: unknown): SigningKey | undefined {
-    const key = value as Partial<SigningKey> | null | undefined;
-    if (key && typeof key === 'object' && (key.tag === 'schnorr' || key.tag === 'ecdsa') && typeof key.value === 'string' && LEGACY_SIGNING_KEY.test(key.value)) {
-        return { tag: key.tag, value: key.value };
-    }
-    return undefined;
-}
-
-/** A stored signing key is JSON text of `{ tag, value }`. An older row holds a bare hex Schnorr key. */
-export function readStoredSigningKey(stored: string, contractAddress: string): SigningKey {
-    if (LEGACY_SIGNING_KEY.test(stored)) return { tag: 'schnorr', value: stored };
-    let parsed: unknown;
-    try { parsed = JSON.parse(stored); } catch { parsed = undefined; }
-    const key = asSigningKey(parsed);
-    if (key) return key;
-    throw new Error(`The signing key stored for contract '${contractAddress}' is not a valid signing key`);
-}
 
 let codec: Promise<SuperJSON> | undefined;
 
@@ -82,14 +52,6 @@ async function decodeState(stored: string): Promise<unknown> {
     return stored.startsWith(STATE_PREFIX) ? (await stateCodec()).parse(stored.slice(STATE_PREFIX.length)) : JSON.parse(stored);
 }
 
-// Errors (names match SDK convention)
-
-export class ExportDecryptionError extends NightgateError {
-    constructor() { super('PRIVATE_STATE_EXPORT_UNREADABLE', 'Failed to decrypt export'); }
-}
-export class InvalidExportFormatError extends NightgateError {
-    constructor(msg: string) { super('PRIVATE_STATE_EXPORT_INVALID', msg); }
-}
 export class ImportConflictError extends NightgateError {
     constructor(conflictCount: number) {
         super('PRIVATE_STATE_IMPORT_CONFLICT', `Import aborted: ${conflictCount} conflict(s) detected and conflictStrategy is 'error'`);
@@ -295,49 +257,16 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
             states[r.privateStateId] = serializer.stringify(await decodeState(stored));
         }
 
-        const payload = { version: CURRENT_EXPORT_VERSION, exportedAt: new Date().toISOString(), stateCount: rows.length, states };
-        return sealExport(PRIVATE_STATE_EXPORT_FORMAT, payload, options?.password ?? await this.getStoragePassword());
+        return sealExport(PRIVATE_STATE_EXPORT, states, options?.password ?? await this.getStoragePassword());
     }
 
     private async importPrivateStates(contractAddress: ContractAddress, exportData: PrivateStateExport, options?: ImportPrivateStatesOptions): Promise<ImportPrivateStatesResult> {
         const conflictStrategy = options?.conflictStrategy ?? 'error';
         const maxStates = options?.maxStates ?? MAX_EXPORT_STATES;
 
-        if (exportData.format !== PRIVATE_STATE_EXPORT_FORMAT) {
-            throw new InvalidExportFormatError('Unrecognized export format');
-        }
-        if (!exportData.encryptedPayload || !exportData.salt) {
-            throw new InvalidExportFormatError('Missing required fields');
-        }
-        validateSaltHex(exportData.salt);
         if (options?.password !== undefined) validateExportPassword(options.password);
-
-        const importPassword = options?.password ?? await this.getStoragePassword();
-
-        let payload: { version: number; exportedAt?: unknown; stateCount: number; states: Record<string, unknown> };
-        try {
-            const decryptedJson = decryptWithPassword(exportData.encryptedPayload, importPassword);
-            payload = JSON.parse(decryptedJson);
-        } catch {
-            throw new ExportDecryptionError();
-        }
-
-        if (!payload.states ||
-            typeof payload.states !== 'object' ||
-            typeof payload.version !== 'number' ||
-            typeof payload.stateCount !== 'number') {
-            throw new ExportDecryptionError();
-        }
-        if (!SUPPORTED_EXPORT_VERSIONS.includes(payload.version)) {
-            throw new InvalidExportFormatError(`Export version ${payload.version} is not supported. Supported versions: ${SUPPORTED_EXPORT_VERSIONS.join(', ')}`);
-        }
-        const stateIds = Object.keys(payload.states);
-        if (stateIds.length !== payload.stateCount) {
-            throw new ExportDecryptionError();
-        }
-        if (stateIds.length > maxStates) {
-            throw new InvalidExportFormatError(`Too many states in export (${stateIds.length}). Maximum allowed: ${maxStates}`);
-        }
+        const { payload, entries: states } = await openExport(PRIVATE_STATE_EXPORT, exportData, options?.password ?? await this.getStoragePassword(), maxStates);
+        const stateIds = Object.keys(states);
 
         if (conflictStrategy === 'error') {
             let conflictCount = 0;
@@ -353,7 +282,7 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
         const serialized = typeof payload.exportedAt === 'string';
         const incoming = new Map<string, unknown>();
         for (const id of stateIds) {
-            const value = payload.states[id];
+            const value = states[id];
             try {
                 incoming.set(id, serialized ? serializer.parse(String(value)) : value);
             } catch {
@@ -397,48 +326,9 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
         const conflictStrategy = options?.conflictStrategy ?? 'error';
         const maxKeys = options?.maxKeys ?? MAX_EXPORT_SIGNING_KEYS;
 
-        if (exportData.format !== SIGNING_KEY_EXPORT_FORMAT) {
-            throw new InvalidExportFormatError('Unrecognized export format');
-        }
-        if (!exportData.encryptedPayload || !exportData.salt) {
-            throw new InvalidExportFormatError('Missing required fields');
-        }
-        validateSaltHex(exportData.salt);
         if (options?.password !== undefined) validateExportPassword(options.password);
-
-        const importPassword = options?.password ?? await this.getStoragePassword();
-
-        let payload: { version: number; keyCount: number; keys: Record<string, unknown> };
-        try {
-            const decryptedJson = decryptWithPassword(exportData.encryptedPayload, importPassword);
-            payload = JSON.parse(decryptedJson);
-        } catch {
-            throw new ExportDecryptionError();
-        }
-        if (!payload.keys ||
-            typeof payload.keys !== 'object' ||
-            typeof payload.version !== 'number' ||
-            typeof payload.keyCount !== 'number') {
-            throw new ExportDecryptionError();
-        }
-        if (!SUPPORTED_EXPORT_VERSIONS.includes(payload.version)) {
-            throw new InvalidExportFormatError(`Export version ${payload.version} is not supported. Supported versions: ${SUPPORTED_EXPORT_VERSIONS.join(', ')}`);
-        }
-        const addresses = Object.keys(payload.keys);
-        if (addresses.length !== payload.keyCount) throw new ExportDecryptionError();
-        if (addresses.length > maxKeys) {
-            throw new InvalidExportFormatError(`Too many keys in export (${addresses.length}). Maximum allowed: ${maxKeys}`);
-        }
-
-        // A key from midnight-js is `{ tag, value }`. An export of an older version of this store holds the stored text.
-        const incoming = new Map<string, SigningKey>();
-        for (const a of addresses) {
-            const value = payload.keys[a];
-            let key: SigningKey | undefined;
-            try { key = typeof value === 'string' ? readStoredSigningKey(value, a) : asSigningKey(value); } catch { key = undefined; }
-            if (!key) throw new InvalidExportFormatError('Invalid signing key value');
-            incoming.set(a, key);
-        }
+        const incoming = await openSigningKeyExport(exportData, options?.password ?? await this.getStoragePassword(), maxKeys);
+        const addresses = Object.keys(incoming);
 
         if (conflictStrategy === 'error') {
             let conflictCount = 0;
@@ -454,7 +344,7 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
             const existing = await this.getSigningKey(a);
             const isConflict = existing !== null;
             if (isConflict && conflictStrategy === 'skip') { skipped++; continue; }
-            const ciphertext = enc.encrypt(JSON.stringify(incoming.get(a)));
+            const ciphertext = enc.encrypt(JSON.stringify(incoming[a]));
             await this.upsertSigningKey(a, ciphertext);
             if (isConflict) overwritten++; else imported++;
         }
@@ -536,34 +426,5 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
                 ciphertext, keyScheme: DEK_SCHEME, createdAt: now, updatedAt: now
             }));
         }
-    }
-}
-
-function validateExportPassword(password: string): void {
-    if (typeof password !== 'string' || password.length < 16) {
-        throw new Error('Export password must be at least 16 characters');
-    }
-}
-
-/** Encrypts an export payload with `password` and wipes the derived key afterwards. */
-function sealExport<F extends string>(format: F, payload: object, password: string): { format: F; encryptedPayload: string; salt: string } {
-    validateExportPassword(password);
-    const exporter = new StorageEncryption(password);
-    try {
-        return { format, encryptedPayload: exporter.encrypt(JSON.stringify(payload)), salt: exporter.salt.toString('hex') };
-    } finally {
-        exporter.clear();
-    }
-}
-
-/** Packs already decrypted signing keys into an export encrypted with `password`. */
-export function buildSigningKeyExport(keys: Record<string, SigningKey>, password: string): SigningKeyExport {
-    const payload = { version: CURRENT_EXPORT_VERSION, exportedAt: new Date().toISOString(), keyCount: Object.keys(keys).length, keys };
-    return sealExport(SIGNING_KEY_EXPORT_FORMAT, payload, password);
-}
-
-function validateSaltHex(saltHex: string): void {
-    if (typeof saltHex !== 'string' || !/^[0-9a-fA-F]+$/.test(saltHex) || saltHex.length !== SALT_LENGTH * 2) {
-        throw new InvalidExportFormatError('Invalid salt format');
     }
 }
