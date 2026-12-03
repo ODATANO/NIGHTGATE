@@ -462,25 +462,31 @@ export async function reconcileBackgroundJobs(existingDb?: DbRunner): Promise<nu
             SELECT.from(BackgroundJobs).where({ parentJobId: job.ID })
         ) as BackgroundJob[];
         if (children.length > 0 && children.every(child => child.status === 'succeeded')) {
-            const affected = await withLockContentionRetry(`requeueReconciledParent(${job.ID})`, () => db.run(
+            const requeued = affectedRows(await withLockContentionRetry(`requeueReconciledParent(${job.ID})`, () => db.run(
                 UPDATE.entity(BackgroundJobs).set({
                     status: 'pending', errorCode: null, errorMessage: null,
                     startedAt: null, leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null
                 }).where({ ID: job.ID, status: 'reconciliation_required' })
-            ));
-            resolved += affectedRows(affected);
+            )));
+            resolved += requeued;
+            if (requeued === 1) {
+                cds.log('nightgate').info(`${job.kind} job ${job.ID}: parked as ${job.errorCode ?? 'unknown'}, its ${children.length} step(s) succeeded, the workflow runs again from them`);
+            }
             continue;
         }
         // A failed child can never run again under its fixed step key, so the parent fails too.
         const failedChild = children.find(child => child.status === 'failed');
         if (failedChild) {
-            const affected = await withLockContentionRetry(`failReconciledParent(${job.ID})`, () => db.run(
+            const failed = affectedRows(await withLockContentionRetry(`failReconciledParent(${job.ID})`, () => db.run(
                 UPDATE.entity(BackgroundJobs).set({
                     status: 'failed', errorCode: 'CHILD_FAILED', finishedAt: new Date().toISOString(),
                     errorMessage: childFailedMessage(failedChild, children)
                 }).where({ ID: job.ID, status: 'reconciliation_required' })
-            ));
-            resolved += affectedRows(affected);
+            )));
+            resolved += failed;
+            if (failed === 1) {
+                cds.log('nightgate').info(`${job.kind} job ${job.ID}: parked as ${job.errorCode ?? 'unknown'}, step ${failedChild.workflowStep ?? failedChild.ID} failed with ${failedChild.errorCode ?? 'UNKNOWN'}, the job failed with CHILD_FAILED`);
+            }
         }
     }
     return resolved;
@@ -565,7 +571,11 @@ export async function confirmChainOutcomesViaIndexer(existingDb?: DbService): Pr
         }
         confirmBackoff.delete(job.ID);
         try {
-            updated += await finalizeIdentifierKeyedJob(db, job, outcome, { fromStatus: 'reconciliation_required', generation });
+            const settled = await finalizeIdentifierKeyedJob(db, job, outcome, { fromStatus: 'reconciliation_required', generation });
+            updated += settled;
+            if (settled === 1) {
+                cds.log('nightgate').info(`${job.kind} job ${job.ID}: parked as ${job.errorCode ?? 'unknown'}, transaction ${job.txId ?? job.txHash} is in block ${outcome.blockHeight}, the job ${outcome.status === 'success' ? 'succeeded' : 'failed with CHAIN_EXECUTION_FAILED'}`);
+            }
         } catch (err) {
             writeErrors++;
             cds.log('nightgate').debug(`Crawler-free reconciliation of ${job.kind} job ${job.ID} deferred: ${errorMessage(err)}`);

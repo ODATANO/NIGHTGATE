@@ -123,6 +123,48 @@ test('resolves reconciliation_required rows of identifier-keyed sponsor kinds vi
     expect(byId['other'].status).toBe('reconciliation_required');   // crawler-keyed kind: not this pass's business
 });
 
+test('logs one line per parked job it settles, with the code it was parked under, the block and the result', async () => {
+    await db.run(cds.ql.INSERT.into(BG).entries(
+        { ID: 'log-ok',   kind: 'sponsorUnbound',   status: 'reconciliation_required', errorCode: 'PROCESS_RESTART_RECONCILE', txId: '00log-ok' },
+        { ID: 'log-bad',  kind: 'sponsorFinalized', status: 'reconciliation_required', errorCode: 'BROADCAST_UNCONFIRMED', txId: '00log-bad' },
+        { ID: 'log-wait', kind: 'sponsorUnbound',   status: 'reconciliation_required', errorCode: 'BROADCAST_UNCONFIRMED', txId: '00log-wait' }
+    ));
+    registerChainOutcomeConfirmer(async ({ txId }) =>
+        txId === '00log-ok' ? { status: 'success', blockHeight: 378480 } : txId === '00log-bad' ? { status: 'failure', blockHeight: 378481 } : null);
+    const info = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
+
+    await confirmChainOutcomesViaIndexer(db);
+
+    const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.includes('parked as'));
+    info.mockRestore();
+    expect(lines.sort()).toEqual([
+        'sponsorFinalized job log-bad: parked as BROADCAST_UNCONFIRMED, transaction 00log-bad is in block 378481, the job failed with CHAIN_EXECUTION_FAILED',
+        'sponsorUnbound job log-ok: parked as PROCESS_RESTART_RECONCILE, transaction 00log-ok is in block 378480, the job succeeded'
+    ]);
+});
+
+test('logs one line per parked workflow that runs again from its steps or fails with one of them', async () => {
+    await db.run(cds.ql.INSERT.into(BG).entries(
+        { ID: 'wf-again',   kind: 'proveFieldPredicate', status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED' },
+        { ID: 'wf-again-a', kind: 'fieldAnchorRoot',     status: 'succeeded', parentJobId: 'wf-again', workflowStep: 'commit' },
+        { ID: 'wf-again-b', kind: 'fieldPredicateProof', status: 'succeeded', parentJobId: 'wf-again', workflowStep: 'reveal' },
+        { ID: 'wf-lost',    kind: 'proveFieldEquality',  status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED' },
+        { ID: 'wf-lost-a',  kind: 'fieldAnchorRoot',     status: 'failed', errorCode: 'BROADCAST_NOT_INCLUDED', parentJobId: 'wf-lost', workflowStep: 'commit' },
+        { ID: 'wf-open',    kind: 'proveFieldPredicate', status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED' },
+        { ID: 'wf-open-a',  kind: 'fieldAnchorRoot',     status: 'reconciliation_required', errorCode: 'BROADCAST_UNCONFIRMED', parentJobId: 'wf-open', workflowStep: 'commit' }
+    ));
+    const info = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
+
+    expect(await reconcileBackgroundJobs(db)).toBe(2);
+
+    const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.includes('parked as'));
+    info.mockRestore();
+    expect(lines.sort()).toEqual([
+        'proveFieldEquality job wf-lost: parked as CHILD_RECONCILIATION_REQUIRED, step commit failed with BROADCAST_NOT_INCLUDED, the job failed with CHILD_FAILED',
+        'proveFieldPredicate job wf-again: parked as CHILD_RECONCILIATION_REQUIRED, its 2 step(s) succeeded, the workflow runs again from them'
+    ]);
+});
+
 test('reconcile-by-identifier also finalizes the attempt PendingSubmissions row and rebuilds the typed result from it', async () => {
     const PS = 'midnight.PendingSubmissions';
     await db.run(cds.ql.DELETE.from(PS));

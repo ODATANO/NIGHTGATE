@@ -32,6 +32,7 @@ import { eventLoopLagGauges } from './event-loop';
 import { rateLimitedTotals } from '../utils/rate-classes';
 import { absorbedCrawlerFaults } from '../crawler/crawler-fault-guard';
 import { getActiveNodeProvider } from '../crawler/index';
+import { readNodeHead, type NodeHeadReading } from '../crawler/node-head-watch';
 import { readNodeInfo } from './node-info';
 import type { DbRunner } from '../utils/db-types';
 import type { getReadiness, getRuntimeInfo, getWorkerStatus } from '#cds-models/NightgateIndexerService';
@@ -44,8 +45,12 @@ export const processStartTime = Date.now();
 
 const OPEN_JOB_STATUSES = ['pending', 'running', 'external_execution', 'submitted', 'reconciliation_required'];
 
-/** A crawler that indexed nothing for this long counts as cut off from its node. */
+/** A crawler that indexed nothing for this long counts as idle. */
 const CRAWLER_ACTIVITY_WINDOW_MS = 5 * 60 * 1000;
+/** A node without an answer for this long counts as silent. */
+const NODE_ANSWER_WINDOW_MS = 60 * 1000;
+/** A node whose finalized head did not change for this long counts as standing still. */
+const NODE_HEAD_WINDOW_MS = 5 * 60 * 1000;
 
 function crawlerEnabledFor(config: ReturnType<typeof getNightgateConfig>): boolean {
     return resolveNightgateRuntimeConfig(config).crawlerConfig?.enabled !== false;
@@ -118,8 +123,40 @@ export async function buildHealth(db: DbRunner): Promise<Record<string, unknown>
 
 export type ReadinessPhase = 'starting' | 'warming' | 'catching_up' | 'ready' | 'degraded' | 'failed';
 
+interface IndexHead {
+    height: number;
+    at: number;  // epoch ms; 0 = nothing indexed yet; when the last block was stored
+}
+
+const seconds = (ms: number): number => Math.round(ms / 1000);
+
+/** Why the node check fails, or null. Every reason is one that a restart of this server does not fix. */
+function nodeFault(head: NodeHeadReading, index: IndexHead, now: number): string | null {
+    const silentMs = now - (head.askedAt ?? head.startedAt);
+    if (silentMs >= NODE_ANSWER_WINDOW_MS) return `node: no answer for ${seconds(silentMs)} s`;
+    if (head.askedAt === null || head.height === null || head.movedAt === null) return null;
+    // Asked after the last block was stored and still below it, so the node lost blocks the index holds.
+    if (head.askedAt > index.at && head.height < index.height) {
+        return `node: finalized head ${head.height} is ${index.height - head.height} block(s) behind the index`;
+    }
+    const stillMs = now - head.movedAt;
+    if (stillMs >= NODE_HEAD_WINDOW_MS) return `node: finalized head ${head.height} has not moved for ${seconds(stillMs)} s`;
+    return null;
+}
+
+/** Why the crawler check fails, or null. No `head` means no crawler runs. With `nodeOk` false an idle index is the node's fault. */
+function crawlerFault(syncStatus: string | undefined, head: NodeHeadReading | null, nodeOk: boolean, index: IndexHead, now: number): string | null {
+    if (syncStatus !== 'syncing' && syncStatus !== 'synced') return `crawler: sync status is ${syncStatus ?? 'unknown'}`;
+    if (!head) return 'crawler: not running';
+    if (!nodeOk || head.height === null || head.height <= index.height) return null;
+    const idleMs = now - Math.max(index.at, head.startedAt);
+    if (idleMs < CRAWLER_ACTIVITY_WINDOW_MS) return null;
+    return `crawler: the node is ${head.height - index.height} block(s) ahead and no block was indexed for ${seconds(idleMs)} s`;
+}
+
 /** Answers in bounded time. The database read has its own timeout, all other checks read memory.
- *  While the sponsor pool warms, memory checks alone make it `ready`, so a slow start is not restarted. */
+ *  While the sponsor pool warms, memory checks alone make it `ready`, so a slow start is not restarted.
+ *  `node` judges the node by its own finalized head, `crawler` whether the index follows that head. */
 export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<ReturnType<typeof getReadiness>>>> {
     const config = getNightgateConfig();
     const topology = getRuntimeTopology(config);
@@ -140,6 +177,7 @@ export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<
     };
 
     let syncStatus: string | undefined;
+    const faults: string[] = [];
     try {
         const syncState = await withTimeout(
             db.run(SELECT.one.from(SyncState).where({ ID: 'SINGLETON' })),
@@ -149,12 +187,18 @@ export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<
 
         if (syncState && crawlerEnabled) {
             syncStatus = syncState.syncStatus ?? undefined;
-            checks.crawler = syncStatus === 'syncing' || syncStatus === 'synced';
-
-            if (syncState.lastIndexedAt) {
-                const lastActivity = new Date(syncState.lastIndexedAt).getTime();
-                checks.node = (Date.now() - lastActivity) < CRAWLER_ACTIVITY_WINDOW_MS;
-            }
+            const now = Date.now();
+            const index: IndexHead = {
+                height: Number(syncState.lastIndexedHeight ?? 0),
+                at: syncState.lastIndexedAt ? new Date(syncState.lastIndexedAt).getTime() : 0
+            };
+            // No reading means no crawler runs. There is nothing to judge the node by then, so its check passes.
+            const head = readNodeHead();
+            const nodeReason = head ? nodeFault(head, index, now) : null;
+            const crawlerReason = crawlerFault(syncStatus, head, nodeReason === null, index, now);
+            checks.node = nodeReason === null;
+            checks.crawler = crawlerReason === null;
+            for (const reason of [nodeReason, crawlerReason]) if (reason) faults.push(reason);
         }
     } catch {
         // Database unavailable or slow: checks.database stays false.
@@ -183,7 +227,8 @@ export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<
         runtimeWarnings: [
             ...topology.errors,
             ...topology.warnings,
-            ...(initialisationOk ? [] : [summariseInitFailure(runtime)])
+            ...(initialisationOk ? [] : [summariseInitFailure(runtime)]),
+            ...faults
         ]
     };
 }

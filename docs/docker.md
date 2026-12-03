@@ -94,11 +94,22 @@ Docker does not restart an unhealthy container. Run `docker/watchdog.sh` from cr
 crontab -l | { cat; echo '* * * * * /root/nightgate-api/watchdog.sh'; } | crontab -
 ```
 
-- After three unhealthy checks with only the crawler down, it pauses and resumes the crawler. Both calls need the `admin` role, so set `NIGHTGATE_HTTP_ROLES=admin`. Without it the cycle is refused, the log says so, and the container is restarted instead.
-- Otherwise, or still unhealthy three checks later, it restarts the container.
+After three unhealthy checks it asks `getReadiness()` which check fails:
+
+| Failing | What the watchdog does |
+|---|---|
+| `node` | No restart, because a restart does not bring the node back. The server reconnects on its own |
+| `crawler` alone | It pauses and resumes the crawler. Still failing three checks later: restart |
+| `database`, `runtime` or `initialization` | Restart |
+| No answer from the server | Restart |
+| None, and the container stays unhealthy for three checks | Restart |
+
+- The crawler cycle needs the `admin` role, so set `NIGHTGATE_HTTP_ROLES=admin`. Without it the cycle is refused, the log says so, and the container is restarted instead.
+- The log names the failing check and carries the server's checks and warnings. A decision that repeats every minute is written the first time and on every 15th check.
 - A server that still answers `getLiveness()` gets `NIGHTGATE_WATCHDOG_STOP_WAIT` seconds to save its wallet states before the restart, default 90. One that does not answer is stopped after 5.
 - No restart within `NIGHTGATE_WATCHDOG_START_GRACE` seconds of the start, default 900.
-- `NIGHTGATE_CONTAINER` names the container, default `odatano-nightgate`. `NIGHTGATE_WATCHDOG_LOG` sets the log file. `NIGHTGATE_HOST_GUARD` names a command that can veto a restart.
+- `NIGHTGATE_CONTAINER` names the container, default `odatano-nightgate`. `NIGHTGATE_WATCHDOG_LOG` sets the log file, `NIGHTGATE_WATCHDOG_STATE_DIR` the directory of its counters, default `/run`. `NIGHTGATE_HOST_GUARD` names a command that can veto a restart.
+- The script needs a server of version 0.47.12 or later. An earlier server reports a stalled crawler as a failing `node` check, which this script does not restart.
 
 ## Notes
 

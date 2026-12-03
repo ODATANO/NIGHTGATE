@@ -165,6 +165,15 @@ The container HEALTHCHECK (`docker/healthcheck.mjs`) asks `getReadiness()`. Its 
 | `ready` | All checks pass | true |
 | `degraded` | A check fails now | false |
 
+Two checks tell a fault of the node from a fault of the crawler. `runtimeWarnings` names the reason, for example `node: finalized head 3669089 has not moved for 420 s`.
+
+| Check | `false` means | What helps |
+|---|---|---|
+| `node` | No answer from the node for 60 s, or its finalized head did not change for 5 minutes, or that head is behind the index | Repair the node. The server reconnects on its own, a restart of it changes nothing |
+| `crawler` | The crawler stopped, or the node is ahead and no block was indexed for 5 minutes | `pauseCrawler` and `resumeCrawler`, then a restart |
+
+While the node check fails, the crawler is not judged by its idle index. With the crawler paused, only the crawler check fails.
+
 `getHealth()` is the crawler's view. With the crawler off, `indexedHeight` is frozen and `status` says nothing about wallets. Wallet health: `getWalletSyncProgress(sessionId)`.
 
 Metrics in `getMetrics()`, prefix `odatano_nightgate_`:
@@ -187,7 +196,7 @@ Other probes:
 - `getRuntimeInfo()`: `digestStale: true` means artifacts changed under the running server. Write jobs are refused until a restart.
 - `getWorkerStatus()`: a rising `exitCount` is a crash loop, a growing `inFlightRpcs` is a stall.
 - `getSponsorPoolStatus()`: `usable`, `caughtUp` and `lastError` per sponsor.
-- `docker/watchdog.sh` restarts an unhealthy container from cron. It skips the first `NIGHTGATE_WATCHDOG_START_GRACE` seconds after a start, default 900.
+- `docker/watchdog.sh` acts on an unhealthy container from cron. A failing `node` check gets no restart, a failing `crawler` check a crawler cycle, anything else a restart. Its log carries the readiness answer of every decision. See [docker.md](docker.md#health-and-watchdog).
 
 ## Indexing next to submissions
 

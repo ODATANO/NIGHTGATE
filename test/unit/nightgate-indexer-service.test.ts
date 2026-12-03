@@ -34,6 +34,8 @@ import { pinEnv } from '../fixtures/pin-env';
 // Same reason: the booted service reads buildReadiness off this module object.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const statusNative = require('../../srv/monitoring/status');
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const nodeHeadNative = require('../../srv/crawler/node-head-watch');
 
 // Boot the in-memory CAP server. Not assigned to a `test` const on purpose
 // (would shadow Vitest's global test()).
@@ -308,7 +310,12 @@ describe('getReadiness', () => {
     // The crawler-behavior expectations below describe an ENABLED crawler; a
     // deliberately disabled one passes its checks as not-applicable.
     const prevCrawlerEnv = process.env.NIGHTGATE_CRAWLER_ENABLED;
-    beforeEach(() => { process.env.NIGHTGATE_CRAWLER_ENABLED = 'true'; });
+    // No crawler runs in this process. A test that needs the node's head says what it is.
+    const nodeHead = vi.spyOn(nodeHeadNative, 'readNodeHead');
+    beforeEach(() => {
+        process.env.NIGHTGATE_CRAWLER_ENABLED = 'true';
+        nodeHead.mockReturnValue(null);
+    });
     afterEach(() => {
         if (prevCrawlerEnv === undefined) delete process.env.NIGHTGATE_CRAWLER_ENABLED;
         else process.env.NIGHTGATE_CRAWLER_ENABLED = prevCrawlerEnv;
@@ -375,6 +382,7 @@ describe('getReadiness', () => {
             syncStatus: 'synced',
             lastIndexedAt: new Date().toISOString()
         });
+        nodeHead.mockReturnValue({ startedAt: Date.now() - 600_000, askedAt: Date.now(), height: 0, movedAt: Date.now() });
 
         const result = await srv.send('getReadiness');
         expect(result).toEqual(expect.objectContaining({
@@ -389,11 +397,12 @@ describe('getReadiness', () => {
         }));
     });
 
-    it('reports stale node activity separately from crawler readiness', async () => {
+    it('reports a node whose head stands still separately from crawler readiness', async () => {
         await setSyncState({
             syncStatus: 'syncing',
             lastIndexedAt: new Date(Date.now() - 10 * 60 * 1000).toISOString()
         });
+        nodeHead.mockReturnValue({ startedAt: Date.now() - 3_600_000, askedAt: Date.now(), height: 0, movedAt: Date.now() - 600_000 });
 
         const result = await srv.send('getReadiness');
         expect(result).toEqual(expect.objectContaining({
@@ -404,8 +413,17 @@ describe('getReadiness', () => {
                 node: false,
                 runtime: true,
                 initialization: true
-            }
+            },
+            runtimeWarnings: ['node: finalized head 0 has not moved for 600 s']
         }));
+    });
+
+    it('fails the crawler check when no crawler runs behind a stored status of syncing', async () => {
+        await setSyncState({ syncStatus: 'syncing', lastIndexedAt: new Date().toISOString() });
+
+        const result = await srv.send('getReadiness');
+        expect(result.checks).toMatchObject({ crawler: false, node: true });
+        expect(result.runtimeWarnings).toEqual(['crawler: not running']);
     });
 
     it('keeps crawler false when syncStatus is stopped', async () => {

@@ -41,6 +41,8 @@ const mockTopology = vi.hoisted(() => vi.fn());
 vi.mock('../../srv/utils/runtime-topology', () => ({ getRuntimeTopology: mockTopology }));
 const mockNodeProvider = vi.hoisted(() => vi.fn());
 vi.mock('../../srv/crawler/index', () => ({ getActiveNodeProvider: mockNodeProvider }));
+const mockNodeHead = vi.hoisted(() => vi.fn());
+vi.mock('../../srv/crawler/node-head-watch', () => ({ readNodeHead: mockNodeHead }));
 
 const mockListContracts = vi.hoisted(() => vi.fn());
 const mockGetRegistration = vi.hoisted(() => vi.fn());
@@ -91,6 +93,19 @@ import {
 
 const db = { run: mockDbRun } as any;
 
+const MIN = 60_000;
+
+/** A node that answered just now with a head that moved just now, unless a field says otherwise. */
+function headReading(over: Partial<{ startedAt: number; askedAt: number; height: number; movedAt: number }> = {}) {
+    const now = Date.now();
+    return { startedAt: now - 30 * MIN, askedAt: now - 1000, height: 1000, movedAt: now - 1000, ...over };
+}
+
+/** A synced index at `height` whose last block was stored `agoMs` ago. */
+function synced(height: number, agoMs: number) {
+    return { syncStatus: 'synced', lastIndexedHeight: String(height), lastIndexedAt: new Date(Date.now() - agoMs).toISOString() };
+}
+
 const TOPOLOGY = {
     valid: true,
     instanceId: 'inst-1',
@@ -122,6 +137,7 @@ beforeEach(() => {
     mockGetStatus.mockReturnValue({ initialized: true, mode: 'active' } as any);
     mockPrewarm.mockReturnValue({ running: false, total: 0, warmed: 0, failed: 0, startedAt: null, finishedAt: null });
     mockDbRun.mockResolvedValue(null);
+    mockNodeHead.mockReturnValue(headReading());
 });
 
 describe('buildHealth', () => {
@@ -287,8 +303,91 @@ describe('buildReadiness', () => {
         mockDbRun.mockRejectedValueOnce(new Error('ResourceRequest timed out'));
         expect(await buildReadiness(db)).toMatchObject({ ready: false, phase: 'degraded' });
         // Synced crawler, but the node went quiet: the node check fails.
-        mockDbRun.mockResolvedValueOnce({ syncStatus: 'synced', lastIndexedAt: new Date(Date.now() - 10 * 60_000).toISOString() });
+        mockNodeHead.mockReturnValue(headReading({ askedAt: Date.now() - 2 * MIN }));
+        mockDbRun.mockResolvedValueOnce(synced(1000, 2 * MIN));
         expect(await buildReadiness(db)).toMatchObject({ ready: false, phase: 'degraded' });
+    });
+
+    describe('with a crawler connection, the node and the crawler are judged apart', () => {
+        const verdict = async () => {
+            const readiness = await buildReadiness(db);
+            return { ready: readiness.ready, node: readiness.checks?.node, crawler: readiness.checks?.crawler, warnings: readiness.runtimeWarnings };
+        };
+
+        it('passes both while the head moves and the index is on it', async () => {
+            mockNodeHead.mockReturnValue(headReading());
+            mockDbRun.mockResolvedValueOnce(synced(1000, 10_000));
+            expect(await verdict()).toEqual({ ready: true, node: true, crawler: true, warnings: [] });
+        });
+
+        it('fails the crawler, not the node, when no crawler runs although the stored status says so', async () => {
+            mockNodeHead.mockReturnValue(null);
+            mockDbRun.mockResolvedValueOnce(synced(1000, 10_000));
+            expect(await verdict()).toEqual({ ready: false, node: true, crawler: false, warnings: ['crawler: not running'] });
+        });
+
+        it('fails the node, not the crawler, when the node stopped answering', async () => {
+            mockNodeHead.mockReturnValue(headReading({ askedAt: Date.now() - 95_000 }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 95_000));
+            expect(await verdict()).toEqual({ ready: false, node: false, crawler: true, warnings: ['node: no answer for 95 s'] });
+        });
+
+        it('fails the node when it never answered for a minute after the crawler started', async () => {
+            mockNodeHead.mockReturnValue({ startedAt: Date.now() - 61_000, askedAt: null, height: null, movedAt: null });
+            mockDbRun.mockResolvedValueOnce(synced(1000, 30 * MIN));
+            expect(await verdict()).toMatchObject({ node: false, crawler: true });
+            mockNodeHead.mockReturnValue({ startedAt: Date.now() - 5_000, askedAt: null, height: null, movedAt: null });
+            mockDbRun.mockResolvedValueOnce(synced(1000, 30 * MIN));
+            expect(await verdict()).toMatchObject({ ready: true, node: true, crawler: true });
+        });
+
+        it('fails the node when its finalized head stands still, with the index on that head', async () => {
+            mockNodeHead.mockReturnValue(headReading({ movedAt: Date.now() - 7 * MIN }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 7 * MIN));
+            expect(await verdict()).toEqual({ ready: false, node: false, crawler: true, warnings: ['node: finalized head 1000 has not moved for 420 s'] });
+        });
+
+        it('fails the node when it is behind the index, even while its head moves', async () => {
+            mockNodeHead.mockReturnValue(headReading({ height: 400 }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 20 * MIN));
+            expect(await verdict()).toEqual({ ready: false, node: false, crawler: true, warnings: ['node: finalized head 400 is 600 block(s) behind the index'] });
+        });
+
+        it('does not call the node behind for a block stored after the node was asked', async () => {
+            mockNodeHead.mockReturnValue(headReading({ height: 999, askedAt: Date.now() - 12_000 }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 3_000));
+            expect(await verdict()).toMatchObject({ ready: true, node: true, crawler: true });
+        });
+
+        it('fails the crawler, not the node, when the node is ahead and nothing was indexed for five minutes', async () => {
+            mockNodeHead.mockReturnValue(headReading({ height: 1060, startedAt: Date.now() - 60 * MIN }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 6 * MIN));
+            expect(await verdict()).toEqual({
+                ready: false, node: true, crawler: false,
+                warnings: ['crawler: the node is 60 block(s) ahead and no block was indexed for 360 s']
+            });
+        });
+
+        it('gives a crawler that just started five minutes before an old index counts against it', async () => {
+            mockNodeHead.mockReturnValue(headReading({ height: 5000, startedAt: Date.now() - 20_000 }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 3 * 60 * MIN));
+            expect(await verdict()).toMatchObject({ ready: true, node: true, crawler: true });
+        });
+
+        it('names both when the crawler stopped and the node is silent', async () => {
+            mockNodeHead.mockReturnValue(headReading({ askedAt: Date.now() - 10 * MIN }));
+            mockDbRun.mockResolvedValueOnce({ ...synced(1000, 10 * MIN), syncStatus: 'error' });
+            expect(await verdict()).toEqual({
+                ready: false, node: false, crawler: false,
+                warnings: ['node: no answer for 600 s', 'crawler: sync status is error']
+            });
+        });
+
+        it('does not blame the crawler for an idle index while the node is at fault', async () => {
+            mockNodeHead.mockReturnValue(headReading({ height: 1060, movedAt: Date.now() - 9 * MIN }));
+            mockDbRun.mockResolvedValueOnce(synced(1000, 9 * MIN));
+            expect(await verdict()).toMatchObject({ node: false, crawler: true });
+        });
     });
 
     it('is ready while the sponsor pool warms, even when the database read fails or the crawler is behind', async () => {

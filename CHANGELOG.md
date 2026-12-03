@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.47.12 - 2026-12-03
+
+### Changes
+
+- `getReadiness()`: `node` fails after 60 s without an answer, 5 minutes without
+  a new finalized head, or a head behind the index. `crawler` fails when the
+  crawler stopped or does not follow the node. `runtimeWarnings` says why.
+- `docker/watchdog.sh` does not restart for a failing `node` check, and its
+  log carries the readiness answer of each decision. It needs this server.
+- Every parked job is logged when it ends or runs again, with code and result.
+
+No schema change. `@odatano/nightgate-tx` is unchanged.
+
 ## 0.47.11 - 2026-12-02
 
 ### Changes

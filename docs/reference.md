@@ -377,6 +377,7 @@ The CAP configuration chooses the database. SQLite runs one instance. The image 
 - `chainStatus` is `pending`, `success`, `failure` or `dropped`. The indexer confirmer sets it together with `blockHeight` and `blockHash`.
 - After a restart, a job before the external effect fails or re-queues from its persisted command. A job past it parks as `reconciliation_required`.
 - A parked job ends when the indexer shows its transaction, when the indexer tip passes its ttl by `NIGHTGATE_BROADCAST_EXPIRY_MARGIN_MS` (`BROADCAST_NOT_INCLUDED`), or when every child of a workflow parent succeeded.
+- The server log has one line for each parked job that ends or runs again. For a job that succeeded it is the only place that still names the parked `errorCode`.
 - Alert on a `odatano_nightgate_jobs_reconciliation_required` that does not drain.
 - Replayed commands carry no seed material. Circuit arguments, private state and witnesses are stored as AES-256-GCM ciphertext.
 

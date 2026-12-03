@@ -1,11 +1,13 @@
 #!/bin/sh
 # Restarts an unhealthy NIGHTGATE container, which docker only marks. Cron runs it every minute: `* * * * * /root/nightgate-api/watchdog.sh`.
-# After 3 unhealthy checks with only the crawler down, it cycles the crawler, because the sponsor wallets take minutes to warm after a restart.
-# Otherwise, or 3 checks after the cycle, it restarts the container. Never while the host stalls or within NIGHTGATE_WATCHDOG_START_GRACE seconds of the start.
+# After 3 unhealthy checks it asks the server which check fails. The node: no restart, which would not bring the node back. The crawler: it cycles the crawler.
+# Anything else, no answer, or 3 checks after the cycle: it restarts the container. Never while the host stalls or within NIGHTGATE_WATCHDOG_START_GRACE seconds of the start.
 
 C=${NIGHTGATE_CONTAINER:-odatano-nightgate}
-STATE=/run/nightgate-watchdog.count
-CYCLED=/run/nightgate-watchdog.cycled          # epoch seconds of the last crawler cycle
+RUN=${NIGHTGATE_WATCHDOG_STATE_DIR:-/run}
+STATE=$RUN/nightgate-watchdog.count
+CYCLED=$RUN/nightgate-watchdog.cycled          # epoch seconds of the last crawler cycle
+NOTED=$RUN/nightgate-watchdog.noted            # the last decision not to restart and how often it was taken in a row
 LOG=${NIGHTGATE_WATCHDOG_LOG:-/root/nightgate-api/watchdog.log}
 GUARD=${NIGHTGATE_HOST_GUARD:-/root/host-guard.sh}
 CYCLE_GRACE=${NIGHTGATE_WATCHDOG_CYCLE_GRACE:-900}   # seconds a cycle counts as tried
@@ -33,18 +35,23 @@ fetch("http://127.0.0.1:" + port + path, {
 ' "$1" "$2" 2>/dev/null
 }
 
-# Readiness says: crawler down, database / runtime / initialization up.
-only_crawler_down() {
-    r=$(api GET "/odata/v4/midnight-indexer/getReadiness()")
-    body=${r#* }
-    case "$body" in
-        *'"crawler":false'*) ;;
-        *) return 1 ;;
-    esac
-    case "$body" in
-        *'"database":false'*|*'"runtime":false'*|*'"initialization":false'*) return 1 ;;
-    esac
-    return 0
+# Prints "<failing> <phase, checks and warnings>". failing is server, node, crawler or none.
+# It is unknown when the server gave no answer with checks in it.
+readiness() {
+    docker exec "$C" node -e '
+const port = process.env.PORT || "4004";
+fetch("http://127.0.0.1:" + port + "/odata/v4/midnight-indexer/getReadiness()", { headers: { accept: "application/json" }, signal: AbortSignal.timeout(20000) })
+    .then(r => r.json())
+    .then(b => {
+        const c = b.checks;
+        const failing = !c ? "unknown"
+            : c.database === false || c.runtime === false || c.initialization === false ? "server"
+            : c.node === false ? "node"
+            : c.crawler === false ? "crawler" : "none";
+        console.log(failing + " " + JSON.stringify({ phase: b.phase, checks: c, warnings: b.runtimeWarnings }).slice(0, 600));
+    })
+    .catch(e => { console.log("unknown " + ((e && e.message) || e)); });
+' 2>/dev/null
 }
 
 cycle_crawler() {
@@ -71,6 +78,22 @@ stop_wait() {
     esac
 }
 
+# How often in a row the decision $1 was taken, this time included.
+repeat() {
+    noted=$(cat "$NOTED" 2>/dev/null)
+    if [ "${noted%% *}" = "$1" ]; then echo $(( ${noted##* } + 1 )); else echo 1; fi
+}
+
+# Ends the run without a restart. The decision $1 with the reason $2 is logged the first time and on every 15th check.
+skip() {
+    count=$(repeat "$1")
+    echo "$1 $count" > "$NOTED"
+    if [ "$count" -eq 1 ] || [ $((n % 15)) -eq 0 ]; then
+        echo "$(now) unhealthy for $n checks, $2 | $detail" >> "$LOG"
+    fi
+    exit 0
+}
+
 if ! st=$(docker inspect -f '{{.State.Health.Status}}' "$C" 2>/dev/null); then
     echo "$(now) container $C not found; set NIGHTGATE_CONTAINER" >> "$LOG"
     logger -t nightgate-watchdog "container $C not found; set NIGHTGATE_CONTAINER"
@@ -79,20 +102,36 @@ fi
 n=$(cat "$STATE" 2>/dev/null || echo 0)
 if [ "$st" != unhealthy ]; then
     [ "$n" != 0 ] && echo 0 > "$STATE"
+    rm -f "$NOTED"
     exit 0
 fi
 
 n=$((n + 1)); echo "$n" > "$STATE"
 [ "$n" -ge 3 ] || exit 0
 
+answer=$(readiness)
+failing=${answer%% *}
+detail=${answer#* }
+case "$failing" in
+    server|crawler) why="the $failing check fails" ;;
+    node) skip node "no restart: the node check fails, and a restart does not bring the node back" ;;
+    none)
+        # The health status follows a passing answer within one probe. If it does not, the server is too slow for the probe.
+        [ "$(repeat none)" -lt 3 ] && skip none "no restart yet: every check passes, waiting for the health status to follow"
+        why="every check passes, but the health probe still fails" ;;
+    unknown) why="the server gave no readiness answer" ;;
+    *) failing=unknown; detail=${answer:-no answer from the container}; why="the server gave no readiness answer" ;;
+esac
+
 cycled_at=$(cat "$CYCLED" 2>/dev/null || echo 0)
 age=$(( $(date +%s) - cycled_at ))
-if [ "$age" -gt "$CYCLE_GRACE" ] && only_crawler_down; then
-    echo "$(now) unhealthy for $n checks, only the crawler is down: cycling it in place" >> "$LOG"
+if [ "$failing" = crawler ] && [ "$age" -gt "$CYCLE_GRACE" ]; then
+    echo "$(now) unhealthy for $n checks, only the crawler is down: cycling it in place | $detail" >> "$LOG"
     logger -t nightgate-watchdog "unhealthy for $n checks, cycling the crawler of $C"
     date +%s > "$CYCLED"
     if cycle_crawler; then
         echo 0 > "$STATE"
+        rm -f "$NOTED"
         exit 0
     fi
     echo "$(now) crawler cycle failed; falling through to the restart" >> "$LOG"
@@ -102,19 +141,17 @@ started_at=$(docker inspect -f '{{.State.StartedAt}}' "$C" 2>/dev/null)
 started_epoch=$(date -u -d "$started_at" +%s 2>/dev/null || echo 0)
 uptime=$(( $(date +%s) - started_epoch ))
 if [ "$started_epoch" -gt 0 ] && [ "$uptime" -lt "$START_GRACE" ]; then
-    echo "$(now) unhealthy for $n checks, restart skipped: container started ${uptime}s ago, start grace is ${START_GRACE}s" >> "$LOG"
-    exit 0
+    skip grace "$why, restart skipped: container started ${uptime}s ago, start grace is ${START_GRACE}s"
 fi
 
 if [ -x "$GUARD" ] && ! msg=$("$GUARD"); then
-    echo "$(now) unhealthy for $n checks, restart skipped: $msg" >> "$LOG"
-    exit 0
+    skip guard "$why, restart skipped: $msg"
 fi
 
 wait=$(stop_wait)
-echo "$(now) unhealthy for $n checks, docker restart -t $wait $C" >> "$LOG"
+echo "$(now) unhealthy for $n checks, $why: docker restart -t $wait $C | $detail" >> "$LOG"
 logger -t nightgate-watchdog "unhealthy for $n checks, restarting $C"
 docker restart -t "$wait" "$C" >> "$LOG" 2>&1
 echo 0 > "$STATE"
-rm -f "$CYCLED"
+rm -f "$CYCLED" "$NOTED"
 exit 0

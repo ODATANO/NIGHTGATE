@@ -65,8 +65,8 @@ service NightgateIndexerService {
         crawlerEnabled     : Boolean;
         checks             : {
             database       : Boolean;
-            crawler        : Boolean;
-            node           : Boolean;
+            crawler        : Boolean;   // false = the crawler stopped, or the index does not follow the node
+            node           : Boolean;   // false = the node is silent, or its finalized head stands still or is behind the index
             runtime        : Boolean;
             initialization : Boolean;
         };

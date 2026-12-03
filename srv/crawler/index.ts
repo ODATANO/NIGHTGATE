@@ -2,6 +2,7 @@ import { MidnightNodeProvider } from '../providers/MidnightNodeProvider';
 import { installCrawlerFaultGuard } from './crawler-fault-guard';
 import { configBool } from '../utils/config';
 import { MidnightCrawler, CrawlerConfig } from './Crawler';
+import { startNodeHeadWatch, stopNodeHeadWatch } from './node-head-watch';
 import cds from '@sap/cds';
 import { withTimeout } from '../utils/timeout';
 import { errorMessage } from '../utils/errors';
@@ -50,10 +51,12 @@ export async function startCrawler(config: CrawlerConfig & { nodeUrl: string; re
 
     activeCrawler = crawler;
     activeNodeProvider = nodeProvider;
+    startNodeHeadWatch(nodeProvider);
     log.info('Started');
 }
 
 export async function stopCrawler(): Promise<void> {
+    stopNodeHeadWatch();
     if (activeCrawler) {
         await activeCrawler.stop();
         activeCrawler = null;
