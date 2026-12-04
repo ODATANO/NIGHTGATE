@@ -1360,6 +1360,25 @@ describe('contract state storage', () => {
             expect(fetchState).toHaveBeenCalledTimes(2);
         });
 
+        it('answers with the state when the write of the deploy state fails, and undoes the failed statement', async () => {
+            await supplyBlocks({ 10: [{ address: CONTRACT, state: 's10', actionType: 'DEPLOY' }], 12: [{ address: CONTRACT, state: 's12' }] });
+            await storeParams(10, 12);
+            await db.run(cds.ql.UPDATE.entity(CONTRACT_ACTIONS).set({ state: null }).where({ blockHeight: 10 }));
+            const original = db.run.bind(db);
+            const statements: string[] = [];
+            const spy = vi.spyOn(db, 'run').mockImplementation(async (...args: any[]) => {
+                if (typeof args[0] === 'string') statements.push(args[0]);
+                if ((args[0] as any)?.UPDATE) throw new Error('canceling statement due to statement timeout');
+                return original(...args);
+            });
+            const snap = await stateAt(db, CONTRACT, 10, vi.fn(async () => fetched(b64('s10'), 10)));
+            spy.mockRestore();
+            expect(snap).toEqual(expect.objectContaining({ source: 'indexer', verified: true }));
+            expect(statements).toEqual(['SAVEPOINT deploy_state', 'ROLLBACK TO SAVEPOINT deploy_state']);
+            const kept = await db.run(cds.ql.SELECT.one.from(CONTRACT_ACTIONS).columns('state').where({ blockHeight: 10 }));
+            expect(kept.state).toBeNull();
+        });
+
         it('serves a kept per-action state from the database', async () => {
             await supplyBlocks(twoStates, contractStatePolicy('all'));
             await storeParams(10, 12);

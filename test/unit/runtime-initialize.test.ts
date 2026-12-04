@@ -295,6 +295,23 @@ describe('runtime initialize', () => {
         }
     });
 
+    it('logs a failed stop of a part as an error, not as stopped', async () => {
+        const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
+        const warnSpy = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
+        try {
+            await initialize();
+            mockStopCrawler.mockRejectedValueOnce(new Error('socket hang up'));
+            await shutdown();
+            const lines = (spy: typeof logSpy) => spy.mock.calls.map(call => String(call[0]));
+            expect(lines(warnSpy).some(line => /^Crawler stop error after \d+ ms: socket hang up$/.test(line))).toBe(true);
+            expect(lines(logSpy).some(line => line.startsWith('Crawler stopped after'))).toBe(false);
+            expect(lines(logSpy).some(line => /^Wallet worker stopped after \d+ ms$/.test(line))).toBe(true);
+        } finally {
+            logSpy.mockRestore();
+            warnSpy.mockRestore();
+        }
+    });
+
     it('returns idle mode when the crawler is disabled', async () => {
         const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
         (cds.env as any).requires.nightgate.crawler = { enabled: false };

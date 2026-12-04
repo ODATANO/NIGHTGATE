@@ -402,8 +402,7 @@ const txBlockLookups = new Map<string, Promise<TxBlock | null>>();
 
 /** Like `indexerBlockOfIdentifier`, but throws when the indexer gave no answer. Null then means the indexer does not have the tx. */
 function readTxBlock(indexerHttpUrl: string, identifier: string): Promise<TxBlock | null> {
-    const key = `${indexerHttpUrl}
-${identifier}`;
+    const key = `${indexerHttpUrl}\n${identifier}`;
     const running = txBlockLookups.get(key);
     if (running) return running;
     const lookup = queryTxBlock(indexerHttpUrl, identifier).finally(() => txBlockLookups.delete(key));

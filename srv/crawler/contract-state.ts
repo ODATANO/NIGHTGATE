@@ -208,13 +208,16 @@ async function withBlockOf(db: DbService, snapshot: LocatedSnapshot, requestedHe
 }
 
 // Stores a deploy state the database lacks, once its hash matched. A failed write only means the next read asks the indexer again.
+// On PostgreSQL a failed statement ends the caller's transaction, so the write runs behind a savepoint.
 async function keepDeployState(db: DbService, actionId: string, state: string, zswapState: string | null): Promise<void> {
     try {
+        await db.run('SAVEPOINT deploy_state');
         await db.run(UPDATE.entity(ContractActions)
             .set({ state: capBinaryInput(state), zswapState: zswapState == null ? null : capBinaryInput(zswapState) })
             .where({ ID: actionId, state: null }));
     } catch (err) {
         log.debug(`deploy state of action ${actionId} not stored: ${errorMessage(err)}`);
+        await db.run('ROLLBACK TO SAVEPOINT deploy_state').catch(() => undefined);
     }
 }
 

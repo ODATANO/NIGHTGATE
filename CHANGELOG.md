@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.47.13 - 2026-12-04
+
+### Fixes
+
+- `ContractStates/stateAt` on PostgreSQL answers with the state when the write
+  of a deploy state fails. The write runs behind a savepoint, so a failed
+  statement does not end the transaction of the read.
+- A pool sponsor is loaded once more when its worker exits while the sponsor
+  is being loaded after an earlier exit.
+- The log line of a parked job that ends as `BROADCAST_NOT_INCLUDED` names
+  the code it was parked under.
+- The stop logs `stopped after <n> ms` only for a part that stopped. A failed
+  stop logs `stop error after <n> ms`.
+
+### Changes
+
+- `Dockerfile` builds both stages from `node:22.23.5-slim`, the Node security
+  release of 2026-11-11: fixes in the HTTP parser (llhttp 9.4.4), in HTTP/2,
+  TLS and zlib, and dependency updates.
+
+No schema change. `@odatano/nightgate-tx` is unchanged.
+
 ## 0.47.12 - 2026-12-03
 
 ### Changes
@@ -43,9 +65,7 @@ No schema change. `@odatano/nightgate-tx` 0.26.2 ships with it.
 ### Fixes
 
 - The worker asks the indexer about a sent transaction with one request at
-  a time. Callers that ask about the same transaction share it. A request
-  that timed out on our side can still run in the indexer, so the old
-  polling stacked slow queries until the indexer ran out of connections.
+  a time. Callers that ask about the same transaction share it.
 - The pause between two lookups doubles, from 5 s while a send waits for
   its block and 1.5 s after it, up to 30 s.
 
@@ -71,9 +91,7 @@ No schema change. `@odatano/nightgate-tx` unchanged.
 - A wallet worker that exits on its own no longer leaves its pool sponsors
   unloaded. After `NIGHTGATE_SPONSOR_REWARM_DELAY_MS` (default 30 s) the
   server loads them again and waits for the chain tip, as at the start. A
-  failed load is retried with a doubled wait, at most 10 minutes. Before,
-  `getSponsorPoolStatus` showed such a sponsor as `not warm yet` until a
-  restart, and the first job on it loaded the wallet itself.
+  failed load is retried with a doubled wait, at most 10 minutes.
 
 No schema change. `@odatano/nightgate-tx` unchanged.
 

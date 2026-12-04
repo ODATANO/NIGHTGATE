@@ -263,7 +263,8 @@ async function finalizeLostBroadcast(
         if (rowClosed === 1 && maintenance?.grantId && Number.isInteger(maintenance.count) && (maintenance.count as number) > 0) {
             await tx.run(maintenanceRefund(maintenance.grantId, maintenance.count as number));
         }
-        if (affected === 1) cds.log('nightgate').warn(`${job.kind} job ${job.ID}: ${message}${rowClosed === 1 && reservation?.count ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${String(reservation.grantId).slice(0, 8)})` : ''}`);
+        const parked = fromStatus === 'reconciliation_required' ? `parked as ${job.errorCode ?? 'unknown'}, the job failed with ${BROADCAST_NOT_INCLUDED}. ` : '';
+        if (affected === 1) cds.log('nightgate').warn(`${job.kind} job ${job.ID}: ${parked}${message}${rowClosed === 1 && reservation?.count ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${String(reservation.grantId).slice(0, 8)})` : ''}`);
         return affected;
     }));
 }

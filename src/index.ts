@@ -527,11 +527,11 @@ export async function shutdown(): Promise<void> {
         const startedAt = Date.now();
         try {
             await stop();
+            log.info(`${name} stopped after ${Date.now() - startedAt} ms`);
         } catch (err) {
-            log.warn(`${name} stop error: ${errorMessage(err)}`);
+            log.warn(`${name} stop error after ${Date.now() - startedAt} ms: ${errorMessage(err)}`);
             if (name === 'Crawler') setLastStatus({ ...lastStatus, lastError: errorMessage(err) });
         }
-        log.info(`${name} stopped after ${Date.now() - startedAt} ms`);
     };
     await Promise.all([
         timed('Crawler', () => stopCrawler()),

@@ -276,9 +276,16 @@ test('a broadcast the indexer never shows ends failed/BROADCAST_NOT_INCLUDED onc
     ));
     // the indexer has none of them (ABSENT, not merely unconfirmable); the answer's own tip is "now" (4 min past j-lag's ttl: inside the 5 min margin)
     registerChainOutcomeConfirmer(async () => chainAbsent(now));
+    const warn = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
 
     await confirmChainOutcomesViaIndexer(db);
 
+    // one line per job that ended, with the code it was parked under and the result
+    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('parked as')).sort();
+    warn.mockRestore();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^sponsorUnbound job j-lost: parked as BROADCAST_UNCONFIRMED, the job failed with BROADCAST_NOT_INCLUDED\. Transaction 00lost was broadcast but never included/);
+    expect(lines[1]).toMatch(/^submitContractCall job j-legacy: parked as EXTERNAL_EXECUTION_FAILED, the job failed with BROADCAST_NOT_INCLUDED\. Transaction 00legacy was broadcast but never included/);
     const jobs = Object.fromEntries((await db.run(cds.ql.SELECT.from(BG).columns('ID', 'status', 'errorCode', 'errorMessage', 'chainStatus', 'finishedAt'))).map((r: any) => [r.ID, r]));
     expect(jobs['j-lost']).toMatchObject({ status: 'failed', errorCode: 'BROADCAST_NOT_INCLUDED', chainStatus: 'dropped' });
     expect(jobs['j-lost'].finishedAt).toBeTruthy();

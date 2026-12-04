@@ -191,6 +191,8 @@ export function rewarmSponsorsAfterWorkerExit(opts: PrewarmOptions & { delayMs?:
     const delayMs = opts.delayMs ?? configMs('NIGHTGATE_SPONSOR_REWARM_DELAY_MS');
     const timers = new Set<NodeJS.Timeout>();
     const queued = new Set<string>();
+    // Queued sponsors whose worker exited since their load started.
+    const exitedSince = new Set<string>();
     let stopped = false;
     const schedule = (ids: string[], waitMs: number): void => {
         const timer = setTimeout(() => {
@@ -199,7 +201,10 @@ export function rewarmSponsorsAfterWorkerExit(opts: PrewarmOptions & { delayMs?:
                 const retry: string[] = [];
                 for (const id of ids) {
                     if (stopped) return;
-                    if (await warmFeeSponsor(id, opts, 'sponsor rewarm')) queued.delete(id);
+                    exitedSince.delete(id);
+                    const loaded = await warmFeeSponsor(id, opts, 'sponsor rewarm');
+                    // An exit during the load took the wallet with it, so the sponsor is loaded once more.
+                    if (loaded && !exitedSince.has(id)) queued.delete(id);
                     else retry.push(id);
                 }
                 if (retry.length > 0 && !stopped) schedule(retry, Math.min(Math.max(waitMs, 1_000) * 2, REWARM_MAX_DELAY_MS));
@@ -211,10 +216,12 @@ export function rewarmSponsorsAfterWorkerExit(opts: PrewarmOptions & { delayMs?:
     const off = onWorkerGone((reason, info) => {
         if (reason !== 'exit' || stopped) return;
         // A sponsor never loaded has no account yet. It was not in the worker, and a job loads it.
-        const ids = getConfiguredFeeSponsorSessions(opts.config).filter(id => {
+        const ofWorker = getConfiguredFeeSponsorSessions(opts.config).filter(id => {
             const accountId = sponsorAccountOf(id);
-            return !!accountId && workerIdFor(accountId) === info.workerId && !queued.has(id);
+            return !!accountId && workerIdFor(accountId) === info.workerId;
         });
+        for (const id of ofWorker) if (queued.has(id)) exitedSince.add(id);
+        const ids = ofWorker.filter(id => !queued.has(id));
         if (ids.length === 0) return;
         for (const id of ids) queued.add(id);
         opts.log?.warn(`worker ${info.workerId} exited; loading ${ids.length} pool sponsor(s) again in ${Math.round(delayMs / 1000)}s`);

@@ -336,6 +336,27 @@ describe('rewarmSponsorsAfterWorkerExit', () => {
         stop();
     });
 
+    it('loads a sponsor once more when its worker exits during the load', async () => {
+        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        await resolvedOnce(db);
+        let failWait!: (err: Error) => void;
+        walletWaitForSyncedStateMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { failWait = reject; }));
+        const stop = rewarmSponsorsAfterWorkerExit({ db, encryptionKey: TEST_KEY, facadeConfig: cfg, delayMs: 10_000, log: { info: () => {}, warn: () => {} } });
+        exit('exit');
+        await vi.advanceTimersByTimeAsync(10_000);
+        await settle();
+        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledTimes(1);
+        exit('exit'); // the worker goes while the sponsor waits for the tip
+        failWait(new Error('wallet worker exited'));
+        await settle();
+        await vi.advanceTimersByTimeAsync(20_000);
+        await settle();
+        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledTimes(2);
+        stop();
+    });
+
     it('retries a failed load with a doubled wait and stops on shutdown', async () => {
         const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         await resolvedOnce(db);

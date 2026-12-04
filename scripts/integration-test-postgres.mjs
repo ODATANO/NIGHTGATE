@@ -3,6 +3,7 @@
 // Env: NIGHTGATE_PG_URL, else a throwaway postgres:16 container on port 15432 is used (needs Docker).
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -482,6 +483,42 @@ try {
         renamedRows >= 3 && renamedKinds === 'proveFieldPredicate,purgeExpired' && renamedGrant?.allowedactions === '["sponsorUnbound","sponsorSwap"]',
         `${renamedRows} ${renamedKinds} ${renamedGrant?.allowedactions}`);
     ok('postgres: a second run renames nothing', await renameStoredActions(db) === 0);
+
+    // ---- A failed write inside a state read does not end the read ----------
+    // A row lock makes the write of the deploy state reach the time limit of the read's transaction.
+    const { contractStateAt } = require('./srv/crawler/contract-state.js');
+    const deployState = Buffer.from('deploy state of the lane');
+    const deployAddress = 'cd'.repeat(32);
+    // A read uses a stored action only at a height the index covers.
+    await db.run(cds.ql.DELETE.from('midnight.SyncState'));
+    await db.run(cds.ql.INSERT.into('midnight.SyncState').entries({ ID: 'SINGLETON', syncStatus: 'stopped', lastIndexedHeight: 100, chainHeight: 100, consecutiveErrors: 0 }));
+    await db.run(cds.ql.INSERT.into('midnight.ContractActions').entries({
+        ID: 'lane-deploy', blockHeight: 10, indexInBlock: 0, actionIndex: 0, contractAddress: deployAddress, actionType: 'DEPLOY',
+        stateHash: createHash('sha256').update(deployState).digest('hex'), stateSize: deployState.length, transaction_ID: 'lane-deploy-tx'
+    }));
+    const fetchDeployState = async () => ({ height: 10, state: deployState.toString('base64'), zswapState: null, blockHash: null, ledgerParameters: null });
+    const readDeployState = (timeoutMs) => db.tx(async (tx) => {
+        if (timeoutMs) await tx.run(`SET LOCAL statement_timeout = ${timeoutMs}`);
+        return contractStateAt(tx, deployAddress, 10, fetchDeployState, async () => null);
+    });
+    const deployStateStored = async () => (await db.run(cds.ql.SELECT.one.from('midnight.ContractActions').columns('state').where({ ID: 'lane-deploy' })))?.state != null;
+    const rowHolder = pgClient();
+    await rowHolder.connect();
+    try {
+        await rowHolder.query('BEGIN');
+        await rowHolder.query("SELECT 1 FROM midnight_contractactions WHERE id = 'lane-deploy' FOR UPDATE");
+        let answered = null;
+        const readErr = await caught(async () => { answered = await readDeployState(300); });
+        ok('postgres: a state read answers when the write of the deploy state fails',
+            !readErr && answered?.source === 'indexer' && answered.verified === true && !(await deployStateStored()), readErr ? `${readErr.code}: ${readErr.message}` : `source ${answered?.source}, verified ${answered?.verified}`);
+        await rowHolder.query('ROLLBACK');
+        await readDeployState(0);
+        const fromDatabase = await readDeployState(0);
+        ok('postgres: the next state read stores the deploy state and serves it from the database',
+            await deployStateStored() && fromDatabase?.source === 'history', `source ${fromDatabase?.source}, stored ${await deployStateStored()}`);
+    } finally {
+        await rowHolder.end();
+    }
 
     // ---- A read that takes too long is stopped ------------------------------
     // A lock on the table makes the read wait, so it reaches its time limit at a known moment.
