@@ -20,7 +20,7 @@ export interface PassPosition {
 export async function readPassWindow(db: cds.DatabaseService, column: PassCursorColumn, lagBlocks: number): Promise<{ start: PassPosition; from: number; ceiling: number } | null> {
     // Cursor and rollback counter are read together. With two reads, a rollback in between
     // could pair an old cursor with a new counter, and the final check would not notice.
-    const sync: Pick<SyncState, PassCursorColumn | 'lastIndexedHeight' | 'reorgGeneration'> | undefined = await db.run(
+    const sync: Pick<SyncState, PassCursorColumn | 'lastIndexedHeight' | 'reorgGeneration'> | null | undefined = await db.run(
         SELECT.one.from(SyncState).columns(column, 'lastIndexedHeight', 'reorgGeneration').where({ ID: 'SINGLETON' })
     );
     if (!sync) return null;
@@ -69,7 +69,7 @@ export async function advancePassCursor(db: cds.DatabaseService, column: PassCur
     let advanced = false;
     await db.tx(async (tx) => {
         const generation = await lockReorgGeneration(tx);
-        const current: Pick<SyncState, PassCursorColumn> | undefined = await tx.run(
+        const current: Pick<SyncState, PassCursorColumn> | null | undefined = await tx.run(
             SELECT.one.from(SyncState).columns(column).where({ ID: 'SINGLETON' })
         );
         const now = current?.[column] == null ? null : Number(current[column]);

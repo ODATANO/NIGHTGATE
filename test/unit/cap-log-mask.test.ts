@@ -27,7 +27,6 @@ describe('agent token never reaches the JSON request log', () => {
     });
 
     it('the server entry loads the mask bootstrap before any other Nightgate module (imports evaluate in order)', () => {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const fs = require('node:fs'); const path = require('node:path');
         const read = (p: string) => fs.readFileSync(path.resolve(__dirname, '../..', p), 'utf8') as string;
         const firstImport = (src: string) => { const m = src.match(/^import .*$/m); return m ? m[0] : ''; };
@@ -38,7 +37,6 @@ describe('agent token never reaches the JSON request log', () => {
     });
 
     it("CAP's json formatter prints *** for x-agent-token once the mask is configured", () => {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const format = require('@sap/cds/lib/log/format/json');
         const env: any = (cds as any).env;
         const before = env.log.mask_headers;

@@ -13,7 +13,6 @@ vi.mock('../../src/txbuilder/wallet-tx.mjs', () => ({
     openTx: async (handle: unknown) => ({ opened: handle })
 }));
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 // The one question to the indexer before a wallet starts is answered here; its own tests ask a stand-in indexer.
 const indexerCheck = vi.hoisted(() => ({ calls: [] as Array<[string, string]>, fail: null as Error | null }));
 vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) => ({

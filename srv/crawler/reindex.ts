@@ -45,7 +45,7 @@ export function reindexInProgress(): ReindexProgress | null {
 
 /** The height an unfinished rollback must still reach, null when none is open. */
 export async function pendingReindexHeight(db: DbService): Promise<number | null> {
-    const row: { reindexTargetHeight?: number | string | null } | undefined = await db.tx((tx) => tx.run(
+    const row: { reindexTargetHeight?: number | string | null } | null | undefined = await db.tx((tx) => tx.run(
         SELECT.one.from(SyncState).columns('reindexTargetHeight').where({ ID: 'SINGLETON' })
     ));
     return row?.reindexTargetHeight == null ? null : Number(row.reindexTargetHeight);
@@ -60,7 +60,7 @@ export function startReindex(db: DbService, fromHeight: number, crawler: Reindex
 }
 
 async function runReindex(db: DbService, progress: ReindexProgress, crawler: ReindexCrawlerControl, sliceBlocks: number): Promise<ReindexOutcome> {
-    let resume = false;
+    let resume: boolean;
     try {
         resume = await crawler.stop();
         await rollbackInSlices(db, progress, await saveTarget(db, progress.requestedHeight), sliceBlocks);
@@ -82,7 +82,7 @@ async function runReindex(db: DbService, progress: ReindexProgress, crawler: Rei
 // An open lower target stays: the blocks above it may still hold the old data.
 async function saveTarget(db: DbService, height: number): Promise<number> {
     return db.tx(async (tx) => {
-        const row: { reindexTargetHeight?: number | string | null } | undefined = await tx.run(
+        const row: { reindexTargetHeight?: number | string | null } | null | undefined = await tx.run(
             SELECT.one.from(SyncState).columns('reindexTargetHeight').where({ ID: 'SINGLETON' })
         );
         const target = row?.reindexTargetHeight == null ? height : Math.min(height, Number(row.reindexTargetHeight));
@@ -95,7 +95,7 @@ async function rollbackInSlices(db: DbService, progress: ReindexProgress, target
     for (;;) {
         // Every read runs in the slice's own transaction, never in the caller's request transaction.
         const { sliceFrom, result } = await db.tx(async (tx) => {
-            const top: { height?: number } | undefined = await tx.run(
+            const top: { height?: number } | null | undefined = await tx.run(
                 SELECT.one.from(Blocks).columns('height').where({ height: { '>=': target } }).orderBy('height desc')
             );
             const from = top?.height == null ? target : Math.max(target, Number(top.height) - sliceBlocks + 1);
@@ -145,7 +145,7 @@ export interface ChainAdoption {
 /** The highest stored block the node's finalized chain also has, searched between the lowest stored block and `top`. Null when it has none. */
 async function lastCommonBlock(db: DbService, node: FinalizedChain, lowest: number, top: number): Promise<number | null> {
     const same = async (height: number): Promise<boolean> => {
-        const stored: Pick<Block, 'hash'> | undefined = await db.run(SELECT.one.from(Blocks).columns('hash').where({ height }));
+        const stored: Pick<Block, 'hash'> | null | undefined = await db.run(SELECT.one.from(Blocks).columns('hash').where({ height }));
         const onNode = bareHex(await node.hashAt(height));
         if (!stored?.hash || !onNode) throw new Error(`block ${height} cannot be compared: ${stored?.hash ? 'the node does not answer for it' : 'it is not stored'}`);
         return stored.hash === onNode;

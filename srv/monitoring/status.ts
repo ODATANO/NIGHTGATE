@@ -34,7 +34,7 @@ import { absorbedCrawlerFaults } from '../crawler/crawler-fault-guard';
 import { getActiveNodeProvider } from '../crawler/index';
 import { readNodeHead, type NodeHeadReading } from '../crawler/node-head-watch';
 import { readNodeInfo } from './node-info';
-import type { DbRunner } from '../utils/db-types';
+import { countIn, type DbRunner } from '../utils/db-types';
 import type { getReadiness, getRuntimeInfo, getWorkerStatus } from '#cds-models/NightgateIndexerService';
 
 type WorkerStatus = NonNullable<Awaited<ReturnType<typeof getWorkerStatus>>>;
@@ -281,20 +281,18 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     const jobCounts = new Map<string, number>();
     let oldestQueuedSeconds = 0;
     try {
-        const grouped: Array<{ status?: string; count?: number }> = await db.run(
+        const grouped = await db.run(
             SELECT.from(BackgroundJobs)
                 .columns('status', 'count(*) as count')
                 .where({ status: { in: OPEN_JOB_STATUSES } })
                 .groupBy('status')
         ) || [];
-        for (const row of grouped) jobCounts.set(row.status ?? 'unknown', Number(row.count ?? 0));
+        for (const row of grouped) jobCounts.set(row.status ?? 'unknown', countIn(row));
 
-        const oldestRows: Array<{ oldest?: string | null }> = await db.run(
-            SELECT.from(BackgroundJobs)
-                .columns('min(createdAt) as oldest')
-                .where({ status: 'pending' })
-        ) || [];
-        const oldestMs = oldestRows[0]?.oldest ? new Date(oldestRows[0].oldest).getTime() : NaN;
+        const oldest = await db.run(
+            SELECT.one.from(BackgroundJobs).columns('createdAt').where({ status: 'pending', createdAt: { '!=': null } }).orderBy('createdAt')
+        );
+        const oldestMs = oldest?.createdAt ? new Date(oldest.createdAt).getTime() : NaN;
         if (Number.isFinite(oldestMs)) oldestQueuedSeconds = Math.max(0, (Date.now() - oldestMs) / 1000);
     } catch {
         // Metrics must keep working while the schema is being updated or the database has problems.

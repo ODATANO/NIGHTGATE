@@ -80,7 +80,7 @@ import { HEX64_RE } from '../../srv/utils/hex-patterns';
 
 function makeDbWithSession(row: Record<string, any> | null) {
     return {
-        run: vi.fn(async (q: any) => {
+        run: vi.fn(async (q: any): Promise<any> => {
             const from = q?.SELECT?.from;
             const entity = typeof from === 'string' ? from : from?.ref?.[0];
             if (entity === 'midnight.AccountKeys') return null;   // no account key yet
@@ -221,7 +221,7 @@ describe('buildWalletMaterialForSession', () => {
         // Capture the query so we can confirm the WHERE is user-scoped; return
         // null so a foreign/absent match surfaces as SessionNotFoundError.
         let captured: any;
-        const db = { run: vi.fn(async (q: any) => { captured = q; return null; }) };
+        const db = { run: vi.fn(async (q: any): Promise<any> => { captured = q; return null; }) };
         await expect(buildWalletMaterialForSession({
             sessionId: 's1', expectedUserId: 'owner-1', db, encryptionKey: TEST_KEY
         })).rejects.toBeInstanceOf(SessionNotFoundError);
@@ -232,7 +232,7 @@ describe('buildWalletMaterialForSession', () => {
 
     test('omits the userId filter when expectedUserId is not provided', async () => {
         let captured: any;
-        const db = { run: vi.fn(async (q: any) => { captured = q; return null; }) };
+        const db = { run: vi.fn(async (q: any): Promise<any> => { captured = q; return null; }) };
         await expect(buildWalletMaterialForSession({
             sessionId: 's1', db, encryptionKey: TEST_KEY
         })).rejects.toBeInstanceOf(SessionNotFoundError);

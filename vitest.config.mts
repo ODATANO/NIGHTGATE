@@ -17,7 +17,7 @@ export default defineConfig({
             // cds-typer models; mirrors the tsconfig `#cds-models/*` path.
             {
                 find: /^#cds-models\/(.*)$/,
-                replacement: path.resolve(__dirname, '@cds-models') + '/$1/index.js'
+                replacement: path.resolve(import.meta.dirname, '@cds-models') + '/$1/index.js'
             }
         ]
     },

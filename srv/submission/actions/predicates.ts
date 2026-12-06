@@ -953,7 +953,7 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
         if (!predicateAttestationId) return req.reject(400, 'predicateAttestationId is required');
         if (!checkRateClass('read', 'read', req)) return;
 
-        const row: PredicateAttestation | undefined = await db.run(
+        const row: PredicateAttestation | null | undefined = await db.run(
             SELECT.one.from(PredicateAttestations).where({ ID: predicateAttestationId })
         );
         if (!row) return req.reject(404, `PredicateAttestation ${predicateAttestationId} not found`);

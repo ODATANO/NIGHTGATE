@@ -2,6 +2,7 @@ using { midnight } from '../db/schema';
 
 @path: '/odata/v4/midnight-analytics'
 @requires: 'authenticated-user'
+@impl: './analytics-service.js'
 service NightgateAnalyticsService {
 
     /** One row per block with its transaction count. Each row costs a count query, so read page by page. */

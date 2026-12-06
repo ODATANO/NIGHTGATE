@@ -49,7 +49,6 @@ export function stripNullsForNotNull(orderBy: OrderTerm[], rendered: string[], s
 export function installPostgresOrderNulls(): boolean {
     let PostgresService: { CQN2SQL?: { prototype: Record<string | symbol, unknown> } };
     try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         PostgresService = require('@cap-js/postgres/lib/PostgresService');
     } catch {
         log.warn('@cap-js/postgres not installed; ORDER BY keeps the NULLS clause (indexes will not serve ordered reads)');

@@ -16,12 +16,9 @@ import crypto from 'node:crypto';
 };
 const cap = cds.test(__dirname + '/../..');
 // The booted service runs the compiled module: spy on the one Node loaded, never on a vi.mock.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const workerClient = require('../../srv/midnight/wallet-worker-client');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const offersModule = require('../../srv/submission/swap-offers');
 const boardActions = require('../../srv/submission/actions/swap-offers');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const boardStatusModule = require('../../srv/submission/board-status');
 
 const API = '/odata/v4/midnight';
@@ -239,7 +236,7 @@ describe('offer board over HTTP', () => {
         const db = await cds.connect.to('db');
         const closed = await offersModule.closeSwapOffersByNullifiers(db, [shared.toUpperCase(), 'junk'], 'ee'.repeat(32));
         expect(closed.sort()).toEqual([a.data.offerId, b.data.offerId].sort());
-        const rows = await db.run(cds.ql.SELECT.from('midnight.SwapOffers').columns('ID', 'status', 'filledTxHash').where({ ID: [a.data.offerId, b.data.offerId, c.data.offerId] }));
+        const rows = await db.run(cds.ql.SELECT.from('midnight.SwapOffers').columns('ID', 'status', 'filledTxHash').where({ ID: [a.data.offerId, b.data.offerId, c.data.offerId] })) as any[];
         const byId = Object.fromEntries(rows.map((r: any) => [r.ID, r]));
         expect(byId[a.data.offerId]).toMatchObject({ status: 'filled', filledTxHash: 'ee'.repeat(32) });
         expect(byId[b.data.offerId].status).toBe('filled');

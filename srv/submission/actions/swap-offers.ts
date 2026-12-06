@@ -163,14 +163,14 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
         };
         const load = async (now: Date): Promise<ListedOffer[]> => {
             const nowIso = now.toISOString();
-            if (!wantTag) return (await db.run(offers(nowIso).limit(n)) as ListedOffer[] | undefined) ?? [];
+            if (!wantTag) return (await db.run(offers(nowIso).limit(n))) ?? [];
             // Tags are stored as JSON text. The database keeps the rows whose text holds the quoted tag, the exact check follows per row.
             // Page through IDs and tags until enough offers match, then load only those offers.
             const tagged = (): ReturnType<typeof offers> => offers(nowIso).where`contains(tags, ${JSON.stringify(wantTag)})`;
             const ids: string[] = [];
             const page = MAX_LIST_LIMIT * 4;
             for (let offset = 0; ids.length < n; offset += page) {
-                const heads = (await db.run(tagged().columns('ID', 'tags').limit(page, offset)) as Array<Pick<SwapOffer, 'ID' | 'tags'>> | undefined) ?? [];
+                const heads: Array<Pick<SwapOffer, 'ID' | 'tags'>> = (await db.run(tagged().columns('ID', 'tags').limit(page, offset))) ?? [];
                 for (const h of heads) {
                     if (parseJsonStringList(h.tags).includes(wantTag)) ids.push(h.ID);
                     if (ids.length >= n) break;
@@ -178,7 +178,7 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
                 if (heads.length < page) break;
             }
             if (ids.length === 0) return [];
-            const rows = (await db.run(listed().where({ ID: { in: ids } })) as ListedOffer[] | undefined) ?? [];
+            const rows: ListedOffer[] = (await db.run(listed().where({ ID: { in: ids } }))) ?? [];
             const order = new Map(ids.map((id, i) => [id, i]));
             return rows.sort((a, b) => (order.get(a.ID) ?? 0) - (order.get(b.ID) ?? 0));
         };
@@ -193,7 +193,7 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
             const tie = offers(nowIso);
             tie.SELECT.where = [...(tie.SELECT.where ?? []), 'and', changedAtExpr(nowIso), '=', { val: last }];
             const seen = new Set(rows.map(r => r.ID));
-            const more = ((await db.run(tie) as ListedOffer[] | undefined) ?? [])
+            const more = ((await db.run(tie)) ?? [])
                 .filter(r => !seen.has(r.ID) && (!wantTag || parseJsonStringList(r.tags).includes(wantTag)));
             return [...rows, ...more];
         };

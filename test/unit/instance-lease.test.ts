@@ -105,7 +105,7 @@ describe('insert failures', () => {
     const stub = (insertError: () => Error) => {
         const calls = { insert: 0 };
         const db = {
-            run: async (q: any) => {
+            run: async (q: any): Promise<any> => {
                 if (q?.INSERT) { calls.insert++; throw insertError(); }
                 if (q?.SELECT) return undefined;
                 return 0;

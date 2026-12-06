@@ -361,7 +361,7 @@ describe('startJob: insert row + return jobId', () => {
         const parent = {
             ID: 'parent-granted', kind: 'workflow', sessionId: 'sess-1', requestedBy: 'alice', grantId: 'grant-7', commandVersion: 1
         } as any;
-        const childPromise = runChildCommand<{ txHash: string }>({
+        const childPromise = runChildCommand({
             parent, kind: 'childOfGrant', step: 'one', commandVersion: 1, request: {}, command: { op: 'submit' }
         });
         await flushSpawn();
@@ -397,7 +397,7 @@ describe('startJob: insert row + return jobId', () => {
             ID: 'parent-busy', kind: 'workflow', sessionId: 'sess-1', requestedBy: 'alice', commandVersion: 1
         } as any;
 
-        const firstPromise = runChildCommand<{ txHash: string }>({
+        const firstPromise = runChildCommand({
             parent, kind: 'childStep', step: 'one', commandVersion: 1,
             request: { step: 'one' }, command: { op: 'submit' }
         });
@@ -444,13 +444,13 @@ describe('startJob: insert row + return jobId', () => {
             parent, kind: 'childStep', step: 'submit-one', commandVersion: 1,
             request: { step: 'submit-one' }, command: { op: 'submit' }
         };
-        const firstPromise = runChildCommand<{ txHash: string }>(args);
+        const firstPromise = runChildCommand(args);
         await flushSpawn();
         const first = await firstPromise;
-        const second = await runChildCommand<{ txHash: string }>(args);
+        const second = await runChildCommand(args);
 
-        expect(first.txHash).toBe('0xchild');
-        expect(second.txHash).toBe('0xchild');
+        expect(first).toEqual({ txHash: '0xchild' });
+        expect(second).toEqual({ txHash: '0xchild' });
         expect(processor).toHaveBeenCalledTimes(1);
         const children = [...rows.values()].filter(row => row.parentJobId === 'parent-1');
         expect(children).toHaveLength(1);

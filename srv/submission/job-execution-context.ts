@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertLeaseHeld } from '../utils/instance-lease';
+import type { DbRunner } from '../utils/db-types';
 
 // The node surely rejected the attempt, but saving that to the database failed. `settleRejectedSponsorAttempts` retries the save every tick.
 // The indexer cannot resolve it, because the transaction never reached a mempool.
@@ -21,14 +22,11 @@ export interface ExternalSubmissionHandle {
     firstBoundary?: boolean;
 }
 
-/** Anything that runs a CQL statement: the db service or one transaction of it. */
-export type StatementRunner = { run: (q: unknown) => Promise<unknown> };
-
 interface JobExecutionContext {
     reportExternalExecution: (handle: ExternalSubmissionHandle) => Promise<void>;
     reportSubmitted: (handle: ExternalSubmissionHandle) => Promise<void>;
-    markBroadcastOn: (runner: StatementRunner, handle: ExternalSubmissionHandle) => Promise<void>;
-    markSubmissionRejectedOn: (runner: StatementRunner, handle: ExternalSubmissionHandle) => Promise<void>;
+    markBroadcastOn: (runner: DbRunner, handle: ExternalSubmissionHandle) => Promise<void>;
+    markSubmissionRejectedOn: (runner: DbRunner, handle: ExternalSubmissionHandle) => Promise<void>;
 }
 
 const storage = new AsyncLocalStorage<JobExecutionContext>();
@@ -51,7 +49,7 @@ export async function reportExternalExecution(handle: ExternalSubmissionHandle):
 }
 
 /** Marks the job as broadcast inside the caller's transaction, so it commits with the attempt row and the deploy budget reservation. */
-export async function reportBroadcastOn(runner: StatementRunner, handle: ExternalSubmissionHandle): Promise<void> {
+export async function reportBroadcastOn(runner: DbRunner, handle: ExternalSubmissionHandle): Promise<void> {
     // A process that lost its instance lease throws here, so its worker never broadcasts.
     await assertLeaseHeld(runner);
     await storage.getStore()?.markBroadcastOn(runner, handle);
@@ -60,6 +58,6 @@ export async function reportBroadcastOn(runner: StatementRunner, handle: Externa
 /**
  * Removes a rejected transaction id from the job inside the caller's transaction, so it commits with the attempt row and the deploy refund. Throws if the job's stored id changed meanwhile.
  */
-export async function reportSubmissionRejectedOn(runner: StatementRunner, handle: ExternalSubmissionHandle): Promise<void> {
+export async function reportSubmissionRejectedOn(runner: DbRunner, handle: ExternalSubmissionHandle): Promise<void> {
     await storage.getStore()?.markSubmissionRejectedOn(runner, handle);
 }

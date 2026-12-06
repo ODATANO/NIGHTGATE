@@ -7,9 +7,10 @@ import { attachHexInput } from './utils/hex-input';
 import { attachInt64Results } from './utils/numbers';
 import { attachReadLimits } from './utils/runtime-gate';
 import { attachIndexedReads } from './utils/indexed-reads';
+import { countOf, type DbRunner } from './utils/db-types';
 
 export default class NightgateAnalyticsService extends cds.ApplicationService {
-    private db!: cds.DatabaseService;
+    private db!: DbRunner;
 
     async init(): Promise<void> {
         this.on('error', normalizeHttpError);
@@ -19,39 +20,19 @@ export default class NightgateAnalyticsService extends cds.ApplicationService {
         attachInt64Results(this);
         this.db = await cds.connect.to('db');
 
-        this.on('getBlockCount', async () => {
-            const result = await this.db.run(
-                SELECT.one.from(Blocks).columns('count(*) as count')
-            );
-            return result?.count ?? 0;
-        });
+        this.on('getBlockCount', () => countOf(this.db, SELECT.one.from(Blocks).columns('count(*) as count')));
 
-        this.on('getTransactionCount', async () => {
-            const result = await this.db.run(
-                SELECT.one.from(Transactions).columns('count(*) as count')
-            );
-            return result?.count ?? 0;
-        });
+        this.on('getTransactionCount', () => countOf(this.db, SELECT.one.from(Transactions).columns('count(*) as count')));
 
-        this.on('getContractCount', async () => {
-            const result = await this.db.run(
-                SELECT.one.from(ContractActions)
-                    .columns('count(distinct contractAddress) as count')
-            );
-            return result?.count ?? 0;
-        });
+        this.on('getContractCount', () => countOf(this.db, 
+            SELECT.one.from(ContractActions).columns('count(distinct contractAddress) as count')
+        ));
 
         this.on('getAverageTransactionsPerBlock', async () => {
-            const blocks = await this.db.run(
-                SELECT.one.from(Blocks).columns('count(*) as count')
-            );
-            const txs = await this.db.run(
-                SELECT.one.from(Transactions).columns('count(*) as count')
-            );
-
-            const blockCount = blocks?.count ?? 0;
+            const blockCount = await countOf(this.db, SELECT.one.from(Blocks).columns('count(*) as count'));
+            const txCount = await countOf(this.db, SELECT.one.from(Transactions).columns('count(*) as count'));
             if (blockCount === 0) return 0;
-            return Math.round(((txs?.count ?? 0) / blockCount) * 100) / 100;
+            return Math.round((txCount / blockCount) * 100) / 100;
         });
 
         await super.init();

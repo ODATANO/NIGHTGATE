@@ -362,7 +362,6 @@ The CAP configuration chooses the database. SQLite runs one instance. The image 
 ```
 
 - Inject credentials through a CAP service binding or `cds_requires_db_credentials_*`.
-- `package.json` sets `cds.features.use_generic_pool: true`. `CDS_CONFIG` or `CDS_FEATURES_USE__GENERIC__POOL` overrides it.
 - The image uses pool `{ max: 20, acquireTimeoutMillis: 30000, destroyTimeoutMillis: 5000 }` and client `{ connectionTimeoutMillis: 10000 }`.
 - Run `cds deploy --profile production` before the first start. Back up before each upgrade.
 - SQLite to PostgreSQL: [docker.md#postgresql](docker.md#postgresql).

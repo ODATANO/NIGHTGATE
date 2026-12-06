@@ -139,7 +139,7 @@ export async function checkSigningSession(
 ): Promise<{ ok: true; session: Row<WalletSession, 'sessionId'>; encryptedViewingKey: string } | SessionRefusal> {
     const where: Record<string, unknown> = { sessionId, isActive: true };
     if (userId !== undefined) where.userId = userId;
-    const session: Row<WalletSession, 'sessionId'> | undefined = await runWithoutAmbientTx(() => db.run(
+    const session: Row<WalletSession, 'sessionId'> | null | undefined = await runWithoutAmbientTx(() => db.run(
         SELECT.one.from(WalletSessions).where(where)
     ));
     if (!session) {

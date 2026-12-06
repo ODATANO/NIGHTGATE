@@ -32,6 +32,7 @@ import {
     type BuiltContentRoot
 } from '@odatano/contract-kit';
 import { BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
+import { isJobObject, parseJobJson } from './job-json';
 
 import { NightgateError, errorMessage } from '../utils/errors';
 import { attestAgentOutput, prepareDocumentProof, prepareMembershipSet, type anchorDocument } from '#cds-models/NightgateService';
@@ -87,14 +88,15 @@ export function agentOutputProducedAt(contentType: string | null | undefined, me
 }
 
 async function recordedProducedAt(sessionId: string, idempotencyKey: string, userId: string | undefined): Promise<string | null> {
-    const job: BackgroundJob | undefined = await cds.db.run(
+    const job: BackgroundJob | null | undefined = await cds.db.run(
         SELECT.one.from(BackgroundJobs).columns('request')
             .where({ sessionId, kind: 'anchorDocument', idempotencyKey, requestedBy: userId ?? null })
             .orderBy('createdAt desc')
     );
     if (!job?.request) return null;
     try {
-        const producedAt = JSON.parse(job.request)?.producedAt;
+        const request = parseJobJson(job.request);
+        const producedAt = isJobObject(request) ? request.producedAt : undefined;
         return typeof producedAt === 'string' ? producedAt : null;
     } catch { return null; }
 }

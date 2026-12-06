@@ -130,9 +130,9 @@ export async function recordDeployedContracts(db: DbRunner, grantId: string, add
     if (!grantId || fresh.length === 0) return;
     await withKeyedLock(`agent-grant-deploys:${grantId}`, async () => {
         try {
-            const grant: AgentGrant | null = await runWithoutAmbientTx(() => db.run(
+            const grant: AgentGrant | null | undefined = await runWithoutAmbientTx(() => db.run(
                 SELECT.one.from(AgentGrants).where({ ID: grantId })
-            )) as AgentGrant | null;
+            ));
             if (!grant) return;
             const current = parseJsonStringList(grant.deployedContracts);
             const merged = [...current];
@@ -155,9 +155,9 @@ export async function recordMintedTokenTypes(db: DbRunner, grantId: string, type
     if (!grantId || fresh.length === 0) return;
     await withKeyedLock(`agent-grant-mints:${grantId}`, async () => {
         try {
-            const grant: AgentGrant | null = await runWithoutAmbientTx(() => db.run(
+            const grant: AgentGrant | null | undefined = await runWithoutAmbientTx(() => db.run(
                 SELECT.one.from(AgentGrants).where({ ID: grantId })
-            )) as AgentGrant | null;
+            ));
             if (!grant) return;
             const current = parseJsonStringList(grant.mintedTokenTypes);
             const added = fresh.filter(t => !current.includes(t));
@@ -180,7 +180,7 @@ export async function recordMintedTokenTypes(db: DbRunner, grantId: string, type
 /** Reserves deploys from the grant's deploy budget before sending, all or nothing. Run it in the transaction that inserts the attempt row. */
 export async function reserveDeployBudget(runner: DbRunner, grantId: string, count: number): Promise<boolean> {
     if (!grantId || !Number.isInteger(count) || count < 1) return false;
-    const grant = await runner.run(SELECT.one.from(AgentGrants).where({ ID: grantId })) as AgentGrant | null;
+    const grant = await runner.run(SELECT.one.from(AgentGrants).where({ ID: grantId }));
     if (!grant || grant.isActive === false || grant.allowDeploy !== true) return false;
     const max = grant.maxDeploys ?? 1;
     const updated = await runner.run(
@@ -208,7 +208,7 @@ export const DEFAULT_MAINTENANCE_UPDATES = 8;
 /** Reserves maintenance updates from the grant's budget before sending, all or nothing. Run it in the transaction that inserts the attempt row. */
 export async function reserveMaintenanceBudget(runner: DbRunner, grantId: string, count: number): Promise<boolean> {
     if (!grantId || !Number.isInteger(count) || count < 1) return false;
-    const grant = await runner.run(SELECT.one.from(AgentGrants).where({ ID: grantId })) as AgentGrant | null;
+    const grant = await runner.run(SELECT.one.from(AgentGrants).where({ ID: grantId }));
     if (!grant || grant.isActive === false || grant.allowMaintenance !== true) return false;
     const max = grant.maxMaintenanceUpdates ?? DEFAULT_MAINTENANCE_UPDATES;
     const updated = await runner.run(
@@ -247,7 +247,7 @@ export function grantRowPolicy(row: AgentGrant): GrantRowPolicy {
 }
 
 export async function currentGrantRow(runner: DbRunner, grantId: string): Promise<AgentGrant | null> {
-    const grant = await runner.run(SELECT.one.from(AgentGrants).where({ ID: grantId })) as AgentGrant | null;
+    const grant = await runner.run(SELECT.one.from(AgentGrants).where({ ID: grantId }));
     if (!grant || grant.isActive === false || grant.revokedAt || grantExpired(grant)) return null;
     return grant;
 }
@@ -691,7 +691,7 @@ export async function describeSponsorPolicy(db: DbRunner, grantId?: string | nul
         out.effectiveError = platform.floorError;
         return out;
     }
-    const row = await runWithoutAmbientTx(() => db.run(SELECT.one.from(AgentGrants).where({ ID: grantId }))) as AgentGrant | null;
+    const row = await runWithoutAmbientTx(() => db.run(SELECT.one.from(AgentGrants).where({ ID: grantId })));
     if (!row) return null;
     const active = row.isActive !== false && !row.revokedAt && !grantExpired(row);
     const grant: GrantSponsorPolicyView = {
@@ -737,7 +737,7 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         const refused = policyReject(shape.values);
         if (refused) { rejectRefusal(req, refused); return undefined; }
 
-        const session: WalletSession | undefined = await runWithoutAmbientTx(() => db.run(
+        const session: WalletSession | null | undefined = await runWithoutAmbientTx(() => db.run(
             SELECT.one.from(WalletSessions).where({ sessionId: data.sessionId, isActive: true, userId })
         ));
         if (!session) { req.reject(new SessionNotFoundError(data.sessionId)); return undefined; }
@@ -1077,7 +1077,7 @@ function checkGrantAdminRate(req: Request): boolean {
 async function loadOwnGrant(db: DbRunner, grantId: string, userId: string): Promise<AgentGrant | null> {
     return await runWithoutAmbientTx(() => db.run(
         SELECT.one.from(AgentGrants).where({ ID: grantId, userId })
-    )) as AgentGrant | null;
+    )) ?? null;
 }
 
 const chunksOf = <T>(list: T[], size = 500): T[][] => Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, (i + 1) * size));
@@ -1152,9 +1152,9 @@ export async function enforceAgentGrant(req: BatchPartRequest, db: DbRunner, ref
     if (!token.startsWith(TOKEN_PREFIX)) {
         return req.reject(401, 'invalid agent token');
     }
-    const grant: AgentGrant | null = await runWithoutAmbientTx(() => db.run(
+    const grant: AgentGrant | null | undefined = await runWithoutAmbientTx(() => db.run(
         SELECT.one.from(AgentGrants).where({ tokenHash: hashAgentToken(token), isActive: true })
-    )) as AgentGrant | null;
+    ));
     if (!grant) return req.reject(401, 'invalid agent token'); // same message, so it reveals nothing
     if (grantExpired(grant)) {
         return req.reject(410, 'agent grant expired');

@@ -19,9 +19,9 @@ vi.mock('@sap/cds', () => {
         env: { requires: { nightgate: {} } },
         ql: {
             SELECT: {
-                one: { from: vi.fn().mockReturnValue({ where: selectOneWhereSpy }) },
-                // The job gauges aggregate in SQL: .columns().where().groupBy(),
-                // and the oldest-pending read stops after .where().
+                // The oldest pending job is read with .columns().where().orderBy().
+                one: { from: vi.fn().mockReturnValue({ where: selectOneWhereSpy, columns: () => ({ where: () => ({ orderBy: vi.fn() }) }) }) },
+                // The job gauges aggregate in SQL: .columns().where().groupBy().
                 from: vi.fn().mockReturnValue({
                     columns: vi.fn().mockReturnValue({
                         where: (...args: unknown[]) => {
@@ -439,7 +439,7 @@ describe('buildMetricsText', () => {
                 { status: 'running', count: 1 },
                 { status: 'reconciliation_required', count: 1 }
             ])
-            .mockResolvedValueOnce([{ oldest: new Date(Date.now() - 120_000).toISOString() }]);
+            .mockResolvedValueOnce({ createdAt: new Date(Date.now() - 120_000).toISOString() });
         const text = await buildMetricsText(db);
         expect(text).toContain('odatano_nightgate_sync_lag 20');
         expect(text).toContain('odatano_nightgate_consecutive_errors 2');

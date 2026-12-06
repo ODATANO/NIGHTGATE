@@ -1254,7 +1254,7 @@ export async function sponsorUnboundTx(args: SponsorPolicyArgs & {
     const shortBackings = new Set<string>();
     let leased!: DustLease;
     let built: { dustUnproven: UnprovenLedgerTx; spentNonces: string[] } | undefined;
-    let stopRenewal: () => void = () => undefined;
+    let stopRenewal: () => void;
     for (let attempt = 0; ; attempt++) {
         leased = await acquireBacking(sponsor.sessionId, () => snapshotNotes(priced.ctime), needSpecks, leaseTtlMs, backingWaitMs, shortBackings, maxNotes);
         stopRenewal = keepDustLeaseAlive(leased, leaseTtlMs);

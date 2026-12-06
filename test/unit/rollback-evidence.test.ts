@@ -131,7 +131,6 @@ describe('rollbackIndexedDataFromHeight: submission evidence', () => {
     });
 
     it('bumps the reorg generation as the FIRST write of the rollback, atomically (the confirmer lock waits on it)', () => {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const src = require('node:fs').readFileSync(require('node:path').resolve(__dirname, '../../srv/crawler/rollback.ts'), 'utf8') as string;
         const body = src.slice(src.indexOf('export async function rollbackIndexedDataFromHeight'));
         const bump = body.indexOf('await bumpReorgGeneration(tx)');
@@ -139,7 +138,6 @@ describe('rollbackIndexedDataFromHeight: submission evidence', () => {
         expect(bump).toBeGreaterThan(0);
         expect(bump).toBeLessThan(firstOtherWrite);
         expect(body.split('await bumpReorgGeneration(tx)').length - 1).toBe(1);
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const helper = require('node:fs').readFileSync(require('node:path').resolve(__dirname, '../../srv/submission/reorg-generation.ts'), 'utf8') as string;
         expect(helper).toMatch(/SET reorgGeneration = COALESCE\(reorgGeneration, 0\) \+ 1/);
     });

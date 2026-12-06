@@ -66,7 +66,7 @@ process.env.SKIP_AUTO_INIT = 'true';
 
 let cds;
 try {
-    // The image's own CAP wiring: postgres kind injected, generic pool.
+    // The image's own CAP wiring with the postgres kind injected.
     const cfgMod = await import(pathToFileURL(path.join(repoRoot, 'docker/cds-config.mjs')).href);
     const cfg = cfgMod.cdsConfig(process.env, { dbOnly: true });
     process.env.CDS_CONFIG = JSON.stringify(cfg);

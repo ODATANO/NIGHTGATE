@@ -12,6 +12,7 @@ using {
 @requires: 'authenticated-user'
 // Disclosure content is up to 1 MiB of text, which JSON escaping can lengthen. Express allows 100 KB without this.
 @cds.server.body_parser.limit: '2mb'
+@impl: './nightgate-service.js'
 service NightgateService {
 
     /** The ledger parameters in effect at a block. */

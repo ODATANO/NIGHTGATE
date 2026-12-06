@@ -67,7 +67,7 @@ The script reads `NIGHTGATE_DB_PATH`, renames columns, adds tables, columns and 
 
 ## PostgreSQL
 
-`NIGHTGATE_DB_URL=postgres://user:pw@host:5432/db` selects PostgreSQL. The entrypoint runs `cds deploy` on every boot. `NIGHTGATE_DB_DEPLOY=never` skips it. Compose bundles `postgres:16-alpine` under `--profile postgres` with the password in `NIGHTGATE_PG_PASSWORD`.
+`NIGHTGATE_DB_URL=postgres://user:pw@host:5432/db` selects PostgreSQL. The entrypoint deploys the schema on every boot (`scripts/deploy-schema.mjs`). `NIGHTGATE_DB_DEPLOY=never` skips it. Compose bundles `postgres:16-alpine` under `--profile postgres` with the password in `NIGHTGATE_PG_PASSWORD`.
 
 - TLS through `sslmode`: `disable` or unset, `require` without certificate check, `verify-full` against system CAs or `sslrootcert=<pem file>`. Other values are refused.
 - Pool defaults: max 20, acquire timeout 30 s, connect timeout 10 s. CAP env vars override them, for example `cds_requires_db_pool_max=30`.
@@ -108,6 +108,7 @@ After three unhealthy checks it asks `getReadiness()` which check fails:
 - The log names the failing check and carries the server's checks and warnings. A decision that repeats every minute is written the first time and on every 15th check.
 - A server that still answers `getLiveness()` gets `NIGHTGATE_WATCHDOG_STOP_WAIT` seconds to save its wallet states before the restart, default 90. One that does not answer is stopped after 5.
 - No restart within `NIGHTGATE_WATCHDOG_START_GRACE` seconds of the start, default 900.
+- The server opens a new node connection only when the old one closes. Where `NIGHTGATE_NODE_URL` names several nodes behind one address, a connection to a node that stands is kept and the `node` check keeps failing. Restart the container by hand, or name one node.
 - `NIGHTGATE_CONTAINER` names the container, default `odatano-nightgate`. `NIGHTGATE_WATCHDOG_LOG` sets the log file, `NIGHTGATE_WATCHDOG_STATE_DIR` the directory of its counters, default `/run`. `NIGHTGATE_HOST_GUARD` names a command that can veto a restart.
 - The script needs a server of version 0.47.12 or later. An earlier server reports a stalled crawler as a failing `node` check, which this script does not restart.
 

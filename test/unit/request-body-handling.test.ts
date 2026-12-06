@@ -10,7 +10,6 @@ import { describe, it, expect, vi } from 'vitest';
     users: { 'operator-a': { password: 'a-secret', roles: [] } }
 };
 const cap = cds.test(__dirname + '/../..');
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const { redactInvalidJson } = require('../../srv/utils/http-errors');
 
 const API = '/odata/v4/midnight';

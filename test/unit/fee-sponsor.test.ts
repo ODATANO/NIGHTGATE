@@ -67,7 +67,7 @@ function makeDb(row: Record<string, any> | null) {
     const queries: any[] = [];
     return {
         queries,
-        run: vi.fn(async (q: any) => { queries.push(q); return row; })
+        run: vi.fn(async (q: any): Promise<any> => { queries.push(q); return row; })
     };
 }
 
@@ -214,7 +214,7 @@ describe('prewarmFeeSponsorPool (boot)', () => {
         process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1,sponsor-session-2';
         const order: string[] = [];
         const db = {
-            run: vi.fn(async (q: any) => {
+            run: vi.fn(async (q: any): Promise<any> => {
                 const id = JSON.stringify(q).includes('sponsor-session-1') ? 'sponsor-session-1' : 'sponsor-session-2';
                 order.push(`resolve:${id}`);
                 return id === 'sponsor-session-1' ? sponsorRow({ sessionId: id }) : null; // #2 unknown -> 404
@@ -242,7 +242,7 @@ describe('prewarmFeeSponsorPool (boot)', () => {
 
     it('a sponsor still behind at the sync budget is logged and the loop moves on; budget 0 skips the wait', async () => {
         process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
-        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         getOrBuildWalletFacadeMock.mockImplementation(async () => ({}));
         walletWaitForSyncedStateMock.mockImplementation(async () => { throw new Error('wallet sync stalled: no progress for 12 min'); });
         const warns: string[] = [];
@@ -257,7 +257,7 @@ describe('prewarmFeeSponsorPool (boot)', () => {
 
     it('publishes its progress for readiness: running while sponsors warm, finished with the counts afterwards', async () => {
         process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
-        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         const seen: boolean[] = [];
         getOrBuildWalletFacadeMock.mockImplementation(async () => { seen.push(readPrewarmState().running); return {}; });
         walletWaitForSyncedStateMock.mockImplementation(async () => ({ synced: true }));
@@ -307,7 +307,7 @@ describe('rewarmSponsorsAfterWorkerExit', () => {
     }
 
     it('loads the sponsors of an exited worker again after the delay', async () => {
-        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         await resolvedOnce(db);
         const warns: string[] = [];
         const stop = rewarmSponsorsAfterWorkerExit({ db, encryptionKey: TEST_KEY, facadeConfig: cfg, delayMs: 30_000, log: { info: () => {}, warn: (m) => warns.push(m) } });
@@ -323,7 +323,7 @@ describe('rewarmSponsorsAfterWorkerExit', () => {
     });
 
     it('ignores a planned stop, another worker and sponsors never resolved', async () => {
-        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         const stop = rewarmSponsorsAfterWorkerExit({ db, encryptionKey: TEST_KEY, facadeConfig: cfg, delayMs: 0 });
         exit('exit');
         await vi.advanceTimersByTimeAsync(1_000);
@@ -337,7 +337,7 @@ describe('rewarmSponsorsAfterWorkerExit', () => {
     });
 
     it('loads a sponsor once more when its worker exits during the load', async () => {
-        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         await resolvedOnce(db);
         let failWait!: (err: Error) => void;
         walletWaitForSyncedStateMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { failWait = reject; }));
@@ -358,7 +358,7 @@ describe('rewarmSponsorsAfterWorkerExit', () => {
     });
 
     it('retries a failed load with a doubled wait and stops on shutdown', async () => {
-        const db = { run: vi.fn(async () => sponsorRow({ sessionId: 'sponsor-session-1' })) };
+        const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         await resolvedOnce(db);
         getOrBuildWalletFacadeMock.mockImplementation(async () => { throw new Error('No response received from RPC endpoint in 60s'); });
         const stop = rewarmSponsorsAfterWorkerExit({ db, encryptionKey: TEST_KEY, facadeConfig: cfg, delayMs: 10_000, log: { info: () => {}, warn: () => {} } });

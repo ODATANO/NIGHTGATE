@@ -310,14 +310,12 @@ describe('typed action parameters are validated by CAP', () => {
         expect(inRange.status).toBe(200);
     });
 
-    test('the hex format of a list is left to the handler', async () => {
-        // CAP does not apply @assert.format to the items of a list.
+    test('the hex format of a list item is checked by CAP', async () => {
         const r = await cap.axios.post(`${API}/proveFieldPredicate`, {
             payloadHash: H('a'), fieldKey: H('b'), value: '1', fieldSalt: H('c'), threshold: '5', predicate: 'lessOrEqual',
             siblings: [H('1'), H('2'), H('3'), 'short'], dirs: [true, false, true, false],
             sessionId: '00000000-0000-4000-8000-000000000001', contractAddress: H('d')
         }, AUTH);
-        expect(r.status).toBe(400);
-        expect(r.data.error.message).toMatch(/siblings entries must be 64 hex/);
+        expect([r.status, r.data.error.code, r.data.error.target]).toEqual([400, 'ASSERT_FORMAT', 'siblings[3]']);
     });
 });

@@ -34,7 +34,6 @@ vi.mock('node:worker_threads', async () => {
             constructor(entry: string, opts?: unknown) {
                 const w = new FakeWorker(entry, opts);
                 workers.push(w);
-                // eslint-disable-next-line no-constructor-return
                 return w as any;
             }
         }

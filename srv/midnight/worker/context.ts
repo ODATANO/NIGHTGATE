@@ -234,9 +234,7 @@ export let resolvedSdkVersion: string | undefined;
 export function getSdkVersion(): string {
     if (resolvedSdkVersion) return resolvedSdkVersion;
     try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const fs = require('fs');
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const path = require('path');
         let pkgPath: string | undefined;
         // The package's `exports` map blocks require.resolve() of its package.json, so search the paths by hand.

@@ -787,7 +787,7 @@ describe('sponsored deploy budget is reserved at the submit-intent', () => {
             await hook({ txId, txHash: H(txId), contractAddress: address, circuits: ['<deploy>'], note: 'b', sponsorAccountId: 'acct-sponsor-1', deployed: [address] });
         } catch (e) {
             // a nack: no broadcast, the reason travels
-            throw new Error(`submit-intent rejected by the main thread: ${(e as Error).message}`);
+            throw new Error(`submit-intent rejected by the main thread: ${(e as Error).message}`, { cause: e });
         }
         return { txId, txHash: H(txId), circuits: ['<deploy>'], contractAddress: address, note: 'b', deployed: [address] };
     };
@@ -862,7 +862,7 @@ describe('sponsored deploy budget is reserved at the submit-intent', () => {
         try {
             await hook({ txId, txHash: H(txId), contractAddress: address, circuits: ['<maintenance>'], note: 'b', sponsorAccountId: 'acct-sponsor-1', maintained: [address] });
         } catch (e) {
-            throw new Error(`submit-intent rejected by the main thread: ${(e as Error).message}`);
+            throw new Error(`submit-intent rejected by the main thread: ${(e as Error).message}`, { cause: e });
         }
         return { txId, txHash: H(txId), circuits: ['<maintenance>'], contractAddress: address, note: 'b', maintained: [address] };
     };

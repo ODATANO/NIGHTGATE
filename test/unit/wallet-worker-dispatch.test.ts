@@ -2653,7 +2653,6 @@ describe('dust save epoch guard', () => {
         vi.useFakeTimers();
         const SESSION = 'session-epochrace-gggggggg';
         const undoAck = autoAckDustSaves();
-        let restoreSubmit: () => void = () => undefined;
         try {
             const facade = await initSession(SESSION);
             fakeParentPort.postMessage.mockClear();
@@ -2671,7 +2670,7 @@ describe('dust save epoch guard', () => {
             // epoch and pushes the snapshot.
             const freshDust = { start: vi.fn(async () => undefined), stop: vi.fn(), serializeState: vi.fn(async () => 'BLOB-DU') };
             dustRestore.mockReturnValueOnce(freshDust as any);
-            restoreSubmit = withSubmit(async () => { throw new Error('1014: Priority is too low'); });
+            const restoreSubmit = withSubmit(async () => { throw new Error('1014: Priority is too low'); });
             withSyncedWallet();
             const reply = await rpc('transferToken', {
                 sessionId: SESSION,

@@ -755,7 +755,7 @@ export class MidnightCrawler {
         if (!syncState?.lastIndexedHash) return;
         const indexed = Number(syncState.lastIndexedHeight ?? 0);
         const height = Math.min(indexed, tipHeight);
-        const local: Pick<Block, 'hash'> | undefined = height === indexed
+        const local: Pick<Block, 'hash'> | null | undefined = height === indexed
             ? { hash: syncState.lastIndexedHash }
             : await this.db.run(SELECT.one.from(Blocks).columns('hash').where({ height }));
         if (!local?.hash) return;
@@ -783,12 +783,12 @@ export class MidnightCrawler {
             // A head at or below our tip is on our chain if its parent is our block at newHeight - 1.
             // Only a different parent means a fork.
             if (newHeight === 0) return null; // never roll back genesis
-            const localParent: Block | undefined = await this.db.run(
+            const localParent: Block | null | undefined = await this.db.run(
                 SELECT.one.from(Blocks).columns('hash').where({ height: newHeight - 1 })
             );
             if (localParent?.hash === parentHash) {
                 // Same parent, but our block at this height can still be a different child.
-                const local: Block | undefined = await this.db.run(
+                const local: Block | null | undefined = await this.db.run(
                     SELECT.one.from(Blocks).columns('hash').where({ height: newHeight })
                 );
                 const canonical = local ? bareHex(await this.nodeProvider.getBlockHash(newHeight)) : null;
@@ -880,9 +880,9 @@ export class MidnightCrawler {
     }
 
     private async getSyncState(): Promise<SyncState | undefined> {
-        return this.db.run(
+        return (await this.db.run(
             SELECT.one.from(SyncState).where({ ID: 'SINGLETON' })
-        );
+        )) ?? undefined;
     }
 
     /** With `markErrored` false, the error is recorded but syncStatus is not changed, because a retry follows. */

@@ -169,7 +169,7 @@ export async function validateRuntimeRegistration(input: RuntimeRegistrationInpu
     if (!keyFiles.some(f => f.endsWith('.verifier'))) {
         throw new ContractRegistrationError(400, `zkConfigPath has no verifier keys under ${keysDir}`);
     }
-    let zkirIsDir = false;
+    let zkirIsDir: boolean;
     try { zkirIsDir = fs.statSync(path.join(zkConfigPath, 'zkir')).isDirectory(); } catch { zkirIsDir = false; }
     if (!zkirIsDir) {
         throw new ContractRegistrationError(400, `zkConfigPath has no zkir/ directory: ${zkConfigPath}`);
@@ -268,7 +268,7 @@ export async function unregisterContractAtRuntime(
 
 /** Runs at boot, after the config. Skips invalid rows and rows that clash with the config, but keeps them. Never throws. */
 export async function loadPersistedRegistrations(db: DbRunner): Promise<string[]> {
-    let rows: ContractRegistrationRow[] = [];
+    let rows: ContractRegistrationRow[];
     try {
         rows = (await db.run(SELECT.from(ContractRegistrations))) ?? [];
     } catch (e) {

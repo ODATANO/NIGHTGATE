@@ -16,7 +16,7 @@ vi.mock('@sap/cds', () => {
     const cds: any = {
         db: null,
         ql: {
-            SELECT: { from: vi.fn(() => selectChain) },
+            SELECT: { from: vi.fn(() => selectChain), one: { from: vi.fn(() => selectChain) } },
             INSERT: { into: vi.fn(() => ({ entries: insertEntries })) }
         },
         log: vi.fn(() => logs)

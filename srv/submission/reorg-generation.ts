@@ -10,7 +10,7 @@ const { SELECT } = cds.ql;
 
 
 export async function readReorgGeneration(runner: DbRunner): Promise<number> {
-    const row = await runner.run(SELECT.one.from(SyncState).columns('reorgGeneration').where({ ID: 'SINGLETON' })) as { reorgGeneration?: unknown } | null;
+    const row = await runner.run(SELECT.one.from(SyncState).columns('reorgGeneration').where({ ID: 'SINGLETON' }));
     const n = Number(row?.reorgGeneration ?? 0);
     return Number.isFinite(n) ? n : 0;
 }

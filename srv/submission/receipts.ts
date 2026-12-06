@@ -5,6 +5,7 @@ import { getEncryptionKey } from '../utils/crypto';
 import { configString } from '../utils/config';
 import type { BackgroundJob } from '#cds-models/midnight';
 import { HEX64_RE } from '../utils/hex-patterns';
+import { jobResultObject } from './job-json';
 
 export const RECEIPT_ALGORITHM = 'ed25519';
 const RECEIPT_VERSION = 2;
@@ -83,9 +84,8 @@ export function verifyReceipt(receipt: Receipt, publicKeyHex = receipt.publicKey
 /** The receipt of a job, or null: only a sponsored swap or transfer that succeeded on chain gets one. */
 export function receiptForJob(job: BackgroundJob, txHash: string | null, network: string): Receipt | null {
     if (!RECEIPT_KINDS.has(String(job.kind)) || job.chainStatus !== 'success' || !(job.txId || txHash)) return null;
-    let result: Record<string, unknown> = {};
-    try { result = job.result ? JSON.parse(job.result) as Record<string, unknown> : {}; } catch { return null; }
-    const terms = job.kind === 'sponsorSwap' ? result.swap : result.transfer;
+    const result = jobResultObject(job.result);
+    const terms = job.kind === 'sponsorSwap' ? result?.swap : result?.transfer;
     if (!terms || typeof terms !== 'object') return null;
     return signReceipt({
         v: RECEIPT_VERSION,

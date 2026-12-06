@@ -57,7 +57,7 @@ function fakeDb() {
     return {
         queries,
         setRows(r: any[]) { rows = r; },
-        run: vi.fn(async (q: any) => {
+        run: vi.fn(async (q: any): Promise<any> => {
             queries.push(q);
             if (q?.SELECT) return rows;
             if (q?.DELETE) return 1;
@@ -261,10 +261,10 @@ describe('registerContractAtRuntime / unregisterContractAtRuntime', () => {
         // to a link to the process's node_modules, like the worker's snapshots.
         fs.mkdirSync(path.join(outside, 'esm'), { recursive: true });
         const artifactPath = path.join(outside, 'esm', 'index.mjs');
-        fs.writeFileSync(artifactPath, "import 'generic-pool';\nexport class Contract {}\n");
+        fs.writeFileSync(artifactPath, "import 'ws';\nexport class Contract {}\n");
         expect(await probeArtifactModule(artifactPath)).toEqual({ ok: true, hasContract: true, error: undefined });
         const cjsPath = path.join(outside, 'esm', 'index.cjs');
-        fs.writeFileSync(cjsPath, "require('generic-pool');\nexports.Contract = class Contract {};\n");
+        fs.writeFileSync(cjsPath, "require('ws');\nexports.Contract = class Contract {};\n");
         expect(await probeArtifactModule(cjsPath)).toEqual({ ok: true, hasContract: true, error: undefined });
         // nothing of the probe stays behind
         const leftovers = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('nightgate-artifact-probe-'));

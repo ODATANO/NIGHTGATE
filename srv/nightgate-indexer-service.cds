@@ -6,6 +6,7 @@ using { Network, ProvingMode, ReadinessPhase, SponsorWorkers } from '../db/types
  * Everything else needs a signed-in user or an admin. */
 @path    : '/odata/v4/midnight-indexer'
 @requires: 'any'
+@impl: './nightgate-indexer-service.js'
 service NightgateIndexerService {
 
     @readonly

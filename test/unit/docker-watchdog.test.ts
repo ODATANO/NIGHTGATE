@@ -192,12 +192,38 @@ describe.skipIf(!hasShell)('docker/watchdog.sh', () => {
         await minute(2);
         expect(restarts()).toEqual([]);
         expect(logLines()).toEqual([expect.stringContaining('no restart yet: every check passes')]);
-        expect(read('nightgate-watchdog.noted').trim()).toBe('none 1');
+        expect(read('nightgate-watchdog.passing').trim()).toBe('1');
 
-        fs.writeFileSync(file('nightgate-watchdog.noted'), 'none 2\n');
+        fs.writeFileSync(file('nightgate-watchdog.passing'), '2\n');
         await minute();
         expect(restarts()).toEqual(['restart -t 90 odatano-nightgate']);
         expect(logLines().at(-1)).toContain('every check passes, but the health probe still fails: docker restart');
+        expect(read('nightgate-watchdog.passing')).toBe('');
+    });
+
+    it('keeps counting the passing checks through the start grace and restarts when it ends', async () => {
+        env.FAKE_STARTED = startedAgo(60);
+        fs.writeFileSync(file('nightgate-watchdog.passing'), '2\n');
+        await minute(2);
+        await minute();
+        expect(restarts()).toEqual([]);
+        // the skipped restart is written once, not again one minute later
+        expect(logLines()).toEqual([expect.stringMatching(/every check passes, but the health probe still fails, restart skipped: container started \d+s ago/)]);
+
+        env.FAKE_STARTED = startedAgo(3600);
+        await minute();
+        expect(restarts()).toEqual(['restart -t 90 odatano-nightgate']);
+    });
+
+    it('starts the count of passing checks again after another check failed', async () => {
+        fs.writeFileSync(file('nightgate-watchdog.passing'), '2\n');
+        scenario.checks = { ...PASSING, node: false };
+        await minute(2);
+        expect(read('nightgate-watchdog.passing')).toBe('');
+        scenario.checks = { ...PASSING };
+        await minute();
+        expect(restarts()).toEqual([]);
+        expect(read('nightgate-watchdog.passing').trim()).toBe('1');
     });
 
     it('skips the restart within the start grace and when the host guard objects', async () => {

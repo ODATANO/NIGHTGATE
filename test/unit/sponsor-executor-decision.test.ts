@@ -37,7 +37,7 @@ const coded = (code: any, extra: Record<string, unknown> = {}, message = 'worker
 
 function boot() {
     const srv: any = { on: vi.fn(), before: vi.fn(), after: vi.fn() };
-    const db = { run: vi.fn(async () => 1) };
+    const db = { run: vi.fn(async (): Promise<any> => 1) };
     registerSubmissionHandlers(srv, db, {});
     return { srv, db };
 }

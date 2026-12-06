@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.48.0 - 2026-12-06
+
+`@odatano/nightgate-tx` 0.27.1 ships with it.
+
+### Changes
+
+- `Dockerfile` builds both stages from `node:26.14.0-slim`. CI tests on
+  Node 22, 24 and 26, the release gates run on Node 26.
+- SAP CAP 10.2: `@sap/cds` 10.2.2, `@cap-js/sqlite` and `@cap-js/postgres`
+  3.1.3, `@cap-js/db-service` 3.2.0. Every other dependency is on the newest
+  version in its range.
+- `@sap/cds-dk` is a development dependency and no longer in the image. The
+  entrypoint deploys the schema with `scripts/deploy-schema.mjs`, which logs
+  no database credentials. `scripts/apply-schema-delta.mjs` compiles the
+  model in the process only.
+- The database pool is CAP's own again. The dependency `generic-pool` is
+  gone, so a start with `cds.features.use_generic_pool` set fails. Remove
+  `CDS_FEATURES_USE__GENERIC__POOL` or the key in `CDS_CONFIG` before the
+  upgrade.
+- `$metadata`: lists of hex values in `NightgateService` and
+  `NightgateAdminService` are `Collection(<service>.Hex64)` and
+  `Collection(<service>.HexEncoded)`, each with a `TypeDefinition`. Request
+  and answer bodies are unchanged.
+- A list item that is not hex answers 400 `ASSERT_FORMAT` with the item as
+  target, for example `siblings[3]`, before the handler runs.
+- `npm run check:audit`, part of `check:release`, fails on a high or
+  critical advisory in the production tree, and in the whole tree on one
+  without a dated exception in `scripts/audit-exceptions.json`. The release
+  workflow audits the image before it pushes it.
+- An error that wraps another error carries it as `cause`, also in
+  `@odatano/nightgate-tx` (transaction builder, swap and unshielded
+  transfers, batch ordering).
+- Development: TypeScript 6, vitest 5, ESLint 10.16, typescript-eslint 8.74,
+  cds-typer 0.41 and cds-types 0.20. A test compares the `$metadata` of each
+  service with the files in `test/snapshots/metadata`. Database reads use
+  CAP's query types, the sources hold no `any`, and `npm run lint` fails on
+  an unused `eslint-disable` comment.
+
+### Fixes
+
+- `docker/watchdog.sh` keeps the count of checks in which every check passes
+  in a file of its own. A restart skipped in the start grace no longer resets
+  it, and a failing check starts it again.
+- A proof workflow whose step finishes without a transaction hash fails with
+  a message that names the step, instead of recording the proof without a
+  hash.
+
+No schema change.
+
 ## 0.47.13 - 2026-12-04
 
 ### Fixes

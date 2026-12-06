@@ -41,7 +41,6 @@ export async function withLockContentionRetry<T>(label: string, write: () => Pro
 
 function defaultWarn(msg: string): void {
     // Required lazily, so this module also works without a running CAP server.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     try { require('@sap/cds').log('nightgate').warn(msg); } catch { /* no logger */ }
 }
 

@@ -22,7 +22,6 @@ const AUTH = { auth: { username: 'operator', password: 'op-secret' }, validateSt
 
 // The booted server runs the compiled twin of runtime-state.js; the state is
 // published through it so the gate inside the server sees it.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const serverRuntimeState = require('../../srv/utils/runtime-state.js');
 
 afterEach(() => {

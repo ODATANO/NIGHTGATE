@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Capabilities.V1.xml">
+    <edmx:Include Alias="Capabilities" Namespace="Org.OData.Capabilities.V1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://sap.github.io/odata-vocabularies/vocabularies/Common.xml">
+    <edmx:Include Alias="Common" Namespace="com.sap.vocabularies.Common.v1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.xml">
+    <edmx:Include Alias="Core" Namespace="Org.OData.Core.V1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Validation.V1.xml">
+    <edmx:Include Alias="Validation" Namespace="Org.OData.Validation.V1"/>
+  </edmx:Reference>
+  <edmx:DataServices>
+    <Schema Namespace="NightgateAnalyticsService" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <Annotation Term="Core.Links">
+        <Collection>
+          <Record>
+            <PropertyValue Property="rel" String="author"/>
+            <PropertyValue Property="href" String="https://cap.cloud.sap"/>
+          </Record>
+        </Collection>
+      </Annotation>
+      <EntityContainer Name="EntityContainer">
+        <EntitySet Name="BlockStatistics" EntityType="NightgateAnalyticsService.BlockStatistics"/>
+        <EntitySet Name="ContractStatistics" EntityType="NightgateAnalyticsService.ContractStatistics"/>
+        <FunctionImport Name="getBlockCount" Function="NightgateAnalyticsService.getBlockCount"/>
+        <FunctionImport Name="getTransactionCount" Function="NightgateAnalyticsService.getTransactionCount"/>
+        <FunctionImport Name="getContractCount" Function="NightgateAnalyticsService.getContractCount"/>
+        <FunctionImport Name="getAverageTransactionsPerBlock" Function="NightgateAnalyticsService.getAverageTransactionsPerBlock"/>
+      </EntityContainer>
+      <EntityType Name="BlockStatistics">
+        <Key>
+          <PropertyRef Name="ID"/>
+        </Key>
+        <Property Name="ID" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="height" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="timestamp" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="transactionCount" Type="Edm.Int32"/>
+      </EntityType>
+      <EntityType Name="ContractStatistics">
+        <Key>
+          <PropertyRef Name="actionType"/>
+        </Key>
+        <Property Name="actionType" Type="Edm.String" Nullable="false"/>
+        <Property Name="actionCount" Type="Edm.Int32"/>
+      </EntityType>
+      <Function Name="getBlockCount" IsBound="false" IsComposable="false">
+        <ReturnType Type="Edm.Int32"/>
+      </Function>
+      <Function Name="getTransactionCount" IsBound="false" IsComposable="false">
+        <ReturnType Type="Edm.Int32"/>
+      </Function>
+      <Function Name="getContractCount" IsBound="false" IsComposable="false">
+        <ReturnType Type="Edm.Int32"/>
+      </Function>
+      <Function Name="getAverageTransactionsPerBlock" IsBound="false" IsComposable="false">
+        <ReturnType Type="Edm.Decimal" Scale="variable"/>
+      </Function>
+      <Annotations Target="NightgateAnalyticsService.EntityContainer/BlockStatistics">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAnalyticsService.BlockStatistics/ID">
+        <Annotation Term="Core.ComputedDefaultValue" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAnalyticsService.BlockStatistics/transactionCount">
+        <Annotation Term="Core.Computed" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAnalyticsService.EntityContainer/ContractStatistics">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAnalyticsService.ContractStatistics/actionType">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="DEPLOY"/>
+              <PropertyValue Property="Value" String="DEPLOY"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="CALL"/>
+              <PropertyValue Property="Value" String="CALL"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="UPDATE"/>
+              <PropertyValue Property="Value" String="UPDATE"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAnalyticsService.ContractStatistics/actionCount">
+        <Annotation Term="Core.Computed" Bool="true"/>
+      </Annotations>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

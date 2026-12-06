@@ -27,7 +27,9 @@ vi.mock('@sap/cds', () => {
             SELECT: {
                 one: {
                     from: vi.fn().mockReturnValue({
-                        where: selectWhereSpy
+                        where: selectWhereSpy,
+                        // getJobStats reads the oldest pending job: .columns().where().orderBy()
+                        columns: () => ({ where: (...args: any[]) => { selectWhereSpy(...args); return { orderBy: vi.fn() }; } })
                     })
                 },
                 from: (entity: string) => {
@@ -379,7 +381,7 @@ describe('NightgateAdminService', () => {
     describe('getJobStats', () => {
         /**
          * The three aggregates the handler issues, in order: counts per status,
-         * counts per error code, oldest pending timestamp. They are computed in
+         * counts per error code, the oldest pending job. They are computed in
          * SQL rather than by pulling the window's rows into the process, which
          * at a high job rate would be millions of records per poll.
          */
@@ -394,9 +396,7 @@ describe('NightgateAdminService', () => {
                     { errorCode: 'SubmissionError', count: 1 },
                     { errorCode: '1010/188', count: 2 }
                 ])
-                .mockResolvedValueOnce([
-                    { oldest: oldestPendingAgeMs === null ? null : new Date(Date.now() - oldestPendingAgeMs).toISOString() }
-                ]);
+                .mockResolvedValueOnce(oldestPendingAgeMs === null ? null : { createdAt: new Date(Date.now() - oldestPendingAgeMs).toISOString() });
         }
 
         it('counts by status and ranks the error codes that are piling up', async () => {
@@ -427,7 +427,7 @@ describe('NightgateAdminService', () => {
             expect(result.oldestQueuedSeconds).toBeGreaterThanOrEqual(290);
             expect(result.oldestQueuedSeconds).toBeLessThan(320);
             // A job queued before the window is the one that matters, so this read has no window.
-            expect(selectWhereSpy).toHaveBeenCalledWith({ status: 'pending' });
+            expect(selectWhereSpy).toHaveBeenCalledWith({ status: 'pending', createdAt: { '!=': null } });
         });
 
         it('reports zero queue age when nothing is pending', async () => {

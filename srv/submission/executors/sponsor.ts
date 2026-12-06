@@ -70,7 +70,7 @@ export function createSponsorExecutors(ctx: Pick<SubmissionContext, 'db'>) {
                         `sponsoring attempt ${rowId} was rejected before inclusion but its bookkeeping (close, refund, hash) could not be committed: ${errorMessage(e)}. Settled by the reconciler. Original failure: ${why.slice(0, 200)}`,
                         { submissionId: rowId, txId: rowTxId, grantId: refund > 0 ? String(command.grantId) : undefined, refund });
                 }
-                throw new Error(`sponsoring attempt could not be closed (${errorMessage(e)}); the job stops here for reconciliation instead of rebuilding on an open attempt. Original failure: ${why.slice(0, 200)}`);
+                throw new Error(`sponsoring attempt could not be closed (${errorMessage(e)}); the job stops here for reconciliation instead of rebuilding on an open attempt. Original failure: ${why.slice(0, 200)}`, { cause: e });
             }
             if (refund > 0) reservedDeploys = 0;
             if (maintenanceBack > 0) reservedMaintenance = 0;

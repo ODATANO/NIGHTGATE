@@ -19,7 +19,6 @@
 // Instead, load the SAME native module instance the booted service uses and
 // stub its exports: the compiled service reads them as namespace properties at
 // call time, so the stubs land.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const crawlerNative = require('../../srv/crawler');
 const mockStartCrawler = vi.fn();
 const mockStopCrawler = vi.fn();
@@ -32,9 +31,7 @@ import cds from '@sap/cds';
 import { pinEnv } from '../fixtures/pin-env';
 
 // Same reason: the booted service reads buildReadiness off this module object.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const statusNative = require('../../srv/monitoring/status');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const nodeHeadNative = require('../../srv/crawler/node-head-watch');
 
 // Boot the in-memory CAP server. Not assigned to a `test` const on purpose
@@ -67,7 +64,6 @@ beforeEach(async () => {
     // holder reports a process that has not started. vi.mock cannot reach the
     // booted service (see the header note), so the state is published into the
     // same module the service reads instead.
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     require('../../srv/utils/runtime-state').publishRuntimeState({ initialized: true, mode: 'idle' });
 
     mockStartCrawler.mockReset();
@@ -139,7 +135,7 @@ describe('getSyncStatus', () => {
 
         const admin = await cds.connect.to('NightgateAdminService');
         const ops = new (cds as any).User({ id: 'ops', roles: ['admin'] });
-        const [full]: any[] = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.SyncState')));
+        const [full] = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.SyncState'))) as any[];
         expect(Number(full.authorBackfillHeight)).toBe(40);
         expect(full.identifiersBackfilledAt).toBeTruthy();
         expect(full.authorsBackfilledAt).toBeTruthy();
@@ -862,9 +858,7 @@ describe('authorization', () => {
 });
 
 describe('reindexFromHeight: slices and the reindex lock', () => {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const reindexNative = require('../../srv/crawler/reindex');
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const rollbackNative = require('../../srv/crawler/rollback');
 
     const seedBlocks = async (heights: number[]) => {

@@ -11,7 +11,8 @@ import { readReorgGeneration, lockReorgGeneration } from './reorg-generation';
 import { affectedRows, type DbRunner, type DbService } from '../utils/db-types';
 import { kindsWithTrait, jobKindTraits, runReconciliationFinalizer } from './job-registry';
 import { JOB_KINDS } from './job-kinds';
-import { attemptRowOf, childFailedMessage, safeStringify, ReconciliationEvidence, getRuntimeWorkerId, markReconciliationRequired, MAX_REQUEUES } from './job-store';
+import { safeStringify } from './job-json';
+import { attemptRowOf, childFailedMessage, ReconciliationEvidence, getRuntimeWorkerId, markReconciliationRequired, MAX_REQUEUES } from './job-store';
 import { errorMessage } from '../utils/errors';
 import { withLockContentionRetry, LOCK_CONTENTION_ATTEMPTS } from './db-write-retry';
 import { deployRefund, maintenanceRefund } from '../sessions/deploy-refund';
@@ -227,7 +228,7 @@ async function finalizeLostBroadcast(
     fromStatus: 'reconciliation_required' | 'succeeded' = 'reconciliation_required'
 ): Promise<number> {
     if (tipMs === null || job.errorCode === REJECTED_ATTEMPT_BOOKKEEPING_PENDING || jobKindTraits(job.kind).workflowParent) return 0;
-    const submission: PendingSubmission | undefined = await db.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(job)));
+    const submission: PendingSubmission | null | undefined = await db.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(job)));
     const coordinates = parseSubmitIntent(submission?.submitIntentData);
     const reservation = coordinates.deployReservation ?? null;
     const maintenance = coordinates.maintenanceReservation ?? null;
@@ -279,7 +280,7 @@ async function finalizeIdentifierKeyedJob(
     const status = outcome.status;
     const evidence = chainEvidencePatch(outcome);
     const now = new Date().toISOString();
-    const submission: PendingSubmission | undefined = await db.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(job)));
+    const submission: PendingSubmission | null | undefined = await db.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(job)));
     const coordinates = parseSubmitIntent(submission?.submitIntentData);
     // A sponsor job runs under the sponsor's session. Any other job without a recorded sponsor paid for itself and names none.
     const sponsorJob = ['sponsorFinalized', 'sponsorUnbound'].includes(JOB_KINDS[job.kind ?? '']?.executor ?? '');
@@ -507,7 +508,7 @@ export async function refreshSucceededChainOutcomes(existingDb?: DbRunner): Prom
     parentLegacyCursor = legacyParents.cursor;
     const parents = [...pendingParents.rows, ...legacyParents.rows];
     for (const parent of parents) {
-        const children = await db.run(SELECT.from(BackgroundJobs).where({ parentJobId: parent.ID })) as BackgroundJob[];
+        const children = await db.run(SELECT.from(BackgroundJobs).where({ parentJobId: parent.ID }));
         if (children.length === 0) continue;
         const aggregate = children.some(child => child.chainStatus === 'failure') ? 'failure'
             : children.every(child => child.chainStatus === 'success') ? 'success'
@@ -684,7 +685,7 @@ export async function markChainFailureAfterBroadcast(jobId: string, current: Bac
     const db = await cds.connect.to('db');
     const carried = carriedSubmitFailure(err)?.blockHeight;
     const generation = await readReorgGeneration(db);
-    let outcome: ChainLookup = null;
+    let outcome: ChainLookup;
     try { outcome = chainOutcomeConfirmer ? await chainOutcomeConfirmer(current) : null; } catch { outcome = null; }
     if (!isChainOutcome(outcome)) {
         await markReconciliationRequired(jobId, {

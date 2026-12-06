@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 import { SwapOffers, BackgroundJobs } from '#cds-models/midnight';
-import type { DbRunner } from '../utils/db-types';
+import { countOf, type DbRunner } from '../utils/db-types';
 import { getConfiguredFeeSponsorSessions } from './fee-sponsor';
 import { getNightgateConfig } from '../utils/nightgate-config';
 import { loadSigningSessionAccountId } from '../sessions/wallet-session-lifecycle';
@@ -28,10 +28,8 @@ export interface BoardStatus {
     asOf: string;
 }
 
-async function countRows(db: DbRunner, query: unknown): Promise<number> {
-    const row = await runWithoutAmbientTx(() => db.run(query)) as { count?: number | string } | null | undefined;
-    const n = Number(row?.count ?? 0);
-    return Number.isFinite(n) ? n : 0;
+async function countRows(db: DbRunner, query: cds.ConstructedQuery<unknown>): Promise<number> {
+    return runWithoutAmbientTx(() => countOf(db, query));
 }
 
 /** A sponsor is ready when its last report says it is synced and has spendable dust. */

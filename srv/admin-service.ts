@@ -8,7 +8,7 @@ import { deriveAccountId } from './submission/wallet-material-factory';
 import { evictWalletFacade } from './submission/wallet-facade-builder';
 import { withKeyedLock } from './utils/keyed-lock';
 
-import { WalletSessions, BackgroundJobs, type WalletSession, type BackgroundJob } from '#cds-models/midnight';
+import { WalletSessions, BackgroundJobs, type WalletSession } from '#cds-models/midnight';
 import { listContracts, registerContractAtRuntime, unregisterContractAtRuntime, ContractRegistrationError } from './submission/contract-registrations';
 import { walletCpuProfile } from './midnight/wallet-worker-client';
 import { PROFILE_ROOT, profileCurrentThread, resolveProfileDir } from './midnight/cpu-profile';
@@ -18,7 +18,7 @@ import { redecodeFromHeight, RedecodeError } from './crawler/redecode';
 import { describeSponsorPolicy } from './sessions/agent-grants';
 
 import { NightgateError, SessionNotFoundError, errorMessage } from './utils/errors';
-import { affectedRows, type Row } from './utils/db-types';
+import { affectedRows, countIn, type Row } from './utils/db-types';
 import { normalizeHttpError } from './utils/http-errors';
 import { attachHexInput } from './utils/hex-input';
 import { attachInt64Results } from './utils/numbers';
@@ -77,7 +77,7 @@ export default class NightgateAdminService extends cds.ApplicationService {
             const hours = Math.min(Math.max(Number(windowHours) || 24, 1), 720);
             const since = new Date(Date.now() - hours * 3600_000).toISOString();
 
-            const [statusRows, errorRows, oldestRows] = await Promise.all([
+            const [statusRows, errorRows, oldestPending] = await Promise.all([
                 this.db.run(
                     SELECT.from(BackgroundJobs)
                         .columns('status', 'count(*) as count')
@@ -91,24 +91,24 @@ export default class NightgateAdminService extends cds.ApplicationService {
                         .groupBy('errorCode')
                 ),
                 this.db.run(
-                    SELECT.from(BackgroundJobs)
-                        .columns('min(createdAt) as oldest')
+                    SELECT.one.from(BackgroundJobs)
+                        .columns('createdAt')
                         // Not limited to the window: a job stuck for days is the one this number exists for.
-                        .where({ status: 'pending' })
+                        .where({ status: 'pending', createdAt: { '!=': null } })
+                        .orderBy('createdAt')
                 )
             ]);
 
-            const byStatus = ((statusRows as Array<Pick<BackgroundJob, 'status'> & { count?: number }>) || [])
-                .flatMap(row => (row.status ? [{ status: row.status, count: Number(row.count ?? 0) }] : []))
+            const byStatus = (statusRows ?? [])
+                .flatMap(row => (row.status ? [{ status: row.status, count: countIn(row) }] : []))
                 .sort((a, b) => b.count - a.count);
 
-            const topErrors = ((errorRows as Array<{ errorCode?: string; count?: number }>) || [])
-                .filter(row => row.errorCode)
-                .map(row => ({ errorCode: String(row.errorCode), count: Number(row.count ?? 0) }))
+            const topErrors = (errorRows ?? [])
+                .flatMap(row => (row.errorCode ? [{ errorCode: row.errorCode, count: countIn(row) }] : []))
                 .sort((a, b) => b.count - a.count)
                 .slice(0, 10);
 
-            const oldest = (oldestRows as Array<{ oldest?: string | null }> | undefined)?.[0]?.oldest;
+            const oldest = oldestPending?.createdAt;
             const oldestMs = oldest ? new Date(oldest).getTime() : NaN;
 
             return {

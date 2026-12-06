@@ -43,10 +43,9 @@ describe('docker/cds-config.mjs', () => {
         expect(cfg.requires.db.credentials.ssl).toBeUndefined();
         // the plugin's kind definition rides along: under NODE_ENV=production CAP does not load devDependency plugins
         expect(cfg.requires.kinds.postgres).toMatchObject({ impl: '@cap-js/postgres', dialect: 'postgres', schema_evolution: 'auto' });
-        // pool sized for load + generic-pool selected (the built-in pool leaks on acquire timeouts)
         expect(cfg.requires.db.pool).toEqual({ min: 0, max: 20, testOnBorrow: true, acquireTimeoutMillis: 30000, destroyTimeoutMillis: 5000, idleTimeoutMillis: 60000, evictionRunIntervalMillis: 60000 });
         expect(cfg.requires.db.client).toEqual({ connectionTimeoutMillis: 10000 });
-        expect(cfg.features).toEqual({ use_generic_pool: true });
+        expect(cfg.features).toBeUndefined();
         const sqlite = JSON.parse(run({ NIGHTGATE_HTTP_PASSWORD: 'pw' }).out);
         expect(sqlite.requires.kinds).toBeUndefined();
         expect(sqlite.features).toBeUndefined();
@@ -105,7 +104,7 @@ describe('docker/cds-config.mjs', () => {
         expect(cfg.requires.db).toMatchObject({ kind: 'postgres', credentials: { host: 'db', port: 5433, user: 'u', password: 'p', database: 'nightgate' } });
         expect(cfg.requires.auth).toBeUndefined();
         expect(cfg.requires.kinds.postgres).toMatchObject({ impl: '@cap-js/postgres' });
-        expect(cfg.features).toEqual({ use_generic_pool: true });
+        expect(cfg.features).toBeUndefined();
     });
 });
 

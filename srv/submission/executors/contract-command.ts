@@ -6,6 +6,7 @@ import { resolveFeeSponsor, ensureFeeSponsorFacade } from '../fee-sponsor';
 import { coerceCircuitArgs } from '../arg-coercion';
 import { getNightgateConfig } from '../../utils/nightgate-config';
 import { runChildCommand } from '../background-jobs';
+import { isJobObject } from '../job-json';
 import { jobKindOp } from '../job-kinds';
 import { vaultDims } from '../verify-state';
 import { expandAllowedMask, computeRecordKey } from '../predicate-state';
@@ -22,17 +23,29 @@ const { UPDATE, SELECT } = cds.ql;
 type ChildCall = Pick<CallResult, 'txHash'>;
 
 function hasContractName(command: unknown): command is { contractName: string; artifactDigest?: string } {
-    return !!command && typeof command === 'object' && typeof (command as { contractName?: unknown }).contractName === 'string';
+    return typeof command === 'object' && command !== null && 'contractName' in command && typeof command.contractName === 'string';
+}
+
+const CONTRACT_OPS: Readonly<Record<ContractCommandV1['op'], true>> = {
+    deploy: true, call: true, callBatch: true, fieldPredicateWorkflow: true, fieldEqualityWorkflow: true,
+    fieldMembershipWorkflow: true, fieldPredicateBatchWorkflow: true, documentIntegrityWorkflow: true,
+    documentDiffWorkflow: true, anchorDocument: true, grantDisclosure: true, revokeDisclosure: true,
+    registerDocument: true, retract: true, buildSponsorable: true
+};
+
+function isContractCommand(raw: unknown): raw is ContractCommandV1WithProvenance {
+    return typeof raw === 'object' && raw !== null && 'op' in raw && typeof raw.op === 'string'
+        && Object.prototype.hasOwnProperty.call(CONTRACT_OPS, raw.op);
 }
 
 export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' | 'walletFactory' | 'contractResolver' | 'submitterFactory' | 'argTypesLoader' | 'confirmedDisclosureLevel' | 'heightStamp' | 'notNewerThan' | 'clearPendingDisclosureLevel' | 'reindexAfterSubmit' | 'buildSubmitterDeps'>) {
     const { db, walletFactory, contractResolver, submitterFactory, argTypesLoader, confirmedDisclosureLevel, heightStamp, notNewerThan, clearPendingDisclosureLevel, reindexAfterSubmit, buildSubmitterDeps } = ctx;
 
     const executeContractCommand = async (raw: unknown, job: BackgroundJob): Promise<unknown> => {
-        const command = raw as ContractCommandV1;
-        if (!command || job.commandVersion !== 1 || !job.sessionId || !job.requestedBy) {
+        if (!isContractCommand(raw) || job.commandVersion !== 1 || !job.sessionId || !job.requestedBy) {
             throw new Error(`Invalid persisted contract command for job ${job.ID}`);
         }
+        const command = raw;
         const expectedOp = jobKindOp(job.kind);
         if (expectedOp === undefined || command.op !== expectedOp) {
             throw new Error(`Persisted command operation '${command.op}' is incompatible with ${job.kind}`);
@@ -40,9 +53,8 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
 
         // A contract name can later point to another build. Refuse to run if the build
         // differs from the one the command was created for, or if no digest was stored.
-        const provenance = command as ContractCommandV1WithProvenance;
-        if (hasContractName(provenance)) {
-            assertArtifactGeneration(provenance.contractName, provenance.artifactDigest, `Persisted '${command.op}' command of job ${job.ID}`);
+        if (hasContractName(command)) {
+            assertArtifactGeneration(command.contractName, command.artifactDigest, `Persisted '${command.op}' command of job ${job.ID}`);
         }
         // Read the agent grant again when the job runs. Step jobs carry the parent's grant.
         // A grant revoked, expired or narrowed after the job was queued stops it.
@@ -53,23 +65,28 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             }
             let parentKind: string | null = null;
             if (job.parentJobId) {
-                const parent: BackgroundJob | undefined = await db.run(SELECT.one.from(BackgroundJobs).columns('kind').where({ ID: job.parentJobId }));
+                const parent: BackgroundJob | null | undefined = await db.run(SELECT.one.from(BackgroundJobs).columns('kind').where({ ID: job.parentJobId }));
                 parentKind = parent?.kind ?? null;
             }
-            const scope = grantJobScopeViolation(grant, { kind: job.kind, parentJobId: job.parentJobId, parentKind }, command as unknown as Record<string, unknown>);
+            const scope = grantJobScopeViolation(grant, { kind: job.kind, parentJobId: job.parentJobId, parentKind }, command);
             if (scope) {
                 throw Object.assign(new Error(`agent grant ${job.grantId}: ${scope}; the job was not executed`), { code: 'AGENT_GRANT_SCOPE', retryable: false });
             }
         }
         // Step jobs get the parent's contract digest. If the name changes between steps,
         // the step fails instead of mixing two contract builds in one workflow.
-        const parentArtifactDigest = provenance.artifactDigest;
-        const runChild = <T,>(args: Parameters<typeof runChildCommand>[0]): Promise<T> => runChildCommand<T>({
+        const parentArtifactDigest = command.artifactDigest;
+        const runChild = (args: Parameters<typeof runChildCommand>[0]): Promise<unknown> => runChildCommand({
             ...args,
             command: hasContractName(args.command) && args.command.artifactDigest === undefined
                 ? { ...args.command, artifactDigest: parentArtifactDigest }
                 : args.command
         });
+        const runChildCall = async (args: Parameters<typeof runChildCommand>[0]): Promise<ChildCall> => {
+            const result = await runChild(args);
+            if (isJobObject(result) && typeof result.txHash === 'string') return { txHash: result.txHash };
+            throw new Error(`Workflow step '${args.step}' of job ${job.ID} finished without a transaction hash`);
+        };
 
         if (command.op === 'fieldPredicateWorkflow') {
             if (command.contentRoot) {
@@ -79,7 +96,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                     command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHash, command.contentRoot, command.schemaId], sponsorSessionId: command.sponsorSessionId }
                 });
             }
-            const proof = await runChild<ChildCall>({
+            const proof = await runChildCall({
                 parent: job, kind: 'fieldPredicateProof', step: 'proveFieldPredicate', commandVersion: 1,
                 request: { circuit: 'proveFieldPredicate', payloadHash: command.payloadHash, fieldKey: command.fieldKey },
                 command: {
@@ -107,7 +124,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                 });
             }
             // The digest is a public circuit argument. Only the Merkle path stays private.
-            const proof = await runChild<ChildCall>({
+            const proof = await runChildCall({
                 parent: job, kind: 'fieldEqualityProof', step: 'proveFieldEquality', commandVersion: 1,
                 request: { circuit: 'proveFieldEquality', payloadHash: command.payloadHash, fieldKey: command.fieldKey },
                 command: {
@@ -134,7 +151,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                     command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHash, command.contentRoot, command.schemaId], sponsorSessionId: command.sponsorSessionId }
                 });
             }
-            const proof = await runChild<ChildCall>({
+            const proof = await runChildCall({
                 parent: job, kind: 'fieldMembershipProof', step: 'proveFieldMembership', commandVersion: 1,
                 request: { circuit: 'proveFieldMembership', payloadHash: command.payloadHash, fieldKey: command.fieldKey },
                 command: {
@@ -181,7 +198,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             // One circuit serves both comparisons through a mode argument, because each circuit
             // adds deploy size. The unused mode gets harmless values, mask 0 or k 1.
             const proof = isIntegrity
-                ? await runChild<ChildCall>({
+                ? await runChildCall({
                     parent: job, kind: 'documentIntegrityProof', step: 'proveDocumentComparison-integrity', commandVersion: 1,
                     request: { circuit: 'proveDocumentComparison', mode: 'integrity', payloadHashA: command.payloadHashA, payloadHashB: command.payloadHashB },
                     command: {
@@ -190,7 +207,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                         merkleProof: { docPair: { schema: command.schema, openingA: command.openingA, openingB: command.openingB } }, sponsorSessionId: command.sponsorSessionId
                     }
                 })
-                : await runChild<ChildCall>({
+                : await runChildCall({
                     parent: job, kind: 'documentDiffProof', step: 'proveDocumentComparison-diff', commandVersion: 1,
                     request: { circuit: 'proveDocumentComparison', mode: 'diff', payloadHashA: command.payloadHashA, payloadHashB: command.payloadHashB },
                     command: {
@@ -257,7 +274,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                     });
                 }
             }
-            const proof = await runChild<ChildCall>({
+            const proof = await runChildCall({
                 parent: job, kind: 'fieldPredicateBatchProof', step: 'proveFieldPredicateBatch', commandVersion: 1,
                 request: { circuits: calls.map(c => c.circuit), payloadHash: command.payloadHash, claimCount: command.claims.length },
                 // The claims do not depend on each other, so their order is free.
@@ -291,7 +308,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
         // so a parallel registerContract cannot swap the contract in between.
         const resolved = await contractResolver(
             command.contractName,
-            (command as ContractCommandV1WithProvenance).artifactDigest);
+            command.artifactDigest);
         const wallet = await walletFactory({
             sessionId: job.sessionId, db, facadeConfig: facadeCfg, expectedUserId: job.requestedBy
         });
@@ -422,9 +439,9 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             return { submissionId: result.submissionId, txId: result.txId, txHash: result.txHash, contractAddress: result.contractAddress, circuits: result.circuits, status: result.status, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
         }
 
-        if ((command as { op: string }).op === 'buildSponsorable') {
+        if (command.op === 'buildSponsorable') {
             // Build, sign and finalize with the caller's keys. No sponsor and no submit.
-            const c = command as unknown as { contractAddress: string; circuit: string; contractName: string; args: unknown[] };
+            const c = command;
             const argTypes = argTypesLoader(resolved.zkConfigPath, c.circuit);
             const coerced = coerceCircuitArgs(c.args, argTypes);
             const out = await submitter.buildSponsorable({

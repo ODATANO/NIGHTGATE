@@ -5,6 +5,7 @@ using { BigInt, ClaimPredicate, Hex64, HexEncoded, Network } from '../db/types';
  * Requests per client address are limited by `NIGHTGATE_PUBLIC_VERIFY_RATE_LIMIT` per minute. */
 @path    : '/odata/v4/midnight-verify'
 @requires: 'any'
+@impl: './nightgate-verify-service.js'
 service NightgateVerifyService {
 
     /** Checks on chain whether an attester has attested a payload hash.

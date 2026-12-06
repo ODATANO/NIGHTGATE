@@ -23,7 +23,6 @@ function pinFromWorkerDataOnce(): void {
     if (workerDataChecked) return;
     workerDataChecked = true;
     try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { workerData } = require('node:worker_threads') as { workerData?: { config?: Record<string, ConfigValue> } };
         if (workerData?.config && pinned === undefined) pinned = { ...workerData.config };
     } catch {

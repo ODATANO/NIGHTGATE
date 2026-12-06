@@ -255,7 +255,7 @@ export async function createSwapWallet(opts) {
         try {
             receiver = sdk.addressFormat.ShieldedAddress.codec.decode(networkId, await midnightAddress().parseMidnightAddress(sdk.addressFormat, to));
         } catch (e) {
-            throw new Error(`buildTransfer: to is not a shielded address of ${networkId}: ${e?.message ?? String(e)}`);
+            throw new Error(`buildTransfer: to is not a shielded address of ${networkId}: ${e?.message ?? String(e)}`, { cause: e });
         }
         const spendable = spendableWithin(await freeCoins(), leg.tokenType, maxInputs);
         if (spendable < leg.amount) {

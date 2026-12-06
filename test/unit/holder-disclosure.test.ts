@@ -19,13 +19,11 @@ import { bytesToHex } from '@noble/hashes/utils';
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'test-encryption-key-for-holder-disclosure';
 const cap = cds.test(__dirname + '/../..');
 // The booted service runs the compiled modules: spy on what Node loaded.
-/* eslint-disable @typescript-eslint/no-require-imports */
 const registryModule = require('../../srv/submission/holder-registry');
 const decodeWorker = require('../../srv/midnight/decode-worker-client');
 const verifyState = require('../../srv/submission/verify-state');
 const contractRegistry = require('../../srv/submission/contract-registry');
 const { getNightgateConfig } = require('../../srv/utils/nightgate-config');
-/* eslint-enable @typescript-eslint/no-require-imports */
 
 const API = '/odata/v4/midnight';
 const TOKEN = 'ngat_' + 'e'.repeat(64);

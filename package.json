@@ -1,6 +1,6 @@
 {
   "name": "@odatano/nightgate",
-  "version": "0.47.13",
+  "version": "0.48.0",
   "private": true,
   "description": "Midnight blockchain indexer and transaction service with an OData V4 API, built on SAP CAP",
   "homepage": "https://github.com/ODATANO/NIGHTGATE#readme",
@@ -62,8 +62,8 @@
     "wasm-contract:e2e": "node --env-file=.env scripts/run-wasm-contract-e2e.mjs",
     "wasm-zswap:e2e": "node --env-file=.env scripts/run-wasm-zswap-e2e.mjs",
     "test:pg-idempotency": "node scripts/test-postgres-idempotency.mjs",
-    "lint": "eslint . && node scripts/check-any-baseline.mjs",
-    "check:release": "npm run build && npm run lint && npm run typecheck && npm test && npm run integration:schema-delta && npm run check:browser && npm run check:slim && npm run check:browser-types",
+    "lint": "eslint .",
+    "check:release": "npm run build && npm run lint && npm run typecheck && npm test && npm run integration:schema-delta && npm run check:browser && npm run check:slim && npm run check:browser-types && npm run check:audit",
     "check:release:full": "npm run check:release && npm run integration:postgres",
     "integration:derive-wallet-info": "node --env-file=.env scripts/integration-test-derive-wallet-info.mjs",
     "integration:utxo-identity": "node scripts/integration-test-utxo-identity.mjs",
@@ -72,6 +72,7 @@
     "burst-sponsor:e2e": "node --env-file=.env scripts/run-burst-sponsor-e2e.mjs",
     "sponsored-deploy:e2e": "node --env-file=.env scripts/run-sponsored-deploy-e2e.mjs",
     "build:slim": "node scripts/build-slim-package.mjs",
+    "check:audit": "npm audit --omit=dev --omit=optional --audit-level=high && node scripts/audit-tree.mjs",
     "check:slim": "npm run build:slim && node scripts/check-slim-package.mjs",
     "mint-token:e2e": "node --env-file=.env scripts/run-mint-token-e2e.mjs",
     "width32:e2e": "node --env-file=.env scripts/run-width32-e2e.mjs",
@@ -84,6 +85,8 @@
     "@cap-js/sqlite": "^3",
     "@midnight-ntwrk/compact-js": "3.0.2",
     "@midnight-ntwrk/compact-runtime": "0.21.0",
+    "@midnightntwrk/ledger-v8": "8.1.3",
+    "@midnightntwrk/ledger-v9": "1.0.2",
     "@midnightntwrk/midnight-js-contracts": "5.0.3",
     "@midnightntwrk/midnight-js-dapp-connector-proof-provider": "5.0.3",
     "@midnightntwrk/midnight-js-fetch-zk-config-provider": "5.0.3",
@@ -93,8 +96,6 @@
     "@midnightntwrk/midnight-js-protocol": "5.0.3",
     "@midnightntwrk/midnight-js-types": "5.0.3",
     "@midnightntwrk/midnight-js-utils": "5.0.3",
-    "@midnightntwrk/ledger-v8": "8.1.3",
-    "@midnightntwrk/ledger-v9": "1.0.2",
     "@midnightntwrk/wallet-sdk-abstractions": "3.0.0",
     "@midnightntwrk/wallet-sdk-address-format": "4.0.1",
     "@midnightntwrk/wallet-sdk-capabilities": "4.0.1",
@@ -118,32 +119,31 @@
     "@polkadot/types": "^16.5.6",
     "@polkadot/wasm-crypto": "^7.5.4",
     "@sap/cds": "^10",
-    "@sap/cds-dk": "^10",
     "@scure/base": "^2.2.0",
     "better-sqlite3": "^12.6.2",
     "bip39": "^3.1.0",
     "effect": "^3.21.4",
-    "generic-pool": "^3.9.0",
     "rxjs": "^7.8.2",
     "superjson": "^2.2.7",
     "ws": "^8"
   },
   "devDependencies": {
     "@cap-js/cds-test": "^1",
-    "@cap-js/cds-typer": "^0.40.0",
-    "@cap-js/cds-types": "^0.18.0",
+    "@cap-js/cds-typer": "^0.41.1",
+    "@cap-js/cds-types": "^0.20.0",
     "@odatano/contract-shielded-token": "0.3.0",
+    "@sap/cds-dk": "^10",
     "@types/node": "^22",
     "@types/ws": "^8",
-    "@vitest/coverage-v8": "^4.1.10",
-    "eslint": "10.11.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "10.16.0",
     "express": "^4.22.2",
-    "globals": "^14.0.0",
+    "globals": "^17.15.0",
     "tsx": "^4",
-    "typescript": "^5",
-    "typescript-eslint": "8.70.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "8.74.0",
     "undici": "^8.9.0",
-    "vitest": "^4.1.10"
+    "vitest": "^5.1.2"
   },
   "cds": {
     "requires": {
@@ -175,9 +175,6 @@
           }
         }
       }
-    },
-    "features": {
-      "use_generic_pool": true
     },
     "[development]": {
       "requires": {

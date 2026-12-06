@@ -688,6 +688,8 @@ A transaction has two hashes and one or more identifiers. `extrinsicHash` is the
 
 `Blocks/ledgerParametersAt` returns `{ height, ledgerParameters, coveredHeight, chainHeight }`: the parameters in effect at `height`, default the chain tip, as base64. A builder needs them for a deploy, which has no contract state to read them from. The database answers first, else the indexer under the shared budget. 404 when neither knows them, 429 and 502 as for `stateAt`.
 
+The database holds the parameters up to `coveredHeight`. For a `height` above it, `stateAt` and `ledgerParametersAt` answer with the parameters in effect at `coveredHeight`, so a change the chain made after that block is missing until the server has read it. A caller that builds a transaction compares `coveredHeight` with `chainHeight` first. The builder of `@odatano/nightgate-tx` refuses a state more than `maxLagBlocks` blocks behind, default 60.
+
 ## Error model
 
 OData envelope `{ error: { code, message } }`. `code` is a specific code where a client can act on it, otherwise the class of the HTTP status. The full list is in [reference.md](reference.md#http-error-codes). For submission errors `message` is a JSON string with the classification:

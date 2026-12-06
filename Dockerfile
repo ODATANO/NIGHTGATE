@@ -2,7 +2,7 @@
 # NIGHTGATE standalone image. The repo is a complete CAP app, so `docker run` gives a working attestation server.
 # Proving runs in-process by default. Set NIGHTGATE_PROOF_SERVER_URL to use a proof server.
 
-FROM node:22.23.5-slim AS build
+FROM node:26.14.0-slim AS build
 # better-sqlite3 falls back to a source build when no prebuilt binary matches.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ \
@@ -17,9 +17,9 @@ RUN npm run build
 # the packages' release assets, verified against their manifests); refuse to
 # build one that would fetch at runtime.
 RUN set -e; for c in counter token-factory holder-registry attestation-vault attestation-vault-32; do node scripts/fetch-contract-keys.mjs "$c"; done
-RUN npm prune --omit=dev
+RUN npm prune --omit=dev --omit=optional
 
-FROM node:22.23.5-slim
+FROM node:26.14.0-slim
 ARG VERSION=dev
 ARG BUILD_DATE=unknown
 ARG VCS_REF=unknown

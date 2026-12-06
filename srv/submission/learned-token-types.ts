@@ -7,7 +7,7 @@ import { withKeyedLock } from '../utils/keyed-lock';
 import { runWithoutAmbientTx } from './background-jobs';
 import { HEX64_RE } from '../utils/hex';
 import { errorMessage } from '../utils/errors';
-import type { DbRunner } from '../utils/db-types';
+import { countOf, type DbRunner } from '../utils/db-types';
 import { bareHex } from '../utils/hex-patterns';
 
 const log = cds.log('nightgate:learned-token-types');
@@ -67,19 +67,15 @@ export async function recordLearnedTokenTypes(db: DbRunner, types: unknown[], or
             const have = new Set((known ?? []).map(r => String(r.tokenType ?? '').toLowerCase()));
             const added = fresh.filter(t => !have.has(t));
             if (added.length === 0) return [];
-            const counted: Array<{ count?: number | string }> = await runWithoutAmbientTx(() => db.run(
-                SELECT.from(LearnedTokenTypes).columns('count(*) as count')
-            ));
-            const total = Number(counted?.[0]?.count ?? 0);
+            const total = await runWithoutAmbientTx(() => countOf(db, SELECT.one.from(LearnedTokenTypes).columns('count(*) as count')));
             if (total + added.length > MAX_LEARNED_TOKEN_TYPES) {
                 log.warn(`learned token types hold ${total}; ${added.map(t => t.slice(0, 12)).join(', ')} not recorded (at most ${MAX_LEARNED_TOKEN_TYPES})`);
                 return [];
             }
             if (origin.grantId) {
-                const ofGrant: Array<{ count?: number | string }> = await runWithoutAmbientTx(() => db.run(
-                    SELECT.from(LearnedTokenTypes).columns('count(*) as count').where({ grantId: origin.grantId })
+                const held = await runWithoutAmbientTx(() => countOf(db,
+                    SELECT.one.from(LearnedTokenTypes).columns('count(*) as count').where({ grantId: origin.grantId })
                 ));
-                const held = Number(ofGrant?.[0]?.count ?? 0);
                 if (held + added.length > MAX_LEARNED_TOKEN_TYPES_PER_GRANT) {
                     log.warn(`grant ${String(origin.grantId).slice(0, 8)}… holds ${held} learned token types; ${added.map(t => t.slice(0, 12)).join(', ')} not recorded (at most ${MAX_LEARNED_TOKEN_TYPES_PER_GRANT} per grant)`);
                     return [];

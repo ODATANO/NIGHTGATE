@@ -275,7 +275,6 @@ describe('the k of a document diff stored by an older version', () => {
 
     it('moves from threshold to its own column and leaves every other proof alone', async () => {
         const db = await cds.connect.to('db');
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { moveStoredDiffCounts } = require('../../srv/submission/job-store');
         const { INSERT, SELECT, DELETE } = cds.ql;
         await db.run(DELETE.from('midnight.PredicateAttestations'));
@@ -289,7 +288,7 @@ describe('the k of a document diff stored by an older version', () => {
         expect(await moveStoredDiffCounts(db)).toBe(1);
         expect(await moveStoredDiffCounts(db)).toBe(0);
 
-        const rows: Array<Record<string, unknown>> = await db.run(SELECT.from('midnight.PredicateAttestations').columns('ID', 'threshold', 'k', 'modifiedAt').orderBy('ID'));
+        const rows = await db.run(SELECT.from('midnight.PredicateAttestations').columns('ID', 'threshold', 'k', 'modifiedAt').orderBy('ID')) as Array<Record<string, unknown>>;
         expect(rows.map(r => [r.threshold, r.k])).toEqual([[null, 3], ['50000', null], [null, 4], [null, null]]);
         // Moving a value between columns is no change a reader should see.
         expect(rows[0].modifiedAt).toBe(OLD);
@@ -312,7 +311,6 @@ describe('values stored by an older version', () => {
 
     beforeAll(async () => {
         db = await cds.connect.to('db');
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         ({ sortStoredTxValues } = require('../../srv/submission/job-store'));
     });
 
@@ -374,9 +372,7 @@ describe('error codes stored by an older version', () => {
 
     it('take the current names; a code outside the table becomes UNKNOWN_ERROR with the code in the message', async () => {
         const db = await cds.connect.to('db');
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { renameStoredErrorCodes, RENAMED_JOB_CODES } = require('../../srv/submission/job-store');
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { isJobErrorCode } = require('../../srv/utils/errors');
         expect(Object.values(RENAMED_JOB_CODES).every(isJobErrorCode)).toBe(true);
 
@@ -398,7 +394,7 @@ describe('error codes stored by an older version', () => {
         expect(await renameStoredErrorCodes(db)).toBe(6);
         expect(await renameStoredErrorCodes(db)).toBe(0);
 
-        const jobs: Array<Record<string, unknown>> = await db.run(SELECT.from('midnight.BackgroundJobs').columns('errorCode', 'errorMessage', 'modifiedAt').orderBy('ID'));
+        const jobs = await db.run(SELECT.from('midnight.BackgroundJobs').columns('errorCode', 'errorMessage', 'modifiedAt').orderBy('ID')) as Array<Record<string, unknown>>;
         // A code of the table stays, also one not made for jobs.
         expect(jobs.map(j => [j.errorCode, j.errorMessage])).toEqual([
             [null, null],
@@ -422,12 +418,10 @@ describe('stored action names', () => {
 
     beforeAll(async () => {
         db = await cds.connect.to('db');
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         ({ renameStoredActions } = require('../../srv/submission/job-store'));
     });
 
     it('every former name leads to a job kind or an action the model has', () => {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { RENAMED_ACTIONS, RENAMED_JOB_KINDS, JOB_KINDS } = require('../../srv/submission/job-kinds');
         const operations = Object.keys((cds.model as any).definitions)
             .filter(name => name.startsWith('NightgateService.') || name.startsWith('NightgateVerifyService.'))

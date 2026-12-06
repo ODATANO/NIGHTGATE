@@ -821,7 +821,7 @@ describe('error translation to OData status codes', () => {
 
     test('executor guard: a job admitted under a grant is refused at execution once the grant is revoked', async () => {
         const submitter = makeSuccessfulSubmitter();
-        const db = { run: vi.fn(async () => ({ ID: 'grant-1', isActive: false, revokedAt: '2026-09-15T00:00:00Z' })) };
+        const db = { run: vi.fn(async (): Promise<any> => ({ ID: 'grant-1', isActive: false, revokedAt: '2026-09-15T00:00:00Z' })) };
         const srv = makeFakeService();
         registerSubmissionHandlers(srv as any, db, {
             resolveContractImpl: vi.fn(async () => ({ ...RESOLVED_CONTRACT_FIXTURE })),
@@ -838,7 +838,7 @@ describe('error translation to OData status codes', () => {
 
     test('executor guard: a job admitted under a grant is refused once the grant no longer covers its contract', async () => {
         const submitter = makeSuccessfulSubmitter();
-        const db = { run: vi.fn(async () => ({ ID: 'grant-1', isActive: true, allowedActions: JSON.stringify(['submitContractCall']), allowedContracts: JSON.stringify(['0xother']) })) };
+        const db = { run: vi.fn(async (): Promise<any> => ({ ID: 'grant-1', isActive: true, allowedActions: JSON.stringify(['submitContractCall']), allowedContracts: JSON.stringify(['0xother']) })) };
         const srv = makeFakeService();
         registerSubmissionHandlers(srv as any, db, {
             resolveContractImpl: vi.fn(async () => ({ ...RESOLVED_CONTRACT_FIXTURE })),
@@ -3481,6 +3481,47 @@ describe('artifact-generation provenance', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it('a stored command with an unknown operation is refused before anything runs', async () => {
+        const submitter = makeSuccessfulSubmitter();
+        registerSubmissionHandlers(makeFakeService() as any, { run: vi.fn().mockResolvedValue(undefined) } as any, {
+            attesterIdResolver: vi.fn(async () => ATTESTER_ID),
+            resolveContractImpl: vi.fn(async () => ({ ...RESOLVED_CONTRACT_FIXTURE })),
+            submitterFactory: vi.fn(() => submitter)
+        });
+        const processor = registeredProcessors.get(procKey('proveFieldPredicate', 1))!;
+        await expect(processor({ op: 'mintEverything', contractName: 'attestation-vault' }, {
+            ID: 'job-unknown-op', kind: 'proveFieldPredicate', sessionId: 'sess-x', requestedBy: 'test-user', commandVersion: 1
+        } as any)).rejects.toThrow(/Invalid persisted contract command for job job-unknown-op/);
+        expect(submitter.call).not.toHaveBeenCalled();
+    });
+
+    it('a proof step that finishes without a transaction hash fails the workflow', async () => {
+        const submitter = makeSuccessfulSubmitter();
+        (submitter.call as any).mockImplementation(async () => ({ submissionId: 'sub-2', contractAddress: '0xCONTRACT', status: 'included' }));
+        const db = { run: vi.fn().mockResolvedValue(undefined) };
+        registerSubmissionHandlers(makeFakeService() as any, db as any, {
+            attesterIdResolver: vi.fn(async () => ATTESTER_ID),
+            resolveContractImpl: vi.fn(async () => ({ ...RESOLVED_CONTRACT_FIXTURE })),
+            walletMaterialFactory: vi.fn(async () => ({
+                accountId: 'acc', privateStoragePasswordProvider: () => '0123456789ABCDEFG', walletAndMidnightProvider: { getCoinPublicKey: () => '', getEncryptionPublicKey: () => '' }
+            })),
+            submitterFactory: vi.fn(() => submitter)
+        });
+        const processor = registeredProcessors.get(procKey('proveFieldPredicate', 1))!;
+        await expect(processor({
+            op: 'fieldPredicateWorkflow', predicateAttestationId: 'pa-nohash-1',
+            payloadHash: 'aa'.repeat(32), attesterId: ATTESTER_ID, fieldKey: 'bb'.repeat(32),
+            contractAddress: '0xV', contractName: 'attestation-vault',
+            predicate: 'lessOrEqual', threshold: '42', opCode: 0, value: '41', salt: 'cc'.repeat(32),
+            siblings: ['dd'.repeat(32), 'dd'.repeat(32), 'dd'.repeat(32), 'dd'.repeat(32)], dirs: [true, false, true, false],
+            artifactDigest: getArtifactGenerationDigest('attestation-vault')
+        }, {
+            ID: 'job-nohash-parent', kind: 'proveFieldPredicate', sessionId: 'sess-nohash', requestedBy: 'test-user', commandVersion: 1
+        } as any)).rejects.toThrow(/step 'proveFieldPredicate' of job job-nohash-parent finished without a transaction hash/);
+        const provenWrites = db.run.mock.calls.filter(([q]) => JSON.stringify(q ?? null).includes('provenTxHash'));
+        expect(provenWrites).toEqual([]);
     });
 
     it('reconciliation finalizer fails closed on a missing or mismatched digest', async () => {

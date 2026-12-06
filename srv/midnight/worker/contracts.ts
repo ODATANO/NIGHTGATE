@@ -94,7 +94,6 @@ export function getPublicDataProvider(indexerHttpUrl: string, indexerWsUrl: stri
     let p = publicDataProviders.get(key);
     if (!p) {
         p = (async () => {
-            // eslint-disable-next-line @typescript-eslint/no-var-requires
             const WebSocket = require('ws');
             const { indexer } = await loadContractsSdk();
             return indexer.indexerPublicDataProvider(indexerHttpUrl, indexerWsUrl, WebSocket);

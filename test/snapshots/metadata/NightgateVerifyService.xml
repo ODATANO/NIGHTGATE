@@ -1,0 +1,368 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:Reference Uri="https://sap.github.io/odata-vocabularies/vocabularies/Common.xml">
+    <edmx:Include Alias="Common" Namespace="com.sap.vocabularies.Common.v1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.xml">
+    <edmx:Include Alias="Core" Namespace="Org.OData.Core.V1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Validation.V1.xml">
+    <edmx:Include Alias="Validation" Namespace="Org.OData.Validation.V1"/>
+  </edmx:Reference>
+  <edmx:DataServices>
+    <Schema Namespace="NightgateVerifyService" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <Annotation Term="Core.Links">
+        <Collection>
+          <Record>
+            <PropertyValue Property="rel" String="author"/>
+            <PropertyValue Property="href" String="https://cap.cloud.sap"/>
+          </Record>
+        </Collection>
+      </Annotation>
+      <EntityContainer Name="EntityContainer">
+        <FunctionImport Name="verifyAttestation" Function="NightgateVerifyService.verifyAttestation"/>
+        <FunctionImport Name="verifyPredicate" Function="NightgateVerifyService.verifyPredicate"/>
+        <FunctionImport Name="verifyDisclosure" Function="NightgateVerifyService.verifyDisclosure"/>
+      </EntityContainer>
+      <ComplexType Name="return_NightgateVerifyService_verifyAttestation">
+        <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="attested" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="contentRootOk" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="schemaOk" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="bindingRegistered" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="attesterId" Type="Edm.String" Nullable="false"/>
+        <Property Name="payloadHash" Type="Edm.String" Nullable="false"/>
+        <Property Name="recordKey" Type="Edm.String" Nullable="false"/>
+        <Property Name="documentId" Type="Edm.String" Nullable="false"/>
+        <Property Name="blockHeight" Type="Edm.Int64"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateVerifyService_verifyPredicate">
+        <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="proven" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="blockHeight" Type="Edm.Int64"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateVerifyService_verifyDisclosure">
+        <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="granted" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="level" Type="Edm.Int32"/>
+        <Property Name="blockHeight" Type="Edm.Int64"/>
+      </ComplexType>
+      <Function Name="verifyAttestation" IsBound="false" IsComposable="false">
+        <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Parameter Name="attesterId" Type="Edm.String"/>
+        <Parameter Name="payloadHash" Type="Edm.String"/>
+        <Parameter Name="documentId" Type="Edm.String"/>
+        <Parameter Name="contentRoot" Type="Edm.String"/>
+        <Parameter Name="schemaId" Type="Edm.String"/>
+        <Parameter Name="contractName" Type="Edm.String"/>
+        <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
+        <ReturnType Type="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation"/>
+      </Function>
+      <Function Name="verifyPredicate" IsBound="false" IsComposable="false">
+        <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Parameter Name="attesterId" Type="Edm.String"/>
+        <Parameter Name="payloadHash" Type="Edm.String"/>
+        <Parameter Name="fieldKey" Type="Edm.String"/>
+        <Parameter Name="predicate" Type="Edm.String" MaxLength="20"/>
+        <Parameter Name="threshold" Type="Edm.String" MaxLength="78"/>
+        <Parameter Name="expectedDigest" Type="Edm.String"/>
+        <Parameter Name="setRoot" Type="Edm.String"/>
+        <Parameter Name="payloadHashB" Type="Edm.String"/>
+        <Parameter Name="attesterIdB" Type="Edm.String"/>
+        <Parameter Name="allowedMask" Type="Edm.Int64"/>
+        <Parameter Name="k" Type="Edm.Int32"/>
+        <Parameter Name="contractName" Type="Edm.String"/>
+        <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
+        <ReturnType Type="NightgateVerifyService.return_NightgateVerifyService_verifyPredicate"/>
+      </Function>
+      <Function Name="verifyDisclosure" IsBound="false" IsComposable="false">
+        <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Parameter Name="attesterId" Type="Edm.String"/>
+        <Parameter Name="payloadHash" Type="Edm.String"/>
+        <Parameter Name="grantee" Type="Edm.String"/>
+        <Parameter Name="minLevel" Type="Edm.Int32"/>
+        <Parameter Name="contractName" Type="Edm.String"/>
+        <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
+        <ReturnType Type="NightgateVerifyService.return_NightgateVerifyService_verifyDisclosure"/>
+      </Function>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/contractAddress">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/attesterId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/payloadHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/documentId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/contentRoot">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/schemaId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/contractName">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/network">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preview"/>
+              <PropertyValue Property="Value" String="preview"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preprod"/>
+              <PropertyValue Property="Value" String="preprod"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="mainnet"/>
+              <PropertyValue Property="Value" String="mainnet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stagenet"/>
+              <PropertyValue Property="Value" String="stagenet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="undeployed"/>
+              <PropertyValue Property="Value" String="undeployed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/contractAddress">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/attesterId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/payloadHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/fieldKey">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/predicate">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="lessOrEqual"/>
+              <PropertyValue Property="Value" String="lessOrEqual"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="greaterOrEqual"/>
+              <PropertyValue Property="Value" String="greaterOrEqual"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="bytesEquality"/>
+              <PropertyValue Property="Value" String="bytesEquality"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="setMembership"/>
+              <PropertyValue Property="Value" String="setMembership"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="documentIntegrity"/>
+              <PropertyValue Property="Value" String="documentIntegrity"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="documentDiff"/>
+              <PropertyValue Property="Value" String="documentDiff"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/threshold">
+        <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/expectedDigest">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/setRoot">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/payloadHashB">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/attesterIdB">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/allowedMask">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/k">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/contractName">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyPredicate(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int64,Edm.Int32,Edm.String,Edm.String)/network">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preview"/>
+              <PropertyValue Property="Value" String="preview"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preprod"/>
+              <PropertyValue Property="Value" String="preprod"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="mainnet"/>
+              <PropertyValue Property="Value" String="mainnet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stagenet"/>
+              <PropertyValue Property="Value" String="stagenet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="undeployed"/>
+              <PropertyValue Property="Value" String="undeployed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/contractAddress">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/attesterId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/payloadHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/grantee">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/minLevel">
+        <Annotation Term="Validation.Minimum" Int="0"/>
+        <Annotation Term="Validation.Maximum" Int="2"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/contractName">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.verifyDisclosure(Edm.String,Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.String)/network">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preview"/>
+              <PropertyValue Property="Value" String="preview"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preprod"/>
+              <PropertyValue Property="Value" String="preprod"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="mainnet"/>
+              <PropertyValue Property="Value" String="mainnet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stagenet"/>
+              <PropertyValue Property="Value" String="stagenet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="undeployed"/>
+              <PropertyValue Property="Value" String="undeployed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/attesterId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/payloadHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/recordKey">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+      </Annotations>
+      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/documentId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
+      </Annotations>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

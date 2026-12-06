@@ -80,7 +80,7 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
             const grantorUserId = String(req.user?.id ?? 'anonymous');
             const grantorGrantId = req.agentGrant?.ID ?? null;
             // One row per grantor. An agent of the same user can never overwrite the user's row or another agent's.
-            const existing: HolderDisclosureGrant | null = await db.run(SELECT.one.from(HolderDisclosureGrants).where({ payloadHash, tokenType, registryAddress, grantorUserId, grantorGrantId, isActive: true }));
+            const existing: HolderDisclosureGrant | null | undefined = await db.run(SELECT.one.from(HolderDisclosureGrants).where({ payloadHash, tokenType, registryAddress, grantorUserId, grantorGrantId, isActive: true }));
             const ID = existing?.ID ?? cds.utils.uuid();
             const now = new Date().toISOString();
             const stored = content ? encrypt(content, getEncryptionKey(), contentBinding(ID)) : null;
@@ -102,7 +102,7 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
         if (!holderGrantId) return req.reject(400, 'holderGrantId is required');
         if (!checkRateClass('compute', 'compute', req)) return;
         return runSubmission(req, async () => {
-            const row: HolderDisclosureGrant | null = await db.run(SELECT.one.from(HolderDisclosureGrants).where({ ID: String(holderGrantId) }));
+            const row: HolderDisclosureGrant | null | undefined = await db.run(SELECT.one.from(HolderDisclosureGrants).where({ ID: String(holderGrantId) }));
             if (!row) throw new NightgateError('NOT_FOUND', 'holder disclosure grant not found');
             const mine = req.agentGrant ? row.grantorGrantId === req.agentGrant.ID : row.grantorUserId === String(req.user?.id ?? '') && !row.grantorGrantId;
             if (!mine) throw new NightgateError('FORBIDDEN', 'only the grantor revokes a holder disclosure');

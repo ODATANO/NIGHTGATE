@@ -5,6 +5,7 @@ using {
 
 @path: '/odata/v4/midnight-admin'
 @requires: 'admin'
+@impl: './admin-service.js'
 service NightgateAdminService {
 
     /** Read-only. Change sessions through the actions, which also drop the wallet from memory. */

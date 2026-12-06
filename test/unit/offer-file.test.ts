@@ -32,7 +32,7 @@ describe('offer files', () => {
         const text = await encodeOfferFile(bytes);
         const flipped = text.slice(0, -1) + (text.at(-1) === 'q' ? 'p' : 'q');
         await expect(decodeOfferFile(flipped)).rejects.toThrow(/not a valid offer file: Invalid checksum$/);
-        await expect(decodeOfferFile(text.slice(0, 20) + text.slice(20).toUpperCase())).rejects.toThrow(/lowercase or uppercase/);
+        await expect(decodeOfferFile(text.slice(0, 20) + text.slice(20).toUpperCase())).rejects.toThrow(/^not a valid offer file: .*case/);
         await expect(decodeOfferFile(text.slice(0, -9) + 'b' + text.slice(-8))).rejects.toThrow(OfferFileError);
         await expect(decodeOfferFile(bech32m.encode('zswapoffer', bech32m.toWords(bytes), false)))
             .rejects.toThrow("offer file prefix is 'zswapoffer', expected 'swapoffer'");
@@ -61,7 +61,7 @@ describe('transactionBytesOf: an offer file or base64', () => {
         await expect(transactionBytesOf(other)).rejects.toThrow(/prefix is 'zswapoffer'/);
         const mixed = (await encodeOfferFile(bytes)).replace(/q/g, 'Q');
         expect(looksLikeOfferFile(mixed)).toBe(true);
-        await expect(transactionBytesOf(mixed)).rejects.toThrow(/lowercase or uppercase/);
+        await expect(transactionBytesOf(mixed)).rejects.toThrow(/^not a valid offer file: .*case/);
         expect(looksLikeOfferFile(Buffer.from(bytes).toString('base64'))).toBe(false);
         expect(looksLikeOfferFile(undefined)).toBe(false);
     });

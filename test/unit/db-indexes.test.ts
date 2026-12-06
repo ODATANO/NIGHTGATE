@@ -54,7 +54,7 @@ describe('db-indexes', () => {
 
     it('keeps the plain index and warns when duplicates refuse the unique one', async () => {
         const warnings: string[] = [];
-        const run = vi.fn(async (q: unknown) => {
+        const run = vi.fn(async (q: unknown): Promise<any> => {
             if (String(q).includes('ng_blocks_height_unique')) throw new Error('UNIQUE constraint failed');
         });
         await ensureIndexes({ run }, 'sqlite', m => warnings.push(m));
@@ -83,7 +83,7 @@ describe('db-indexes', () => {
     });
 
     it('passes the db kind through to every statement', async () => {
-        const run = vi.fn(async () => undefined);
+        const run = vi.fn(async (): Promise<any> => undefined);
         await ensureIndexes({ run }, 'postgres');
         const ddl = run.mock.calls.map((c: any[]) => String(c[0]));
         expect(ddl).toContain('CREATE INDEX IF NOT EXISTS ng_blocks_createdat_desc ON midnight_Blocks (createdAt DESC NULLS LAST)');

@@ -59,25 +59,25 @@ describe('the value budget of a repeated request', () => {
 
 describe('rows written ahead of a job', () => {
     const rowsDb = (dropFails: boolean) => ({
-        run: vi.fn(async (q: any) => { if (q?.DELETE && dropFails) throw new Error('database is locked'); })
+        run: vi.fn(async (q: any): Promise<any> => { if (q?.DELETE && dropFails) throw new Error('database is locked'); })
     });
 
     it('a failed cleanup does not replace the reason no job started', async () => {
         const store = rowsDb(true);
         const reason = new Error('idempotency key was used with a different payload');
-        await expect(startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} }, async () => { throw reason; })).rejects.toBe(reason);
+        await expect(startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} } as any, async () => { throw reason; })).rejects.toBe(reason);
         expect(store.run).toHaveBeenCalledTimes(2);
     });
 
     it('a failed cleanup does not fail a repeated request', async () => {
         const store = rowsDb(true);
         const earlier = { jobId: 'j1', status: 'pending', deduplicated: true };
-        await expect(startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} }, async () => earlier as any)).resolves.toBe(earlier);
+        await expect(startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} } as any, async () => earlier as any)).resolves.toBe(earlier);
     });
 
     it('a started job keeps its rows', async () => {
         const store = rowsDb(false);
-        await startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} }, async () => ({ jobId: 'j2', status: 'pending' }) as any);
+        await startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} } as any, async () => ({ jobId: 'j2', status: 'pending' }) as any);
         expect(store.run).toHaveBeenCalledTimes(1);
     });
 });

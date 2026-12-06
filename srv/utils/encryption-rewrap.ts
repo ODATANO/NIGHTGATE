@@ -10,7 +10,7 @@ import {
     walletSessionViewingKeyBinding, walletSessionSeedBinding, jobCommandBinding, accountDekBinding, accountDekViewingKeySealBinding,
     holderDisclosureContentBinding
 } from './envelope-bindings';
-import type { DbService } from './db-types';
+import { recordsOf, type DbService } from './db-types';
 
 export interface CiphertextColumn {
     entity: string;
@@ -103,8 +103,8 @@ export async function rewrapStoredCiphertexts(db: DbService, opts: RewrapOptions
         for (;;) {
             let q = SELECT.from(column.entity).columns(column.key, column.column, ...Object.keys(column.where ?? {})).orderBy(column.key).limit(batchSize);
             if (last !== undefined) q = q.where({ [column.key]: { '>': last } });
-            const rows: Array<Record<string, unknown>> = await db.run(q);
-            if (!rows?.length) break;
+            const rows = await recordsOf(db, q);
+            if (!rows.length) break;
             last = String(rows[rows.length - 1][column.key]);
             const updates: Array<{ id: string; value: string }> = [];
             for (const row of rows) {

@@ -11,7 +11,8 @@ import { jobCommandBinding } from '../utils/envelope-bindings';
 import { getArtifactGenerationDigest } from './contract-registry';
 import { configInt, configMs } from '../utils/config';
 import type { DbRunner } from '../utils/db-types';
-import { childFailedMessage, hasCompletedChild, safeStringify, IDEMPOTENCY_KEY_MAX_LENGTH, IdempotencyKeyInvalidError, JobAdmissionBusyError, isUniqueViolation, WorkflowReconciliationRequiredError, getJobById, IdempotencyConflictError, __resetStoreForTests } from './job-store';
+import { parseJobJson, safeStringify } from './job-json';
+import { childFailedMessage, hasCompletedChild, IDEMPOTENCY_KEY_MAX_LENGTH, IdempotencyKeyInvalidError, JobAdmissionBusyError, isUniqueViolation, WorkflowReconciliationRequiredError, getJobById, IdempotencyConflictError, __resetStoreForTests } from './job-store';
 import { processors, processorKey } from './job-registry';
 import { scheduleJob, __resetSchedulerForTests } from './job-scheduler';
 import { __resetReconciliationForTests } from './job-reconciliation';
@@ -200,7 +201,7 @@ function childWaitTimeoutMs(): number {
 }
 
 /** Runs one workflow step as its own job and waits for its result. A re-run parent finds the same step job by its fixed idempotency key. */
-export async function runChildCommand<T>(args: {
+export async function runChildCommand(args: {
     parent: BackgroundJob;
     kind: string;
     step: string;
@@ -208,7 +209,7 @@ export async function runChildCommand<T>(args: {
     command: unknown;
     request: unknown;
     encryptCommand?: boolean;
-}): Promise<T> {
+}): Promise<unknown> {
     const { parent, kind, step, commandVersion, command, request, encryptCommand = true } = args;
     if (!parent.sessionId || !parent.requestedBy) throw new Error(`Parent job ${parent.ID} lacks execution identity`);
     let child;
@@ -237,16 +238,16 @@ export async function runChildCommand<T>(args: {
         }
         throw err;
     }
-    if (child.status === 'succeeded' && child.result !== undefined) return child.result as T;
+    if (child.status === 'succeeded' && child.result !== undefined) return child.result;
 
     const deadline = Date.now() + childWaitTimeoutMs();
     for (;;) {
         const row = await getJobById(child.jobId);
         if (!row) throw new Error(`Child job ${child.jobId} disappeared`);
-        if (row.status === 'succeeded') return (row.result ? JSON.parse(row.result) : undefined) as T;
+        if (row.status === 'succeeded') return parseJobJson(row.result);
         if (row.status === 'reconciliation_required') throw new ChildReconciliationRequiredError(row.ID, step);
         if (row.status === 'failed') {
-            const siblings = await (await cds.connect.to('db')).run(SELECT.from(BackgroundJobs).where({ parentJobId: parent.ID })) as BackgroundJob[];
+            const siblings = await (await cds.connect.to('db')).run(SELECT.from(BackgroundJobs).where({ parentJobId: parent.ID }));
             const message = childFailedMessage(row, siblings);
             // Same code the reconciler writes when it fails the parent of a failed child.
             throw Object.assign(new Error(message), { classification: { code: 'CHILD_FAILED', retryable: false, message } });
@@ -300,11 +301,9 @@ async function dedupExisting<TIn, TOut>(
     return {
         jobId: existing.ID,
         status: existing.status,
-        result: existing.status === 'succeeded' && existing.result
-            ? JSON.parse(existing.result) as TOut
-            : undefined,
+        result: existing.status === 'succeeded' ? parseJobJson<TOut>(existing.result) : undefined,
         deduplicated: true,
-        originalRequest: existing.request ? JSON.parse(existing.request) as TIn : undefined
+        originalRequest: parseJobJson<TIn>(existing.request)
     };
 }
 

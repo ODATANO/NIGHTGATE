@@ -131,7 +131,7 @@ export async function rollbackIndexedDataFromHeight(
     const forkHeight = forkBlock?.height ?? 0;
     // The decode and indexer passes must not stay above the new tip.
     // Their results for the removed blocks were deleted with the rows.
-    const current: Pick<SyncState, 'lastDecodedHeight' | 'lastSupplementedHeight'> | undefined = await tx.run(
+    const current: Pick<SyncState, 'lastDecodedHeight' | 'lastSupplementedHeight'> | null | undefined = await tx.run(
         SELECT.one.from(SyncState).columns('lastDecodedHeight', 'lastSupplementedHeight').where({ ID: 'SINGLETON' })
     );
     const clampCursor = (value: unknown): number | null => {

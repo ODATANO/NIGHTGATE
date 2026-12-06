@@ -121,7 +121,8 @@ export type ContractCommandV1 =
     | { op: 'registerDocument'; documentId: string; ownerId: string; mode?: number; contractAddress: string; contractName: string; sponsorSessionId?: string }
     // Retract mode 0 removes the owner's own attestation. attesterId is the session's and is used for the local database update.
     // Mode 1 removes an expired claim.
-    | { op: 'retract'; mode: number; key: string; attesterId?: string; contractAddress: string; contractName: string; sponsorSessionId?: string };
+    | { op: 'retract'; mode: number; key: string; attesterId?: string; contractAddress: string; contractName: string; sponsorSessionId?: string }
+    | { op: 'buildSponsorable'; contractAddress: string; circuit: string; contractName: string; args: unknown[]; sponsorSessionId?: never };
 
 /**
  * A command plus the digest of the contract build it was made for. The name can later point to another build, so the digest is checked before running.
@@ -321,7 +322,7 @@ export function rejectIfMainnetBlocked(req: ActionRequest<unknown, unknown>): bo
  */
 export async function startJobWithRows<R extends StartJobResult>(
     db: DbRunner, entity: typeof Documents | typeof PredicateAttestations, ids: string[],
-    insertRows: unknown, start: () => Promise<R>
+    insertRows: cds.ConstructedQuery<unknown>, start: () => Promise<R>
 ): Promise<R> {
     await db.run(insertRows);
     // A failed cleanup leaves rows no job refers to. It must not replace the reason no job started, nor fail a repeated request.
@@ -395,11 +396,11 @@ export async function runSubmission<T>(req: ActionRequest<unknown, unknown>, op:
 
 /** The indexed transaction a value names: its ledger hash, its extrinsic hash or one of its identifiers. A row of an older version may hold an identifier where a hash belongs. */
 async function indexedTransactionId(db: DbRunner, bare: string): Promise<string | undefined> {
-    const byHash: Pick<Transaction, 'ID'> | undefined = await db.run(
+    const byHash: Pick<Transaction, 'ID'> | null | undefined = await db.run(
         SELECT.one.from(Transactions).columns('ID').where`txHash = ${bare} or extrinsicHash = ${bare}`
     );
     if (byHash?.ID) return byHash.ID;
-    const byTxId: { transaction_ID?: string | null } | undefined = await db.run(
+    const byTxId: { transaction_ID?: string | null } | null | undefined = await db.run(
         SELECT.one.from(TransactionIdentifiers).columns('transaction_ID').where({ txId: bare })
     );
     return byTxId?.transaction_ID ?? undefined;
@@ -411,7 +412,7 @@ export async function landedOnChain(db: DbRunner, txHash: string | null | undefi
     if (!bare) return false;
     const transactionId = await indexedTransactionId(db, bare);
     if (!transactionId) return false;
-    const result: Pick<TransactionResult, 'status' | 'outcomeSource'> | undefined = await db.run(
+    const result: Pick<TransactionResult, 'status' | 'outcomeSource'> | null | undefined = await db.run(
         SELECT.one.from(TransactionResults).columns('status', 'outcomeSource').where({ transaction_ID: transactionId })
     );
     return result?.status === 'SUCCESS' && result?.outcomeSource === 'substrate-system-events';

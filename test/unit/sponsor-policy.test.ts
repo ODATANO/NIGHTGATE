@@ -1,4 +1,3 @@
-import cds from '@sap/cds';
 /**
  * Sponsor shape policy: platform floor (env or file, hot-reloaded) narrowed by
  * the agent grant. Pure functions plus the file path against a temp directory; no CAP, no worker.
@@ -7,8 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const logger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }));
 vi.mock('@sap/cds', () => {
-    const cds: any = { log: vi.fn(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() })) };
+    const cds: any = { log: vi.fn(() => logger) };
     cds.default = cds;
     return cds;
 });
@@ -278,8 +278,6 @@ describe('a missing policy file is reported once, not per request', () => {
     it('logs the first miss at ERROR, stays silent while the file stays missing, and refuses each time', () => {
         const file = path.join(tmpDir, 'never-there.json');
         process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
-        // the module captured ITS logger at import (the mock hands out one per cds.log call)
-        const logger: any = (cds.log as any).mock.results[0].value;
         const before = logger.error.mock.calls.length;
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
@@ -406,7 +404,7 @@ describe('describeGlobalSponsorPolicy', () => {
         fs.writeFileSync(file, JSON.stringify({}));
         process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
         process.env.NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS = 'attest';
-        const warn = (cds.log as any).mock.results[0].value.warn;
+        const warn = logger.warn;
         warn.mockClear();
         getGlobalSponsorPolicy();
         getGlobalSponsorPolicy();

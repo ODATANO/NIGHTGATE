@@ -72,7 +72,7 @@ async function reindexOnce(deps: ReindexDeps): Promise<ReindexResult> {
 
     for (const g of onChain) {
         seen.add(`${g.attesterId}|${g.payloadHash}|${g.grantee}`);
-        const existing: DisclosureGrant | undefined = await db.run(
+        const existing: DisclosureGrant | null | undefined = await db.run(
             SELECT.one.from(DisclosureGrants).where({
                 contractAddress, attesterId: g.attesterId, payloadHash: g.payloadHash, grantee: g.grantee
             })

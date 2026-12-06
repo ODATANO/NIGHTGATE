@@ -35,8 +35,8 @@ const text = (v: unknown): string | null => (v === null || v === undefined ? nul
 export async function reconcileNightBalance(db: DbRunner, address: string): Promise<NightBalanceDrift[]> {
     const figures = await computeNightBalance(db, address);
     const row = await db.run(SELECT.one.from(NightBalances).columns(...FIELDS).where({ address }));
-    if (!figures && !row) return [];
     if (!figures) {
+        if (!row) return [];
         // A rollback keeps a zeroed row for an address registered for dust. Only non-zero values are wrong.
         const nonZero = FIELDS.filter(f => row[f] !== null && row[f] !== undefined && String(row[f]) !== '0');
         return nonZero.map(f => ({ address, field: f, stored: text(row[f]), computed: null }));

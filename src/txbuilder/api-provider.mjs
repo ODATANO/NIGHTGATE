@@ -39,7 +39,7 @@ export async function assertIndexerAnswers(indexerHttpUrl, who) {
         const why = e instanceof IndexerHttpError
             ? `HTTP ${e.status}${e.detail ? `: ${e.detail}` : ''}`
             : e?.name === 'TimeoutError' ? 'no answer within 10 s' : [e?.cause?.code, e?.message ?? String(e)].filter(Boolean).join(' ');
-        throw new Error(`${who}: no indexer answers at ${new URL(indexerHttpUrl).host} (${why}); pass indexerHttpUrl and indexerWsUrl of a running indexer, or api with a gateway key`);
+        throw new Error(`${who}: no indexer answers at ${new URL(indexerHttpUrl).host} (${why}); pass indexerHttpUrl and indexerWsUrl of a running indexer, or api with a gateway key`, { cause: e });
     }
 }
 

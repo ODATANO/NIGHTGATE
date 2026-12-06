@@ -1,0 +1,1124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Capabilities.V1.xml">
+    <edmx:Include Alias="Capabilities" Namespace="Org.OData.Capabilities.V1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://sap.github.io/odata-vocabularies/vocabularies/Common.xml">
+    <edmx:Include Alias="Common" Namespace="com.sap.vocabularies.Common.v1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Core.V1.xml">
+    <edmx:Include Alias="Core" Namespace="Org.OData.Core.V1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://sap.github.io/odata-vocabularies/vocabularies/UI.xml">
+    <edmx:Include Alias="UI" Namespace="com.sap.vocabularies.UI.v1"/>
+  </edmx:Reference>
+  <edmx:Reference Uri="https://oasis-tcs.github.io/odata-vocabularies/vocabularies/Org.OData.Validation.V1.xml">
+    <edmx:Include Alias="Validation" Namespace="Org.OData.Validation.V1"/>
+  </edmx:Reference>
+  <edmx:DataServices>
+    <Schema Namespace="NightgateAdminService" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+      <Annotation Term="Core.Links">
+        <Collection>
+          <Record>
+            <PropertyValue Property="rel" String="author"/>
+            <PropertyValue Property="href" String="https://cap.cloud.sap"/>
+          </Record>
+        </Collection>
+      </Annotation>
+      <EntityContainer Name="EntityContainer">
+        <EntitySet Name="WalletSessions" EntityType="NightgateAdminService.WalletSessions"/>
+        <EntitySet Name="BackgroundJobs" EntityType="NightgateAdminService.BackgroundJobs"/>
+        <EntitySet Name="LearnedTokenTypes" EntityType="NightgateAdminService.LearnedTokenTypes"/>
+        <EntitySet Name="SwapOffers" EntityType="NightgateAdminService.SwapOffers"/>
+        <EntitySet Name="AgentGrants" EntityType="NightgateAdminService.AgentGrants"/>
+        <EntitySet Name="PendingSubmissions" EntityType="NightgateAdminService.PendingSubmissions"/>
+        <EntitySet Name="SyncState" EntityType="NightgateAdminService.SyncState"/>
+        <ActionImport Name="invalidateSession" Action="NightgateAdminService.invalidateSession"/>
+        <ActionImport Name="invalidateAllSessions" Action="NightgateAdminService.invalidateAllSessions"/>
+        <ActionImport Name="exportContractSigningKey" Action="NightgateAdminService.exportContractSigningKey"/>
+        <FunctionImport Name="listContracts" Function="NightgateAdminService.listContracts"/>
+        <ActionImport Name="registerContract" Action="NightgateAdminService.registerContract"/>
+        <ActionImport Name="unregisterContract" Action="NightgateAdminService.unregisterContract"/>
+        <ActionImport Name="profileWorker" Action="NightgateAdminService.profileWorker"/>
+        <FunctionImport Name="getSponsorPolicy" Function="NightgateAdminService.getSponsorPolicy"/>
+        <FunctionImport Name="getJobStats" Function="NightgateAdminService.getJobStats"/>
+        <FunctionImport Name="reconcileNightBalances" Function="NightgateAdminService.reconcileNightBalances"/>
+        <ActionImport Name="redecodeFromHeight" Action="NightgateAdminService.redecodeFromHeight"/>
+      </EntityContainer>
+      <EntityType Name="WalletSessions">
+        <Key>
+          <PropertyRef Name="sessionId"/>
+        </Key>
+        <Property Name="createdAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="createdBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="sessionId" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="userId" Type="Edm.String" MaxLength="200"/>
+        <Property Name="label" Type="Edm.String" MaxLength="100"/>
+        <Property Name="viewingKeyHash" Type="Edm.String" MaxLength="64"/>
+        <Property Name="accountIndex" Type="Edm.Int32"/>
+        <Property Name="connectedAt" Type="Edm.DateTimeOffset" Precision="7" Nullable="false"/>
+        <Property Name="disconnectedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="expiresAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="isActive" Type="Edm.Boolean" DefaultValue="true"/>
+      </EntityType>
+      <EntityType Name="BackgroundJobs">
+        <Key>
+          <PropertyRef Name="ID"/>
+        </Key>
+        <Property Name="ID" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="createdAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="createdBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="kind" Type="Edm.String" MaxLength="64" Nullable="false"/>
+        <Property Name="sessionId" Type="Edm.String" MaxLength="64"/>
+        <Property Name="status" Type="Edm.String" MaxLength="32" Nullable="false" DefaultValue="pending"/>
+        <Property Name="idempotencyKey" Type="Edm.String" MaxLength="128"/>
+        <Property Name="payloadFingerprint" Type="Edm.String" MaxLength="64"/>
+        <Property Name="commandVersion" Type="Edm.Int32"/>
+        <Property Name="commandEncoding" Type="Edm.String" MaxLength="20"/>
+        <Property Name="requestedBy" Type="Edm.String" MaxLength="200"/>
+        <Property Name="grantId" Type="Edm.Guid"/>
+        <Property Name="parentJobId" Type="Edm.Guid"/>
+        <Property Name="workflowStep" Type="Edm.String" MaxLength="64"/>
+        <Property Name="errorCode" Type="Edm.String" MaxLength="64"/>
+        <Property Name="errorMessage" Type="Edm.String"/>
+        <Property Name="startedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="queuedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="externalExecutionAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="submittedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="finishedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="attempt" Type="Edm.Int32" Nullable="false" DefaultValue="0"/>
+        <Property Name="maxAttempts" Type="Edm.Int32" Nullable="false" DefaultValue="1"/>
+        <Property Name="leaseOwner" Type="Edm.String" MaxLength="200"/>
+        <Property Name="leaseExpiresAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="heartbeatAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="submissionId" Type="Edm.Guid"/>
+        <Property Name="txId" Type="Edm.String" MaxLength="512"/>
+        <Property Name="txHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="chainStatus" Type="Edm.String" MaxLength="20"/>
+        <Property Name="chainFinalizedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="blockHeight" Type="Edm.Int64"/>
+        <Property Name="blockHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="chainSegments" Type="Edm.String"/>
+      </EntityType>
+      <EntityType Name="LearnedTokenTypes">
+        <Key>
+          <PropertyRef Name="tokenType"/>
+        </Key>
+        <Property Name="createdAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="createdBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="tokenType" Type="Edm.String" MaxLength="512" Nullable="false"/>
+        <Property Name="grantId" Type="Edm.Guid"/>
+        <Property Name="sponsorSessionId" Type="Edm.String" MaxLength="64"/>
+        <Property Name="txHash" Type="Edm.String" MaxLength="512"/>
+      </EntityType>
+      <EntityType Name="SwapOffers">
+        <Key>
+          <PropertyRef Name="ID"/>
+        </Key>
+        <Property Name="ID" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="createdAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="createdBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="offer" Type="Edm.String" Nullable="false"/>
+        <Property Name="givesType" Type="Edm.String" MaxLength="512" Nullable="false"/>
+        <Property Name="givesAmount" Type="Edm.String" MaxLength="40" Nullable="false"/>
+        <Property Name="wantsType" Type="Edm.String" MaxLength="512" Nullable="false"/>
+        <Property Name="wantsAmount" Type="Edm.String" MaxLength="40" Nullable="false"/>
+        <Property Name="bound" Type="Edm.Boolean" Nullable="false"/>
+        <Property Name="inputs" Type="Edm.Int32"/>
+        <Property Name="nullifiers" Type="Edm.String" Nullable="false"/>
+        <Property Name="tags" Type="Edm.String"/>
+        <Property Name="status" Type="Edm.String" MaxLength="10" Nullable="false" DefaultValue="open"/>
+        <Property Name="expiresAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="posterUserId" Type="Edm.String" MaxLength="200" Nullable="false"/>
+        <Property Name="posterGrantId" Type="Edm.Guid"/>
+        <Property Name="sessionId" Type="Edm.Guid"/>
+        <Property Name="takerSecretHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="filledTxHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="closedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+      </EntityType>
+      <EntityType Name="AgentGrants">
+        <Key>
+          <PropertyRef Name="ID"/>
+        </Key>
+        <Property Name="ID" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="createdAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="createdBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="userId" Type="Edm.String" MaxLength="200" Nullable="false"/>
+        <Property Name="label" Type="Edm.String" MaxLength="100"/>
+        <Property Name="sessionId" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="allowedActions" Type="Edm.String" Nullable="false"/>
+        <Property Name="maxJobsPerDay" Type="Edm.Int32"/>
+        <Property Name="jobsUsedToday" Type="Edm.Int32" DefaultValue="0"/>
+        <Property Name="budgetWindow" Type="Edm.String" MaxLength="10"/>
+        <Property Name="maxJobsPerHour" Type="Edm.Int32"/>
+        <Property Name="jobsUsedThisHour" Type="Edm.Int32" DefaultValue="0"/>
+        <Property Name="hourWindow" Type="Edm.String" MaxLength="13"/>
+        <Property Name="sponsorSessionId" Type="Edm.Guid"/>
+        <Property Name="allowedContracts" Type="Edm.String"/>
+        <Property Name="allowedCircuits" Type="Edm.String"/>
+        <Property Name="allowDeploy" Type="Edm.Boolean" DefaultValue="false"/>
+        <Property Name="maxDeploys" Type="Edm.Int32"/>
+        <Property Name="deploysUsed" Type="Edm.Int32" DefaultValue="0"/>
+        <Property Name="allowMaintenance" Type="Edm.Boolean" DefaultValue="false"/>
+        <Property Name="maxMaintenanceUpdates" Type="Edm.Int32"/>
+        <Property Name="maintenanceUpdatesUsed" Type="Edm.Int32" DefaultValue="0"/>
+        <Property Name="deployedContracts" Type="Edm.String"/>
+        <Property Name="allowedTokenTypes" Type="Edm.String"/>
+        <Property Name="mintedTokenTypes" Type="Edm.String"/>
+        <Property Name="allowUnshieldedOffers" Type="Edm.Boolean" DefaultValue="false"/>
+        <Property Name="allowedUnshieldedTokenTypes" Type="Edm.String"/>
+        <Property Name="maxValuePerDay" Type="Edm.String"/>
+        <Property Name="valueUsedToday" Type="Edm.String"/>
+        <Property Name="valueWindow" Type="Edm.String" MaxLength="10"/>
+        <Property Name="validUntil" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="isActive" Type="Edm.Boolean" DefaultValue="true"/>
+        <Property Name="revokedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+      </EntityType>
+      <EntityType Name="PendingSubmissions">
+        <Key>
+          <PropertyRef Name="ID"/>
+        </Key>
+        <Property Name="ID" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="createdAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="createdBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
+        <Property Name="txId" Type="Edm.String" MaxLength="512"/>
+        <Property Name="txHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Property Name="circuit" Type="Edm.String" MaxLength="100"/>
+        <Property Name="actionType" Type="Edm.String" Nullable="false"/>
+        <Property Name="submittedAt" Type="Edm.DateTimeOffset" Precision="7" Nullable="false"/>
+        <Property Name="status" Type="Edm.String" MaxLength="20" Nullable="false" DefaultValue="pending"/>
+        <Property Name="finalizedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="finalizedTxData" Type="Edm.String"/>
+        <Property Name="blockHeight" Type="Edm.Int64"/>
+        <Property Name="blockHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="errorCode" Type="Edm.String" MaxLength="50"/>
+        <Property Name="errorMessage" Type="Edm.String" MaxLength="500"/>
+        <Property Name="sessionId" Type="Edm.Guid"/>
+      </EntityType>
+      <EntityType Name="SyncState">
+        <Key>
+          <PropertyRef Name="ID"/>
+        </Key>
+        <Property Name="ID" Type="Edm.String" MaxLength="10" Nullable="false" DefaultValue="SINGLETON"/>
+        <Property Name="network" Type="Edm.String" MaxLength="30"/>
+        <Property Name="lastIndexedHeight" Type="Edm.Int64" DefaultValue="0"/>
+        <Property Name="lastIndexedHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="lastIndexedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="lastDecodedHeight" Type="Edm.Int64"/>
+        <Property Name="lastSupplementedHeight" Type="Edm.Int64"/>
+        <Property Name="lastFinalizedHeight" Type="Edm.Int64" DefaultValue="0"/>
+        <Property Name="lastFinalizedHash" Type="Edm.String" MaxLength="512"/>
+        <Property Name="nodeUrl" Type="Edm.String" MaxLength="200"/>
+        <Property Name="chainHeight" Type="Edm.Int64" DefaultValue="0"/>
+        <Property Name="syncStatus" Type="Edm.String" MaxLength="20" DefaultValue="stopped"/>
+        <Property Name="reorgGeneration" Type="Edm.Int64" DefaultValue="0"/>
+        <Property Name="syncProgress" Type="Edm.Decimal" Precision="5" Scale="2" DefaultValue="0"/>
+        <Property Name="blocksPerSecond" Type="Edm.Decimal" Precision="10" Scale="2" DefaultValue="0"/>
+        <Property Name="lastError" Type="Edm.String" MaxLength="500"/>
+        <Property Name="lastErrorAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="consecutiveErrors" Type="Edm.Int32" DefaultValue="0"/>
+        <Property Name="identifiersBackfilledAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="authorBackfillHeight" Type="Edm.Int64"/>
+        <Property Name="authorsBackfilledAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="reindexTargetHeight" Type="Edm.Int64"/>
+      </EntityType>
+      <ComplexType Name="ContractCircuitRule">
+        <Property Name="contract" Type="Edm.String"/>
+        <Property Name="allCircuits" Type="Edm.Boolean"/>
+        <Property Name="circuits" Type="Collection(Edm.String)" Nullable="true"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_invalidateSession">
+        <Property Name="sessionId" Type="Edm.Guid"/>
+        <Property Name="isActive" Type="Edm.Boolean"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_invalidateAllSessions">
+        <Property Name="invalidated" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_exportContractSigningKey">
+        <Property Name="format" Type="Edm.String"/>
+        <Property Name="encryptedPayload" Type="Edm.String"/>
+        <Property Name="salt" Type="Edm.String"/>
+        <Property Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Property Name="accountId" Type="Edm.String"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_listContracts">
+        <Property Name="name" Type="Edm.String"/>
+        <Property Name="source" Type="Edm.String"/>
+        <Property Name="artifactPath" Type="Edm.String"/>
+        <Property Name="zkConfigPath" Type="Edm.String"/>
+        <Property Name="privateStateId" Type="Edm.String"/>
+        <Property Name="slotWidth" Type="Edm.Int32"/>
+        <Property Name="artifactDigest" Type="Edm.String"/>
+        <Property Name="hasProverKeys" Type="Edm.Boolean"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_registerContract">
+        <Property Name="name" Type="Edm.String"/>
+        <Property Name="source" Type="Edm.String"/>
+        <Property Name="artifactPath" Type="Edm.String"/>
+        <Property Name="zkConfigPath" Type="Edm.String"/>
+        <Property Name="privateStateId" Type="Edm.String"/>
+        <Property Name="slotWidth" Type="Edm.Int32"/>
+        <Property Name="artifactDigest" Type="Edm.String"/>
+        <Property Name="hasProverKeys" Type="Edm.Boolean"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_unregisterContract">
+        <Property Name="removed" Type="Edm.Boolean"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker">
+        <Property Name="thread" Type="Edm.String"/>
+        <Property Name="seconds" Type="Edm.Int32"/>
+        <Property Name="file" Type="Edm.String"/>
+        <Property Name="facadeCount" Type="Edm.Int32"/>
+        <Property Name="sampledMs" Type="Edm.Int32"/>
+        <Property Name="idlePercent" Type="Edm.Double"/>
+        <Property Name="gcPercent" Type="Edm.Double"/>
+        <Property Name="wasmPercent" Type="Edm.Double"/>
+        <Property Name="topFunctions" Type="Collection(NightgateAdminService.return_NightgateAdminService_profileWorker_topFunctions)" Nullable="true"/>
+        <Property Name="topFiles" Type="Collection(NightgateAdminService.return_NightgateAdminService_profileWorker_topFiles)" Nullable="true"/>
+        <Property Name="topInclusive" Type="Collection(NightgateAdminService.return_NightgateAdminService_profileWorker_topInclusive)" Nullable="true"/>
+        <Property Name="heapBefore" Type="NightgateAdminService.return_NightgateAdminService_profileWorker_heapBefore"/>
+        <Property Name="heapAfter" Type="NightgateAdminService.return_NightgateAdminService_profileWorker_heapAfter"/>
+        <Property Name="gc" Type="NightgateAdminService.return_NightgateAdminService_profileWorker_gc"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker_topFunctions">
+        <Property Name="label" Type="Edm.String"/>
+        <Property Name="percent" Type="Edm.Double"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker_topFiles">
+        <Property Name="label" Type="Edm.String"/>
+        <Property Name="percent" Type="Edm.Double"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker_topInclusive">
+        <Property Name="label" Type="Edm.String"/>
+        <Property Name="percent" Type="Edm.Double"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker_heapBefore">
+        <Property Name="usedMb" Type="Edm.Int32"/>
+        <Property Name="totalMb" Type="Edm.Int32"/>
+        <Property Name="limitMb" Type="Edm.Int32"/>
+        <Property Name="externalMb" Type="Edm.Int32"/>
+        <Property Name="mallocedMb" Type="Edm.Int32"/>
+        <Property Name="rssMb" Type="Edm.Int32"/>
+        <Property Name="arrayBuffersMb" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker_heapAfter">
+        <Property Name="usedMb" Type="Edm.Int32"/>
+        <Property Name="totalMb" Type="Edm.Int32"/>
+        <Property Name="limitMb" Type="Edm.Int32"/>
+        <Property Name="externalMb" Type="Edm.Int32"/>
+        <Property Name="mallocedMb" Type="Edm.Int32"/>
+        <Property Name="rssMb" Type="Edm.Int32"/>
+        <Property Name="arrayBuffersMb" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_profileWorker_gc">
+        <Property Name="count" Type="Edm.Int32"/>
+        <Property Name="totalMs" Type="Edm.Int32"/>
+        <Property Name="byKind" Type="NightgateAdminService.cds_Map"/>
+      </ComplexType>
+      <ComplexType Name="cds_Map" OpenType="true"/>
+      <ComplexType Name="return_NightgateAdminService_getSponsorPolicy">
+        <Property Name="source" Type="Edm.String"/>
+        <Property Name="path" Type="Edm.String"/>
+        <Property Name="loadedAt" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="ignoredEnv" Type="Collection(Edm.String)" Nullable="true"/>
+        <Property Name="floorError" Type="Edm.String"/>
+        <Property Name="floor" Type="NightgateAdminService.return_NightgateAdminService_getSponsorPolicy_floor"/>
+        <Property Name="grant" Type="NightgateAdminService.return_NightgateAdminService_getSponsorPolicy_grant"/>
+        <Property Name="effective" Type="NightgateAdminService.return_NightgateAdminService_getSponsorPolicy_effective"/>
+        <Property Name="effectiveError" Type="Edm.String"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_getSponsorPolicy_floor">
+        <Property Name="allowedContracts" Type="Collection(NightgateAdminService.HexEncoded)" Nullable="true"/>
+        <Property Name="allowedCircuits" Type="Collection(Edm.String)" Nullable="true"/>
+        <Property Name="contractCircuits" Type="Collection(NightgateAdminService.ContractCircuitRule)" Nullable="true"/>
+        <Property Name="allowedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+        <Property Name="allowContractMints" Type="Edm.Boolean"/>
+        <Property Name="allowSwaps" Type="Edm.Boolean"/>
+        <Property Name="allowTransfers" Type="Edm.Boolean"/>
+        <Property Name="allowUnshieldedOffers" Type="Edm.Boolean"/>
+        <Property Name="allowedUnshieldedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_getSponsorPolicy_grant">
+        <Property Name="grantId" Type="Edm.Guid"/>
+        <Property Name="isActive" Type="Edm.Boolean"/>
+        <Property Name="allowedContracts" Type="Collection(NightgateAdminService.HexEncoded)" Nullable="true"/>
+        <Property Name="allowedCircuits" Type="Collection(Edm.String)" Nullable="true"/>
+        <Property Name="allowedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+        <Property Name="deployedContracts" Type="Collection(NightgateAdminService.HexEncoded)" Nullable="true"/>
+        <Property Name="mintedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+        <Property Name="allowDeploy" Type="Edm.Boolean"/>
+        <Property Name="allowMaintenance" Type="Edm.Boolean"/>
+        <Property Name="allowSwaps" Type="Edm.Boolean"/>
+        <Property Name="allowTransfers" Type="Edm.Boolean"/>
+        <Property Name="allowUnshieldedOffers" Type="Edm.Boolean"/>
+        <Property Name="allowedUnshieldedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+        <Property Name="maxDeploys" Type="Edm.Int32"/>
+        <Property Name="deploysUsed" Type="Edm.Int32"/>
+        <Property Name="maxMaintenanceUpdates" Type="Edm.Int32"/>
+        <Property Name="maintenanceUpdatesUsed" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_getSponsorPolicy_effective">
+        <Property Name="allowedContracts" Type="Collection(NightgateAdminService.HexEncoded)" Nullable="true"/>
+        <Property Name="allowedCircuits" Type="Collection(Edm.String)" Nullable="true"/>
+        <Property Name="contractCircuits" Type="Collection(NightgateAdminService.ContractCircuitRule)" Nullable="true"/>
+        <Property Name="allowedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+        <Property Name="ownContracts" Type="Collection(NightgateAdminService.HexEncoded)" Nullable="true"/>
+        <Property Name="ownTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+        <Property Name="allowDeploy" Type="Edm.Boolean"/>
+        <Property Name="allowMaintenance" Type="Edm.Boolean"/>
+        <Property Name="maintainableContracts" Type="Collection(NightgateAdminService.HexEncoded)" Nullable="true"/>
+        <Property Name="allowContractMints" Type="Edm.Boolean"/>
+        <Property Name="allowSwaps" Type="Edm.Boolean"/>
+        <Property Name="allowTransfers" Type="Edm.Boolean"/>
+        <Property Name="allowUnshieldedOffers" Type="Edm.Boolean"/>
+        <Property Name="allowedUnshieldedTokenTypes" Type="Collection(NightgateAdminService.Hex64)" Nullable="true"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_getJobStats">
+        <Property Name="windowHours" Type="Edm.Int32"/>
+        <Property Name="since" Type="Edm.DateTimeOffset" Precision="7"/>
+        <Property Name="total" Type="Edm.Int32"/>
+        <Property Name="byStatus" Type="Collection(NightgateAdminService.return_NightgateAdminService_getJobStats_byStatus)" Nullable="true"/>
+        <Property Name="topErrors" Type="Collection(NightgateAdminService.return_NightgateAdminService_getJobStats_topErrors)" Nullable="true"/>
+        <Property Name="oldestQueuedSeconds" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_getJobStats_byStatus">
+        <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="count" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_getJobStats_topErrors">
+        <Property Name="errorCode" Type="Edm.String"/>
+        <Property Name="count" Type="Edm.Int32"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_reconcileNightBalances">
+        <Property Name="checked" Type="Edm.Int32"/>
+        <Property Name="next" Type="Edm.String" MaxLength="256"/>
+        <Property Name="drifted" Type="Collection(NightgateAdminService.return_NightgateAdminService_reconcileNightBalances_drifted)" Nullable="true"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_reconcileNightBalances_drifted">
+        <Property Name="address" Type="Edm.String" MaxLength="256"/>
+        <Property Name="field" Type="Edm.String"/>
+        <Property Name="stored" Type="Edm.String"/>
+        <Property Name="computed" Type="Edm.String"/>
+      </ComplexType>
+      <ComplexType Name="return_NightgateAdminService_redecodeFromHeight">
+        <Property Name="fromHeight" Type="Edm.Int64"/>
+        <Property Name="previousDecodedHeight" Type="Edm.Int64"/>
+        <Property Name="blocks" Type="Edm.Int64"/>
+        <Property Name="changed" Type="Edm.Boolean"/>
+      </ComplexType>
+      <TypeDefinition Name="HexEncoded" UnderlyingType="Edm.String" MaxLength="512"/>
+      <TypeDefinition Name="Hex64" UnderlyingType="Edm.String"/>
+      <Action Name="invalidateSession" IsBound="false">
+        <Parameter Name="sessionId" Type="Edm.Guid"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_invalidateSession"/>
+      </Action>
+      <Action Name="invalidateAllSessions" IsBound="false">
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_invalidateAllSessions"/>
+      </Action>
+      <Action Name="exportContractSigningKey" IsBound="false">
+        <Parameter Name="sessionId" Type="Edm.Guid"/>
+        <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Parameter Name="password" Type="Edm.String"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_exportContractSigningKey"/>
+      </Action>
+      <Function Name="listContracts" IsBound="false" IsComposable="false">
+        <ReturnType Type="Collection(NightgateAdminService.return_NightgateAdminService_listContracts)" Nullable="true"/>
+      </Function>
+      <Action Name="registerContract" IsBound="false">
+        <Parameter Name="name" Type="Edm.String"/>
+        <Parameter Name="artifactPath" Type="Edm.String"/>
+        <Parameter Name="zkConfigPath" Type="Edm.String"/>
+        <Parameter Name="privateStateId" Type="Edm.String"/>
+        <Parameter Name="slotWidth" Type="Edm.Int32"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_registerContract"/>
+      </Action>
+      <Action Name="unregisterContract" IsBound="false">
+        <Parameter Name="name" Type="Edm.String"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_unregisterContract"/>
+      </Action>
+      <Action Name="profileWorker" IsBound="false">
+        <Parameter Name="seconds" Type="Edm.Int32"/>
+        <Parameter Name="dir" Type="Edm.String"/>
+        <Parameter Name="thread" Type="Edm.String"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_profileWorker"/>
+      </Action>
+      <Function Name="getSponsorPolicy" IsBound="false" IsComposable="false">
+        <Parameter Name="grantId" Type="Edm.Guid"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_getSponsorPolicy"/>
+      </Function>
+      <Function Name="getJobStats" IsBound="false" IsComposable="false">
+        <Parameter Name="windowHours" Type="Edm.Int32"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_getJobStats"/>
+      </Function>
+      <Function Name="reconcileNightBalances" IsBound="false" IsComposable="false">
+        <Parameter Name="address" Type="Edm.String" MaxLength="256"/>
+        <Parameter Name="after" Type="Edm.String" MaxLength="256"/>
+        <Parameter Name="limit" Type="Edm.Int32"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_reconcileNightBalances"/>
+      </Function>
+      <Action Name="redecodeFromHeight" IsBound="false">
+        <Parameter Name="height" Type="Edm.Int64"/>
+        <ReturnType Type="NightgateAdminService.return_NightgateAdminService_redecodeFromHeight"/>
+      </Action>
+      <Annotations Target="NightgateAdminService.EntityContainer/WalletSessions">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.WalletSessions/createdAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Created On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.WalletSessions/createdBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Created By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.WalletSessions/modifiedAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Changed On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.WalletSessions/modifiedBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Changed By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.WalletSessions/sessionId">
+        <Annotation Term="Core.ComputedDefaultValue" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.EntityContainer/BackgroundJobs">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/ID">
+        <Annotation Term="Core.ComputedDefaultValue" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/createdAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Created On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/createdBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Created By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/modifiedAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Changed On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/modifiedBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Changed By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/status">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="pending"/>
+              <PropertyValue Property="Value" String="pending"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="running"/>
+              <PropertyValue Property="Value" String="running"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="external_execution"/>
+              <PropertyValue Property="Value" String="external_execution"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="submitted"/>
+              <PropertyValue Property="Value" String="submitted"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="reconciliation_required"/>
+              <PropertyValue Property="Value" String="reconciliation_required"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="succeeded"/>
+              <PropertyValue Property="Value" String="succeeded"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="failed"/>
+              <PropertyValue Property="Value" String="failed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/commandEncoding">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="json_v1"/>
+              <PropertyValue Property="Value" String="json-v1"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="aes_gcm_v1"/>
+              <PropertyValue Property="Value" String="aes-gcm-v1"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/txId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/txHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/chainStatus">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="pending"/>
+              <PropertyValue Property="Value" String="pending"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="success"/>
+              <PropertyValue Property="Value" String="success"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="failure"/>
+              <PropertyValue Property="Value" String="failure"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="dropped"/>
+              <PropertyValue Property="Value" String="dropped"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.BackgroundJobs/blockHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.EntityContainer/LearnedTokenTypes">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.LearnedTokenTypes/createdAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Created On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.LearnedTokenTypes/createdBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Created By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.LearnedTokenTypes/modifiedAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Changed On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.LearnedTokenTypes/modifiedBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Changed By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.LearnedTokenTypes/tokenType">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.LearnedTokenTypes/txHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.EntityContainer/SwapOffers">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/ID">
+        <Annotation Term="Core.ComputedDefaultValue" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/createdAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Created On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/createdBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Created By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/modifiedAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Changed On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/modifiedBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Changed By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/givesType">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/wantsType">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/status">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="open"/>
+              <PropertyValue Property="Value" String="open"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="filled"/>
+              <PropertyValue Property="Value" String="filled"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="retired"/>
+              <PropertyValue Property="Value" String="retired"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="expired"/>
+              <PropertyValue Property="Value" String="expired"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/takerSecretHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SwapOffers/filledTxHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.EntityContainer/AgentGrants">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.AgentGrants/ID">
+        <Annotation Term="Core.ComputedDefaultValue" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.AgentGrants/createdAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Created On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.AgentGrants/createdBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Created By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.AgentGrants/modifiedAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Changed On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.AgentGrants/modifiedBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Changed By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.EntityContainer/PendingSubmissions">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/ID">
+        <Annotation Term="Core.ComputedDefaultValue" Bool="true"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/createdAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Created On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/createdBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Immutable" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Created By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/modifiedAt">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Common.Label" String="Changed On"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/modifiedBy">
+        <Annotation Term="UI.HiddenFilter" Bool="true"/>
+        <Annotation Term="UI.ExcludeFromNavigationContext" Bool="true"/>
+        <Annotation Term="Core.Computed" Bool="true"/>
+        <Annotation Term="Core.Description" String="User's unique ID"/>
+        <Annotation Term="Common.Label" String="Changed By"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/txId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/txHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/contractAddress">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/actionType">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="DEPLOY"/>
+              <PropertyValue Property="Value" String="DEPLOY"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="CALL"/>
+              <PropertyValue Property="Value" String="CALL"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="UPDATE"/>
+              <PropertyValue Property="Value" String="UPDATE"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/status">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="pending"/>
+              <PropertyValue Property="Value" String="pending"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="included"/>
+              <PropertyValue Property="Value" String="included"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="finalized"/>
+              <PropertyValue Property="Value" String="finalized"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="failed"/>
+              <PropertyValue Property="Value" String="failed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.PendingSubmissions/blockHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.EntityContainer/SyncState">
+        <Annotation Term="Capabilities.DeleteRestrictions">
+          <Record Type="Capabilities.DeleteRestrictionsType">
+            <PropertyValue Property="Deletable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.InsertRestrictions">
+          <Record Type="Capabilities.InsertRestrictionsType">
+            <PropertyValue Property="Insertable" Bool="false"/>
+          </Record>
+        </Annotation>
+        <Annotation Term="Capabilities.UpdateRestrictions">
+          <Record Type="Capabilities.UpdateRestrictionsType">
+            <PropertyValue Property="Updatable" Bool="false"/>
+          </Record>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SyncState/lastIndexedHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SyncState/lastFinalizedHash">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.SyncState/syncStatus">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="syncing"/>
+              <PropertyValue Property="Value" String="syncing"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="synced"/>
+              <PropertyValue Property="Value" String="synced"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="error"/>
+              <PropertyValue Property="Value" String="error"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stopped"/>
+              <PropertyValue Property="Value" String="stopped"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.exportContractSigningKey()/contractAddress">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.profileWorker()/thread">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="main"/>
+              <PropertyValue Property="Value" String="main"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="worker"/>
+              <PropertyValue Property="Value" String="worker"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.getSponsorPolicy(Edm.Guid)/grantId">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.getJobStats(Edm.Int32)/windowHours">
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.reconcileNightBalances(Edm.String,Edm.String,Edm.Int32)/address">
+        <Annotation Term="Validation.Pattern" String="^mn_addr[_1][0-9a-zA-Z_-]+$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.reconcileNightBalances(Edm.String,Edm.String,Edm.Int32)/after">
+        <Annotation Term="Validation.Pattern" String="^mn_addr[_1][0-9a-zA-Z_-]+$"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.reconcileNightBalances(Edm.String,Edm.String,Edm.Int32)/limit">
+        <Annotation Term="Validation.Minimum" Int="1"/>
+        <Annotation Term="Validation.Maximum" Int="500"/>
+        <Annotation Term="Core.OptionalParameter">
+          <Record Type="Core.OptionalParameterType"/>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_exportContractSigningKey/contractAddress">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_listContracts/source">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="config"/>
+              <PropertyValue Property="Value" String="config"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="runtime"/>
+              <PropertyValue Property="Value" String="runtime"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_registerContract/source">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="config"/>
+              <PropertyValue Property="Value" String="config"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="runtime"/>
+              <PropertyValue Property="Value" String="runtime"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_profileWorker/thread">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="main"/>
+              <PropertyValue Property="Value" String="main"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="worker"/>
+              <PropertyValue Property="Value" String="worker"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_getSponsorPolicy/source">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="file"/>
+              <PropertyValue Property="Value" String="file"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="env"/>
+              <PropertyValue Property="Value" String="env"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_getJobStats_byStatus/status">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="pending"/>
+              <PropertyValue Property="Value" String="pending"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="running"/>
+              <PropertyValue Property="Value" String="running"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="external_execution"/>
+              <PropertyValue Property="Value" String="external_execution"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="submitted"/>
+              <PropertyValue Property="Value" String="submitted"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="reconciliation_required"/>
+              <PropertyValue Property="Value" String="reconciliation_required"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="succeeded"/>
+              <PropertyValue Property="Value" String="succeeded"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="failed"/>
+              <PropertyValue Property="Value" String="failed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_reconcileNightBalances/next">
+        <Annotation Term="Validation.Pattern" String="^mn_addr[_1][0-9a-zA-Z_-]+$"/>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_reconcileNightBalances_drifted/address">
+        <Annotation Term="Validation.Pattern" String="^mn_addr[_1][0-9a-zA-Z_-]+$"/>
+      </Annotations>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>

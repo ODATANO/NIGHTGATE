@@ -3,7 +3,7 @@
 
 import { BOUND_ENVELOPE_VERSION } from './crypto';
 import { ENVELOPE_COLUMNS } from './encryption-rewrap';
-import type { DbService } from './db-types';
+import { countIn, type DbService } from './db-types';
 
 export interface OldStoredFormat {
     name: string;
@@ -25,13 +25,9 @@ const BASE64_TAG = 'bWlkbmlnaHQ6';
 
 const REWRAP_WITH_0_46 = 'Run nightgate-rewrap-keys of 0.46.x until it reports no legacy rows, then update.';
 
-function countOf(rows: unknown): number {
-    const row = (Array.isArray(rows) ? rows[0] : rows) as { n?: unknown; N?: unknown } | undefined;
-    return Number(row?.n ?? row?.N ?? 0);
-}
-
 async function countWhere(db: DbService, table: string, where: string): Promise<number> {
-    return countOf(await db.run(`SELECT count(*) AS n FROM ${table} WHERE ${where}`));
+    const rows: unknown = await db.run(`SELECT count(*) AS count FROM ${table} WHERE ${where}`);
+    return countIn(Array.isArray(rows) ? rows[0] : rows);
 }
 
 /** Every old format with its number of rows. Empty on a database this version reads completely. */

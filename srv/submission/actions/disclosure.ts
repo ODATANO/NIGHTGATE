@@ -55,7 +55,7 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
             // An existing grant keeps its confirmed level and stores the request in `pendingLevel`.
             // So the grantee never sees more than the chain has accepted.
             const insertedAt = new Date().toISOString();
-            const existingGrant: DisclosureGrant | undefined = await db.run(
+            const existingGrant: DisclosureGrant | null | undefined = await db.run(
                 SELECT.one.from(DisclosureGrants).columns('ID', 'pendingLevel', 'userId').where({
                     contractAddress: contractAddressLc,
                     attesterId,
@@ -244,7 +244,7 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
         const now = new Date().toISOString();
 
         // One row per user and scope. Registering again updates it.
-        const existing: GranteeIdentity | undefined = await db.run(
+        const existing: GranteeIdentity | null | undefined = await db.run(
             SELECT.one.from(GranteeIdentities).where({ userId, scope: scopeNorm })
         );
         if (existing) {

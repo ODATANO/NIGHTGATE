@@ -125,7 +125,7 @@ export async function createUnshieldedWallet(opts) {
         try {
             receiver = sdk.addressFormat.UnshieldedAddress.codec.decode(networkId, await midnightAddress().parseMidnightAddress(sdk.addressFormat, to));
         } catch (e) {
-            throw new Error(`buildTransfer: to is not an unshielded address of ${networkId}: ${e?.message ?? String(e)}`);
+            throw new Error(`buildTransfer: to is not an unshielded address of ${networkId}: ${e?.message ?? String(e)}`, { cause: e });
         }
         if (to.trim() === publicKey.address) throw new Error('buildTransfer: to is this wallet\'s own address; a sponsor pays only a transfer to another address');
         const current = await state();

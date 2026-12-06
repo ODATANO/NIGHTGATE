@@ -22,7 +22,7 @@ export function createReconciliationFinalizers(ctx: Pick<SubmissionContext, 'db'
 
     const finalizeSponsoredSubmission: BackgroundJobReconciliationFinalizer = async (raw, job, evidence, tx, afterCommit) => {
         const command = raw as { grantId?: string; sponsorSessionId?: string };
-        const submission: PendingSubmission | undefined = await tx.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(evidence)));
+        const submission: PendingSubmission | null | undefined = await tx.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(evidence)));
         const coordinates = parseSubmitIntent(submission?.submitIntentData);
         const deployed: string[] = Array.isArray(coordinates.deployed) ? coordinates.deployed.map(String) : [];
         const grantId = coordinates.deployReservation?.grantId ?? command?.grantId;

@@ -34,7 +34,7 @@ if [ "$MODE" = "migrate" ]; then
         })();
     '
     echo "Deploying schema to PostgreSQL, then migrating: $*"
-    npx cds deploy
+    node /app/scripts/deploy-schema.mjs
     exec node /app/scripts/migrate-sqlite-to-postgres.mjs --to "$DB_URL" "$@"
 fi
 
@@ -68,15 +68,15 @@ if [ -n "$DB_URL" ]; then
         echo "Deploying schema to PostgreSQL (additive evolution; NIGHTGATE_DB_DEPLOY=never skips this)"
         # Renamed columns and moved keys must be in place before the deploy, which only adds columns.
         node /app/scripts/apply-schema-delta.mjs --postgres
-        npx cds deploy
+        node /app/scripts/deploy-schema.mjs
     fi
 else
     DB_LABEL="sqlite ($DB_PATH)"
     echo "NOTE: SQLite database. Single instance only; set NIGHTGATE_DB_URL for PostgreSQL."
-    # First boot only: `cds deploy` recreates tables. Upgrades run scripts/apply-schema-delta.mjs.
+    # First boot only: the schema deploy recreates tables. Upgrades run scripts/apply-schema-delta.mjs.
     if [ ! -f "$DB_PATH" ]; then
         echo "First boot: deploying schema to $DB_PATH"
-        npx cds deploy --to "sqlite:$DB_PATH"
+        node /app/scripts/deploy-schema.mjs
     fi
 fi
 

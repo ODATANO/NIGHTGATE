@@ -35,7 +35,7 @@ function sslOptions(params) {
         const rootcert = params.get('sslrootcert');
         if (!rootcert) return { ssl: { rejectUnauthorized: true } };
         let ca;
-        try { ca = fs.readFileSync(rootcert, 'utf8'); } catch (e) { throw new Error(`sslrootcert is not readable: ${rootcert} (${e.message})`); }
+        try { ca = fs.readFileSync(rootcert, 'utf8'); } catch (e) { throw new Error(`sslrootcert is not readable: ${rootcert} (${e.message})`, { cause: e }); }
         return { ssl: { rejectUnauthorized: true, ca } };
     }
     if (mode === 'allow' || mode === 'prefer') throw new Error(`sslmode='${mode}' (opportunistic TLS) is not supported by node-postgres; use disable, require or verify-full`);
@@ -90,12 +90,7 @@ export function cdsConfig(env = process.env, { dbOnly = false } = {}) {
     const db = databaseConfig(env);
     const requires = dbOnly ? { db } : { db, auth: authConfig(env) };
     const log = { mask_headers: LOG_MASK_HEADERS };
-    if (db.kind === 'postgres') {
-        requires.kinds = { postgres: postgresKind() };
-        // srv/server.ts sets the same default at load. The image states it
-        // explicitly so `cds deploy`, which does not load it, uses the same pool.
-        return { features: { use_generic_pool: true }, log, requires };
-    }
+    if (db.kind === 'postgres') requires.kinds = { postgres: postgresKind() };
     return { log, requires };
 }
 

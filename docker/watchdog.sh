@@ -8,6 +8,7 @@ RUN=${NIGHTGATE_WATCHDOG_STATE_DIR:-/run}
 STATE=$RUN/nightgate-watchdog.count
 CYCLED=$RUN/nightgate-watchdog.cycled          # epoch seconds of the last crawler cycle
 NOTED=$RUN/nightgate-watchdog.noted            # the last decision not to restart and how often it was taken in a row
+PASSING=$RUN/nightgate-watchdog.passing        # checks in a row in which every check passed and the container stayed unhealthy
 LOG=${NIGHTGATE_WATCHDOG_LOG:-/root/nightgate-api/watchdog.log}
 GUARD=${NIGHTGATE_HOST_GUARD:-/root/host-guard.sh}
 CYCLE_GRACE=${NIGHTGATE_WATCHDOG_CYCLE_GRACE:-900}   # seconds a cycle counts as tried
@@ -102,7 +103,7 @@ fi
 n=$(cat "$STATE" 2>/dev/null || echo 0)
 if [ "$st" != unhealthy ]; then
     [ "$n" != 0 ] && echo 0 > "$STATE"
-    rm -f "$NOTED"
+    rm -f "$NOTED" "$PASSING"
     exit 0
 fi
 
@@ -112,12 +113,14 @@ n=$((n + 1)); echo "$n" > "$STATE"
 answer=$(readiness)
 failing=${answer%% *}
 detail=${answer#* }
+[ "$failing" = none ] || rm -f "$PASSING"
 case "$failing" in
     server|crawler) why="the $failing check fails" ;;
     node) skip node "no restart: the node check fails, and a restart does not bring the node back" ;;
     none)
         # The health status follows a passing answer within one probe. If it does not, the server is too slow for the probe.
-        [ "$(repeat none)" -lt 3 ] && skip none "no restart yet: every check passes, waiting for the health status to follow"
+        passing=$(( $(cat "$PASSING" 2>/dev/null || echo 0) + 1 )); echo "$passing" > "$PASSING"
+        [ "$passing" -lt 3 ] && skip none "no restart yet: every check passes, waiting for the health status to follow"
         why="every check passes, but the health probe still fails" ;;
     unknown) why="the server gave no readiness answer" ;;
     *) failing=unknown; detail=${answer:-no answer from the container}; why="the server gave no readiness answer" ;;
@@ -153,5 +156,5 @@ echo "$(now) unhealthy for $n checks, $why: docker restart -t $wait $C | $detail
 logger -t nightgate-watchdog "unhealthy for $n checks, restarting $C"
 docker restart -t "$wait" "$C" >> "$LOG" 2>&1
 echo 0 > "$STATE"
-rm -f "$CYCLED" "$NOTED"
+rm -f "$CYCLED" "$NOTED" "$PASSING"
 exit 0

@@ -34,7 +34,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 22.x
+          node-version: 26.x
           cache: npm
 
       - name: Install dependencies
@@ -108,20 +108,32 @@ jobs:
         run: |
           echo "repository_owner_lowercase=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_OUTPUT
 
-      - name: Build and push Docker image
+      - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
-          tags: |
-            ghcr.io/${{ steps.repo.outputs.repository_owner_lowercase }}/nightgate:${{ steps.version.outputs.version }}
-            ${{ steps.version.outputs.prerelease == 'false' && format('ghcr.io/{0}/nightgate:latest', steps.repo.outputs.repository_owner_lowercase) || '' }}
+          load: true
+          tags: nightgate:candidate
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
             BUILD_DATE=${{ steps.version.outputs.build_date }}
             VCS_REF=${{ steps.version.outputs.git_sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Same flags as the image's npm prune, so the audit sees the tree that ships.
+      - name: Audit the image's dependency tree
+        run: docker run --rm --entrypoint npm nightgate:candidate audit --omit=dev --omit=optional --audit-level=high
+
+      - name: Push Docker image
+        run: |
+          IMAGE=ghcr.io/${{ steps.repo.outputs.repository_owner_lowercase }}/nightgate
+          docker tag nightgate:candidate "$IMAGE:${{ steps.version.outputs.version }}"
+          docker push "$IMAGE:${{ steps.version.outputs.version }}"
+          if [ "${{ steps.version.outputs.prerelease }}" = "false" ]; then
+            docker tag nightgate:candidate "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
 
       - name: Export Docker image
         run: |

@@ -129,12 +129,11 @@ describe('parseExtrinsicCallIndices', () => {
         // Payload = 1 (version) + 33 (addr) + 65 (sig) + 1 (era) + 1 (nonce) + 1 (tip) + 2 (call) = 104 bytes
         const payloadLen = 104;
 
-        let offset = 0;
         // Compact length: 104 << 2 = 416 → needs 2-byte mode
         // Actually 104 > 63, so use two-byte mode: (104 << 2) | 0x01 = 417
         const lenBuf = Buffer.alloc(2 + payloadLen);
         lenBuf.writeUInt16LE((payloadLen << 2) | 0x01, 0);
-        offset = 2;
+        let offset = 2;
 
         // Version byte (signed)
         lenBuf[offset++] = 0x84;

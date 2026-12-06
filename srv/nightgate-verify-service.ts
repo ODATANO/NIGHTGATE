@@ -8,11 +8,11 @@ import { configFlag } from './utils/config';
 import { normalizeHttpError } from './utils/http-errors';
 import { attachHexInput } from './utils/hex-input';
 import { attachInt64Results } from './utils/numbers';
-import type { Request } from '@sap/cds';
+import type { ActionRequest } from '@sap/cds';
 
 /** Rejects with 404 while the feature is off and with 429 when the caller is over its rate limit.
  * The 404 matters for hosts that serve this path without the image's auth middleware. */
-export async function publicVerifyGate(req: Request): Promise<boolean> {
+export async function publicVerifyGate(req: ActionRequest<unknown, unknown>): Promise<boolean> {
     if (!configFlag('NIGHTGATE_PUBLIC_VERIFY')) {
         req.reject({ status: 404, code: 'PUBLIC_VERIFY_DISABLED', message: 'public verification is not enabled on this server' });
         return false;

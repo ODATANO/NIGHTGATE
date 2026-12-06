@@ -104,7 +104,7 @@ docker compose -f docker/docker-compose.yml run --rm --no-deps --entrypoint node
 docker compose -f docker/docker-compose.yml start nightgate
 ```
 
-The image runs `cds deploy` against PostgreSQL on every boot. Before it, the image runs `scripts/apply-schema-delta.mjs --postgres`. That step gives the columns and keys of an older database their current names, turns a number column that became text into text and adds and fills the chain position columns, in the tables and in the model CAP stored in `cds_model`, in one transaction. It works on the schema `cds deploy` works on. An installation that deploys by other means runs it before its own deploy. Where a key moves or a column changes its type, the step drops the views of the model that read the table, and the deploy creates them again. A view of your own on such a table stops the step: drop the view, start again, then create it again.
+The image deploys the schema to PostgreSQL on every boot. Before it, the image runs `scripts/apply-schema-delta.mjs --postgres`. That step gives the columns and keys of an older database their current names, turns a number column that became text into text and adds and fills the chain position columns, in the tables and in the model CAP stored in `cds_model`, in one transaction. It works on the schema `cds deploy` works on. An installation that deploys by other means runs it before its own deploy. Where a key moves or a column changes its type, the step drops the views of the model that read the table, and the deploy creates them again. A view of your own on such a table stops the step: drop the view, start again, then create it again.
 
 Two other changes need a manual step first, and the changelog names them:
 

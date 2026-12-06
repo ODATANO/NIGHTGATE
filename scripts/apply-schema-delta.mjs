@@ -3,7 +3,6 @@
 // Run with the server stopped: node scripts/apply-schema-delta.mjs [dbPath]
 // Target: first CLI arg, else NIGHTGATE_DB_PATH, else db/midnight.db. With --postgres it only renames columns and moves keys, before `cds deploy` does the rest.
 
-import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -197,20 +196,13 @@ if (!fs.existsSync(DB_PATH)) {
 }
 console.log(`[delta] target: ${DB_PATH}`);
 
-/** SQLite DDL of the shipped model, compiled in-process with @sap/cds; the cds CLI is only the fallback. */
+/** SQLite DDL of the shipped model, compiled in-process with @sap/cds. */
 async function compileSqliteDdl() {
-    try {
-        const cds = require('@sap/cds');
-        cds.root = packageRoot;
-        const csn = await cds.load(path.join(packageRoot, 'srv'));
-        const out = cds.compile.to.sql(csn, { dialect: 'sqlite' });
-        return Array.isArray(out) ? out.join(';\n') + ';\n' : String(out);
-    } catch (err) {
-        console.warn(`[delta] in-process compile failed (${err.message}); falling back to the cds CLI`);
-        return execSync('npx cds compile srv --to sql --dialect sqlite', {
-            encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, cwd: packageRoot
-        });
-    }
+    const cds = require('@sap/cds');
+    cds.root = packageRoot;
+    const csn = await cds.load(path.join(packageRoot, 'srv'));
+    const out = cds.compile.to.sql(csn, { dialect: 'sqlite' });
+    return Array.isArray(out) ? out.join(';\n') + ';\n' : String(out);
 }
 const ddl = await compileSqliteDdl();
 

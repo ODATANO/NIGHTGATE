@@ -121,7 +121,7 @@ export function releaseSnapshotHold(dir: string): void {
 /** Other running processes that use the snapshot. Files of dead processes are removed. */
 export function otherLiveHolders(dir: string): number[] {
     const holders = path.join(dir, SNAPSHOT_HOLDERS_DIR);
-    let entries: string[] = [];
+    let entries: string[];
     try { entries = fs.readdirSync(holders); } catch { return []; }
     const live: number[] = [];
     for (const entry of entries) {
@@ -161,7 +161,7 @@ export function prepareSnapshotRoot(): string {
     const link = path.join(root, 'node_modules');
     const target = runtimeNodeModulesDir();
     let linkOk = false;
-    let current: fs.Stats | null = null;
+    let current: fs.Stats | null;
     try { current = fs.lstatSync(link); } catch { current = null; }
     if (current) {
         if (!current.isSymbolicLink()) {
@@ -206,7 +206,7 @@ function listDir(dir: string): string[] {
 }
 
 export function copyDirFiltered(from: string, to: string, filter: (f: string) => boolean): void {
-    let files: string[] = [];
+    let files: string[];
     try { files = fs.readdirSync(from).filter(filter).sort(); } catch { return; }
     if (files.length === 0) return;
     fs.mkdirSync(to, { recursive: true });
@@ -265,7 +265,7 @@ export function materializeArtifactSnapshot(name: string, registration: Contract
 
     if (verifiedSnapshots.has(digest) && fs.existsSync(snapReg.artifactPath)) { ensureSnapshotManifest(dir, registration); touchSnapshot(dir); holdSnapshot(dir); return result; }
     if (fs.existsSync(dir)) {
-        let onDisk: string | null = null;
+        let onDisk: string | null;
         try { onDisk = computeArtifactGenerationDigest(snapReg); } catch { onDisk = null; }
         if (onDisk === digest) { verifiedSnapshots.add(digest); ensureSnapshotManifest(dir, registration); touchSnapshot(dir); holdSnapshot(dir); return result; }
         log('warn', `artifact snapshot ${digest.slice(0, 16)}… for '${name}' does not verify (${onDisk ? onDisk.slice(0, 16) + '…' : 'unreadable'}); rebuilding it from the registration`);

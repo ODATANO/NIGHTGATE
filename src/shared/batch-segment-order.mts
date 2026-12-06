@@ -294,13 +294,14 @@ export function withOrderedBatchSegments<P extends Pick<ProofProvider, 'proveTx'
         if (circuitsInOrder.length >= 2) {
             const tx = await ledger9Tx(handle);
             const before = describeBatchSegments(tx);
-            let ordered = false;
+            let ordered: boolean;
             try {
                 ordered = orderBatchSegments(tx, circuitsInOrder, opts);
             } catch (err) {
                 throw new Error(
                     `batch segment ordering failed for [${circuitsInOrder.join('+')}]: ${errorMessage(err)}; ` +
-                    'aborting before proving (nothing submitted) because the deterministic apply order cannot be guaranteed'
+                    'aborting before proving (nothing submitted) because the deterministic apply order cannot be guaranteed',
+                    { cause: err }
                 );
             }
             if (!ordered) {

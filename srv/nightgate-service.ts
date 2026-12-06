@@ -1,4 +1,5 @@
 import cds from '@sap/cds';
+import type { ActionRequest } from '@sap/cds';
 
 import { registerWalletSessionHandlers, startSessionCleanup } from './sessions/wallet-sessions';
 import { attachAgentGrantEnforcement, registerAgentGrantHandlers, awaitAgentPrincipal } from './sessions/agent-grants';
@@ -10,7 +11,7 @@ import { registerSubmissionHandlers } from './submission/handlers';
 import { registerDocumentProofHandlers } from './submission/document-proof';
 import { receiptForJob } from './submission/receipts';
 import { getJobById, runWithoutAmbientTx } from './submission/background-jobs';
-import { jobResultObject } from './submission/job-store';
+import { jobResultObject } from './submission/job-json';
 import { storedChainSegments } from './submission/job-reconciliation';
 import { LONG_POLL_MAX_MS, holdUntil, waiterPool } from './utils/long-poll';
 import { contractStateAt, ledgerParametersAt, IndexerBudgetExhausted, IndexerBehind, IndexerUnavailable, type ContractStateFetcher, type FetchedContractState, type LedgerParametersFetcher } from './crawler/contract-state';
@@ -82,17 +83,8 @@ function finalStateOf(key: string): FetchedContractState | undefined {
 /** True when the answer is the state at the asked block and the index holds that block under the same hash. */
 async function isFinalAnswer(db: cds.DatabaseService, height: number, value: FetchedContractState): Promise<boolean> {
     if (value.height !== height || !value.blockHash) return false;
-    const block: Pick<Block, 'hash'> | undefined = await db.run(cds.ql.SELECT.one.from(Blocks).columns('hash').where({ height }));
+    const block: Pick<Block, 'hash'> | null | undefined = await db.run(cds.ql.SELECT.one.from(Blocks).columns('hash').where({ height }));
     return !!block?.hash && bareHex(block.hash) === bareHex(value.blockHash);
-}
-
-/** What byTxId reads across the identifier row, its transaction and that transaction's block. */
-interface TransactionLocation {
-    ID: string;
-    extrinsicHash: string;
-    txHash?: string | null;
-    blockHeight: number | string;
-    blockHash: string;
 }
 
 const JOB_SETTLED = new Set(['succeeded', 'failed', 'reconciliation_required']);
@@ -102,20 +94,20 @@ const jobWaiters = waiterPool(100);
 const readJob = (jobId: string): Promise<BackgroundJob | null> => runWithoutAmbientTx(() => getJobById(jobId));
 
 /** The indexed transaction that carries a ledger identifier, newest block first. */
-async function locateByTxId(db: cds.DatabaseService, txId: string): Promise<TransactionLocation | undefined> {
-    return db.run(
+async function locateByTxId(db: cds.DatabaseService, txId: string): Promise<IndexedTransaction | undefined> {
+    const row = await db.run(
         cds.ql.SELECT.one.from(TransactionIdentifiers)
-            .columns('transaction.ID as ID', 'transaction.extrinsicHash as extrinsicHash', 'transaction.txHash as txHash',
-                'transaction.blockHeight as blockHeight', 'transaction.block.hash as blockHash')
+            .columns(i => { i.transaction(t => { t.ID, t.extrinsicHash, t.txHash, t.blockHeight, t.block(b => { b.hash }) }) })
             .where({ txId })
             .orderBy('transaction.blockHeight desc')
     );
+    return row?.transaction ?? undefined;
 }
 
 /** The identifier of a job stored with its ledger hash alone: the last one the indexed transaction lists. Null when the index does not have it. */
 async function indexedTxIdOf(db: cds.DatabaseService, txHash: string | null | undefined): Promise<string | null> {
     if (!txHash) return null;
-    const row: Pick<IndexedTransaction, 'identifiers'> | undefined = await db.run(
+    const row: Pick<IndexedTransaction, 'identifiers'> | null | undefined = await db.run(
         cds.ql.SELECT.one.from(Transactions).columns('identifiers').where({ txHash })
     );
     return parseJsonStringList(row?.identifiers).at(-1) ?? null;
@@ -204,7 +196,7 @@ function fetchContractStateFromIndexers(db: cds.DatabaseService): ContractStateF
 }
 
 /** Answers a used-up indexer budget with 429 and a failed indexer with 502. Any other error is rethrown. */
-function rejectIndexerFailure(req: cds.Request, err: unknown, what: string) {
+function rejectIndexerFailure(req: ActionRequest<unknown, unknown>, err: unknown, what: string) {
     if (err instanceof IndexerBudgetExhausted) {
         const limiter = stateAtIndexerLimiter();
         return rejectRateLimited(req, {
@@ -259,7 +251,7 @@ export default class NightgateService extends cds.ApplicationService {
             if (!txId) return req.reject(400, 'txId is required');
             const found = await locateByTxId(this.db, txId);
             if (!found) return req.reject(404, `no indexed transaction carries identifier ${txId}`);
-            const result: Pick<TransactionResult, 'ID' | 'status'> | undefined = await this.db.run(
+            const result: Pick<TransactionResult, 'ID' | 'status'> | null | undefined = await this.db.run(
                 cds.ql.SELECT.one.from(TransactionResults).columns('ID', 'status').where({ transaction_ID: found.ID })
             );
             const failed: Pick<TransactionSegment, 'segmentId'>[] = result ? await this.db.run(
@@ -270,7 +262,7 @@ export default class NightgateService extends cds.ApplicationService {
                 extrinsicHash: found.extrinsicHash,
                 txHash: found.txHash ?? null,
                 blockHeight: Number(found.blockHeight),
-                blockHash: found.blockHash,
+                blockHash: found.block?.hash,
                 status: result?.status ?? null,
                 failedSegments: failed.map(s => Number(s.segmentId))
             };
@@ -279,7 +271,7 @@ export default class NightgateService extends cds.ApplicationService {
         this.on(Transaction.actions.ledgerTransaction, 'Transactions', async (req) => {
             const { hash } = req.data;
             if (!hash) return req.reject(400, 'hash is required');
-            const row: Pick<IndexedTransaction, 'raw' | 'extrinsicHash'> | undefined = await this.db.run(
+            const row: Pick<IndexedTransaction, 'raw' | 'extrinsicHash'> | null | undefined = await this.db.run(
                 cds.ql.SELECT.one.from(Transactions).columns('raw', 'extrinsicHash').where`extrinsicHash = ${hash} or txHash = ${hash}`.orderBy('blockHeight desc', 'indexInBlock desc')
             );
             const raw = row ? await readCapBinary(row.raw) : null;

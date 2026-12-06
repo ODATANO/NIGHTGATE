@@ -1252,7 +1252,7 @@ describe('owner-scoped entity reads', () => {
         expect(srv.entities.PendingSubmissions).toBeUndefined();
         const admin = await cds.connect.to('NightgateAdminService');
         const ops = new (cds as any).User({ id: 'ops', roles: ['admin'] });
-        const rows: any[] = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.PendingSubmissions')));
+        const rows = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.PendingSubmissions'))) as any[];
         expect(rows.map(r => r.txId).sort()).toEqual(['0xalice-tx', '0xbob-tx', '0xownerless-tx']);
         expect(rows[0]).not.toHaveProperty('submitIntentData');
     });
@@ -1272,7 +1272,7 @@ describe('owner-scoped entity reads', () => {
         }
         const admin = await cds.connect.to('NightgateAdminService');
         const ops = new (cds as any).User({ id: 'ops', roles: ['admin'] });
-        const [full]: any[] = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.AgentGrants')));
+        const [full] = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.AgentGrants'))) as any[];
         expect(full).toMatchObject({ allowedActions: '["sponsorUnbound"]', jobsUsedToday: 3, budgetWindow: '2026-11-22', deploysUsed: 1 });
         expect(full).not.toHaveProperty('tokenHash');
         await db.run(cds.ql.DELETE.from(GRANTS_TABLE));
@@ -1329,7 +1329,6 @@ describe('owner-scoped entity reads', () => {
     });
 
     it('rows without an owner get the user and session of the job that wrote them, and keep their change time', async () => {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { backfillRowOwners } = require('../../srv/submission/job-store');
         // The required job store holds its own key ring; without a set key each copy would draw its own random one.
         const keyBefore = process.env.ENCRYPTION_KEY;

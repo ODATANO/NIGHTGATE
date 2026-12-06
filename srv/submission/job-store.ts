@@ -4,24 +4,21 @@ import { withLockContentionRetry, LOCK_CONTENTION_ATTEMPTS } from './db-write-re
 import cds from '@sap/cds';
 import crypto from 'crypto';
 import { AsyncResource } from 'async_hooks';
-import { BackgroundJobs, TransactionIdentifiers, PredicateAttestations, DisclosureGrants, type BackgroundJob, type PredicateAttestation } from '#cds-models/midnight';
+import { AgentGrants, BackgroundJobs, TransactionIdentifiers, PredicateAttestations, DisclosureGrants, type AgentGrant, type BackgroundJob, type PredicateAttestation } from '#cds-models/midnight';
 import { type SubmissionErrorClassification } from './TransactionSubmitter';
 import { configString, configMs } from '../utils/config';
-import { affectedRows, type DbRunner } from '../utils/db-types';
+import { affectedRows, textsOf, type DbRunner } from '../utils/db-types';
 import { NightgateError, errorMessage, isNodeRejectCode, isTableErrorCode, type JobErrorCode } from '../utils/errors';
 import { parseJsonStringList } from '../utils/json-list';
 import { RENAMED_JOB_KINDS, currentActionName } from './job-kinds';
 import { storedCommand } from './job-registry';
+import { isJobObject, parseJobJson, safeStringify } from './job-json';
 
 const { SELECT, UPDATE } = cds.ql;
 
 // Created at load time, outside any request. Code run through it is not tied to
 // the current request's database transaction.
 const detachedJobScope = new AsyncResource('nightgate.detached-job-work');
-
-export function safeStringify(value: unknown): string {
-    return JSON.stringify(value, (_, v) => typeof v === 'bigint' ? v.toString() : v);
-}
 
 export interface ReconciliationEvidence {
     submissionId: string | null;
@@ -44,16 +41,6 @@ export class WorkflowReconciliationRequiredError extends Error {
  */
 export function runWithoutAmbientTx<T>(fn: () => Promise<T>): Promise<T> {
     return detachedJobScope.runInAsyncScope(fn);
-}
-
-/** A job's stored result as an object, null when it has none. A stored value that is no object comes back as `{ raw }` with its text. */
-export function jobResultObject(stored: string | null | undefined): Record<string, unknown> | null {
-    if (!stored) return null;
-    try {
-        const parsed: unknown = JSON.parse(stored);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-    } catch { /* returned as text below */ }
-    return { raw: stored };
 }
 
 /** Where-clause of a job's attempt row: by its id when recorded, else by the transaction's identifier. */
@@ -153,21 +140,17 @@ export async function dropPendingJobsForClosedSessions(sessionIds: string[]): Pr
     return dropped;
 }
 
-/** The row ids a proof or grant job names in its request or its command. */
-interface OwnedRowRequest {
-    predicateAttestationId?: string;
-    claims?: Array<{ predicateAttestationId?: string } | null>;
-    disclosureGrantId?: string;
-}
-
 const OWNED_ROW_SOURCES = [
     {
         entity: PredicateAttestations,
         kinds: ['proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership',
             'proveDocumentIntegrity', 'proveDocumentDiff', 'proveClaims'],
-        rowIds: (r: OwnedRowRequest) => [r.predicateAttestationId, ...(r.claims ?? []).map(c => c?.predicateAttestationId)]
+        rowIds: (r: Record<string, unknown>) => {
+            const claims: unknown[] = Array.isArray(r.claims) ? r.claims : [];
+            return [r.predicateAttestationId, ...claims.map(c => (isJobObject(c) ? c.predicateAttestationId : undefined))];
+        }
     },
-    { entity: DisclosureGrants, kinds: ['grantDisclosure'], rowIds: (r: OwnedRowRequest) => [r.disclosureGrantId] }
+    { entity: DisclosureGrants, kinds: ['grantDisclosure'], rowIds: (r: Record<string, unknown>) => [r.disclosureGrantId] }
 ] as const;
 
 // A job is stored right after its rows, so a job much newer than the newest row without an owner cannot name one.
@@ -189,10 +172,10 @@ export async function backfillRowOwners(db: DbRunner): Promise<number> {
         for (const job of jobs) {
             // A single proof names its row only in the command.
             const named = new Set<unknown>();
-            for (const read of [() => JSON.parse(job.request ?? ''), () => (job.command ? storedCommand(job) : null)]) {
-                let fields: OwnedRowRequest | null = null;
+            for (const read of [() => parseJobJson(job.request), () => (job.command ? storedCommand(job) : null)]) {
+                let fields: unknown = null;
                 try { fields = read(); } catch { /* unreadable: nothing to take from it */ }
-                for (const id of source.rowIds(fields ?? {})) named.add(id);
+                for (const id of source.rowIds(isJobObject(fields) ? fields : {})) named.add(id);
             }
             for (const id of named) {
                 if (typeof id !== 'string' || !open.has(id)) continue;
@@ -242,18 +225,18 @@ export async function sortStoredTxValues(db: DbRunner): Promise<number> {
         ));
     }
     for (const [entity, column] of EVIDENCE_COLUMNS) {
-        const rows: Array<Record<string, string | null>> = (await db.run(SELECT.distinct.from(entity).columns(column).where({ [column]: { like: ID_SHAPED } }))) ?? [];
-        const ids = rows.map(r => r[column]).filter((v): v is string => !!v);
+        const ids = await textsOf(db, SELECT.distinct.from(entity).columns(column).where({ [column]: { like: ID_SHAPED } }), column);
         for (let i = 0; i < ids.length; i += 200) {
             const chunk = ids.slice(i, i + 200);
             const hashOf = new Map<string, string>();
-            const indexed: Array<{ txId: string; txHash: string | null }> = (await db.run(
-                SELECT.from(TransactionIdentifiers).columns('txId', 'transaction.txHash as txHash').where({ txId: { in: chunk } })
-            )) ?? [];
-            const jobs: Array<Pick<BackgroundJob, 'txId' | 'txHash'>> = (await db.run(
+            const indexed = await db.run(
+                SELECT.from(TransactionIdentifiers).columns(i => { i.txId, i.transaction(t => { t.txHash }) }).where({ txId: { in: chunk } })
+            );
+            const jobs: Array<Pick<BackgroundJob, 'txId' | 'txHash'>> = await db.run(
                 SELECT.from(BackgroundJobs).columns('txId', 'txHash').where({ txId: { in: chunk }, txHash: { '!=': null } })
-            )) ?? [];
-            for (const known of [...indexed, ...jobs]) if (known.txId && known.txHash) hashOf.set(known.txId, known.txHash);
+            );
+            for (const known of indexed ?? []) if (known.txId && known.transaction?.txHash) hashOf.set(known.txId, known.transaction.txHash);
+            for (const known of jobs ?? []) if (known.txId && known.txHash) hashOf.set(known.txId, known.txHash);
             for (const [txId, txHash] of hashOf) {
                 changed += affectedRows(await db.run(UPDATE.entity(entity).set({ [column]: txHash, modifiedAt: UNCHANGED_AT }).where({ [column]: txId })));
             }
@@ -276,9 +259,9 @@ export const RENAMED_JOB_CODES: Readonly<Record<string, JobErrorCode>> = {
 export async function renameStoredErrorCodes(db: DbRunner): Promise<number> {
     let changed = 0;
     for (const entity of ['midnight.BackgroundJobs', 'midnight.PendingSubmissions']) {
-        const stored: Array<{ errorCode?: string | null }> = (await db.run(SELECT.distinct.from(entity).columns('errorCode').where({ errorCode: { '!=': null } }))) ?? [];
-        for (const { errorCode: code } of stored) {
-            if (!code || isTableErrorCode(code) || isNodeRejectCode(code)) continue;
+        const stored = await textsOf(db, SELECT.distinct.from(entity).columns('errorCode').where({ errorCode: { '!=': null } }), 'errorCode');
+        for (const code of stored) {
+            if (isTableErrorCode(code) || isNodeRejectCode(code)) continue;
             const renamed = RENAMED_JOB_CODES[code] ?? (code.startsWith('OnChainStatus:') ? 'TX_FAILED' : null);
             const named = { xpr: [{ val: `${code}: ` }, '||', { func: 'coalesce', args: [{ ref: ['errorMessage'] }, { val: '' }] }] };
             const set = renamed ? { errorCode: renamed, modifiedAt: UNCHANGED_AT } : { errorCode: 'UNKNOWN_ERROR', errorMessage: named, modifiedAt: UNCHANGED_AT };
@@ -297,11 +280,14 @@ export async function renameStoredActions(db: DbRunner): Promise<number> {
     const retracts: Array<Pick<BackgroundJob, 'ID' | 'request'>> = (await db.run(SELECT.from(BackgroundJobs).columns('ID', 'request').where({ kind: 'retract' }))) ?? [];
     for (const job of retracts) {
         let mode: unknown = 0;
-        try { mode = (JSON.parse(job.request ?? '') as { mode?: unknown } | null)?.mode; } catch { /* the default is the common action */ }
+        try {
+            const request = parseJobJson(job.request);
+            if (isJobObject(request)) mode = request.mode;
+        } catch { /* the default is the common action */ }
         const kind = Number(mode) === 1 ? 'purgeExpired' : 'retractAttestation';
         changed += affectedRows(await db.run(UPDATE.entity('midnight.BackgroundJobs').set({ kind, modifiedAt: UNCHANGED_AT }).where({ ID: job.ID, kind: 'retract' })));
     }
-    const grants: Array<{ ID: string; allowedActions?: string | null }> = (await db.run(SELECT.from('midnight.AgentGrants').columns('ID', 'allowedActions'))) ?? [];
+    const grants: Array<Pick<AgentGrant, 'ID' | 'allowedActions'>> = (await db.run(SELECT.from(AgentGrants).columns('ID', 'allowedActions'))) ?? [];
     for (const grant of grants) {
         const actions = parseJsonStringList(grant.allowedActions);
         const current = [...new Set(actions.map(currentActionName))];
@@ -588,7 +574,7 @@ export async function markJobExternalExecution(jobId: string, submission: { subm
  * Marks the job submitted with its identifier and hash, inside the caller's transaction. `firstBoundary` means the job comes from `running`. A rebuild updates a job already past it.
  */
 export async function markJobBroadcastOn(
-    runner: { run: (q: unknown) => Promise<unknown> },
+    runner: DbRunner,
     jobId: string,
     submission: { submissionId?: string; txId?: string; txHash?: string; firstBoundary?: boolean }
 ): Promise<void> {
@@ -617,7 +603,7 @@ export async function markJobBroadcastOn(
 
 /** Removes a rejected transaction from the job, inside the caller's transaction. Matches only if lease and identifier are unchanged. */
 export async function markJobSubmissionRejectedOn(
-    runner: { run: (q: unknown) => Promise<unknown> },
+    runner: DbRunner,
     jobId: string,
     submission: { submissionId?: string; txId?: string }
 ): Promise<void> {

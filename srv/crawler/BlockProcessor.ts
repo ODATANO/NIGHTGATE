@@ -879,7 +879,7 @@ export class BlockProcessor {
         try {
             metadataHex = await this.nodeProvider.getMetadata(blockHash);
         } catch (err) {
-            throw new Error(`Runtime metadata unavailable for block ${blockHash} (specVersion ${specVersion}): ${(err as Error).message}`);
+            throw new Error(`Runtime metadata unavailable for block ${blockHash} (specVersion ${specVersion}): ${(err as Error).message}`, { cause: err });
         }
         if (typeof metadataHex !== 'string' || !metadataHex.startsWith('0x') || metadataHex.length < 4) {
             // An empty answer comes from a pruned or lagging node, so it is treated as temporary.
@@ -890,7 +890,7 @@ export class BlockProcessor {
             registry = new TypeRegistry();
             registry.setMetadata(new Metadata(registry, metadataHex as `0x${string}`));
         } catch (err) {
-            throw new Error(`Runtime metadata for block ${blockHash} (specVersion ${specVersion}) does not decode: ${(err as Error).message}`);
+            throw new Error(`Runtime metadata for block ${blockHash} (specVersion ${specVersion}) does not decode: ${(err as Error).message}`, { cause: err });
         }
         // Registry and pallet map are cached together, so a block is always classified
         // with the pallet map of the runtime that produced it.
@@ -901,7 +901,7 @@ export class BlockProcessor {
     private palletMapFromMetadata(registry: TypeRegistry, specVersion: number): Map<number, PalletMapping> {
         let pallets: ReadonlyArray<PalletEntry>;
         try { pallets = registry.metadata?.pallets ?? []; } catch (err) {
-            throw new Error(`Runtime metadata for specVersion ${specVersion} exposes no readable pallet list (unsupported metadata representation): ${(err as Error).message}`);
+            throw new Error(`Runtime metadata for specVersion ${specVersion} exposes no readable pallet list (unsupported metadata representation): ${(err as Error).message}`, { cause: err });
         }
         if (!Array.isArray(pallets) || pallets.length === 0) {
             throw new Error(`Runtime metadata for specVersion ${specVersion} lists no pallets (unsupported metadata representation); refusing to classify with the default pallet indices`);
@@ -931,7 +931,7 @@ export class BlockProcessor {
         try {
             return readBlockEvents(registry.createType<Vec<EventRecord>>('Vec<EventRecord>', rawEvents));
         } catch (err) {
-            throw new Error(`System.Events of ${where || 'block'} do not decode: ${(err as Error).message}`);
+            throw new Error(`System.Events of ${where || 'block'} do not decode: ${(err as Error).message}`, { cause: err });
         }
     }
 
@@ -1017,7 +1017,7 @@ export class BlockProcessor {
         try {
             rv = await this.nodeProvider.getRuntimeVersion(blockHash);
         } catch (err) {
-            throw new Error(`No runtime version for ${where}: ${(err as Error).message}`);
+            throw new Error(`No runtime version for ${where}: ${(err as Error).message}`, { cause: err });
         }
         return this.specVersionFromBatch(rv, where);
     }

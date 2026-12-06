@@ -216,7 +216,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
 
         // Read outside the request transaction, because the key derivation below is slow
         // and must not hold a database connection. The UPDATE and startJob below commit together.
-        const session: Row<WalletSession, 'sessionId'> | undefined = await runWithoutAmbientTx(() => db.run(
+        const session: Row<WalletSession, 'sessionId'> | null | undefined = await runWithoutAmbientTx(() => db.run(
             SELECT.one.from(WalletSessions).where({ sessionId, isActive: true, userId })
         ));
         if (!session) return req.reject(new SessionNotFoundError(sessionId));
@@ -308,7 +308,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
 
         // All database work runs outside the request transaction. Eviction waits for the
         // worker to save the wallet state, and that wait must not hold a database connection.
-        const session: Row<WalletSession, 'sessionId'> | undefined = await runWithoutAmbientTx(() => db.run(
+        const session: Row<WalletSession, 'sessionId'> | null | undefined = await runWithoutAmbientTx(() => db.run(
             SELECT.one.from(WalletSessions).where({ sessionId, userId })
         ));
 
@@ -530,7 +530,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         };
 
         const readSponsor = async (sessionId: string) => {
-            const session: WalletSession | undefined = await runWithoutAmbientTx(() => db.run(
+            const session: WalletSession | null | undefined = await runWithoutAmbientTx(() => db.run(
                 SELECT.one.from(WalletSessions).where({ sessionId, isActive: true })
             ));
             if (!session) return unusable(sessionId, 'configured sponsor session is missing or inactive');

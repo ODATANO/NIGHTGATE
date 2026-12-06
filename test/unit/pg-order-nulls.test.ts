@@ -7,7 +7,6 @@ import { describe, it, expect } from 'vitest';
 import cds from '@sap/cds';
 import { installPostgresOrderNulls, stripNullsForNotNull } from '../../srv/utils/pg-order-nulls';
 
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const PostgresService = require('@cap-js/postgres/lib/PostgresService');
 
 function renderer() {

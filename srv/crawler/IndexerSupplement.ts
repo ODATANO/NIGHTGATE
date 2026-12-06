@@ -195,7 +195,7 @@ export class IndexerSupplement {
     }
 
     private async readParametersBelow(height: number): Promise<string> {
-        const row: Block | undefined = await this.db.run(
+        const row: Block | null | undefined = await this.db.run(
             SELECT.one.from(Blocks).columns('ledgerParameters')
                 .where({ height: { '<': height }, ledgerParameters: { '!=': null } })
                 .orderBy('height desc')
@@ -245,7 +245,7 @@ export class IndexerSupplement {
 
     private async applySegments(dbTx: DbRunner, transactionId: string, tx: SupplementTransaction): Promise<number> {
         if (tx.segments.length === 0) return 0;
-        const resultRow: Pick<TransactionResult, 'ID'> | undefined = await dbTx.run(
+        const resultRow: Pick<TransactionResult, 'ID'> | null | undefined = await dbTx.run(
             SELECT.one.from(TransactionResults).columns('ID').where({ transaction_ID: transactionId })
         );
         if (!resultRow) return 0;

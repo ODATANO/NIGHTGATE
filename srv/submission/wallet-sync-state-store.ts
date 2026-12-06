@@ -331,9 +331,9 @@ export interface SnapshotKeys { accountId: string; dekPassphrase?: string }
 /** Moves an account's snapshots to another account and encrypts them with its data key. Of two rows the newer one is kept.
  *  An unreadable snapshot is dropped, and that sub-wallet syncs again. */
 export async function moveSyncState(db: DbRunner, from: SnapshotKeys, to: { accountId: string; dekPassphrase: string }): Promise<void> {
-    const row: WalletSyncState | null = await db.run(SELECT.one.from(WalletSyncStates).where({ accountId: from.accountId }));
+    const row: WalletSyncState | null | undefined = await db.run(SELECT.one.from(WalletSyncStates).where({ accountId: from.accountId }));
     if (!row) return;
-    const own: Pick<WalletSyncState, 'updatedAt'> | null = await db.run(
+    const own: Pick<WalletSyncState, 'updatedAt'> | null | undefined = await db.run(
         SELECT.one.from(WalletSyncStates).columns('updatedAt').where({ accountId: to.accountId }));
     const savedAt = (r: Pick<WalletSyncState, 'updatedAt'>): number => new Date(String(r.updatedAt ?? 0)).getTime() || 0;
     if (!own || savedAt(own) < savedAt(row)) {
@@ -362,9 +362,7 @@ let resolvedSdkVersion: string | undefined;
 export function getWalletSdkVersion(): string {
     if (resolvedSdkVersion) return resolvedSdkVersion;
     try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const fs = require('fs');
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
         const path = require('path');
         // The package does not export its package.json, so search the module paths by hand.
         let pkgPath: string | undefined;

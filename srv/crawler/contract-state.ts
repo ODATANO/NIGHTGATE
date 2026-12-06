@@ -70,7 +70,7 @@ export interface CurrentStateInput {
 // A state from the same block is replaced, so the last action of a block wins. Running it twice changes nothing.
 export async function upsertCurrentState(tx: DbRunner, row: CurrentStateInput): Promise<boolean> {
     const address = normalizeContractAddress(row.contractAddress);
-    const existing: Pick<ContractState, 'height'> | undefined = await tx.run(
+    const existing: Pick<ContractState, 'height'> | null | undefined = await tx.run(
         SELECT.one.from(ContractStates).columns('height').where({ contractAddress: address })
     );
     if (existing && Number(existing.height) > row.height) return false;
@@ -152,7 +152,7 @@ type LocatedSnapshot =Omit<ContractStateSnapshot, 'blockHash' | 'ledgerParameter
 
 /** How far the database is: the supplement writes the states, the crawler knows the chain tip. */
 async function coverageOf(db: DbService): Promise<Pick<ContractStateSnapshot, 'coveredHeight' | 'chainHeight'>> {
-    const sync: Pick<SyncState, 'lastSupplementedHeight' | 'chainHeight'> | undefined = await db.run(
+    const sync: Pick<SyncState, 'lastSupplementedHeight' | 'chainHeight'> | null | undefined = await db.run(
         SELECT.one.from(SyncState).columns('lastSupplementedHeight', 'chainHeight').where({ ID: 'SINGLETON' })
     );
     return {
@@ -164,7 +164,7 @@ async function coverageOf(db: DbService): Promise<Pick<ContractStateSnapshot, 'c
 // The supplement stores the parameters only in the block that changed them, so the newest row at or
 // below the height is the one in effect.
 async function storedParameters(db: DbService, height: number | null): Promise<string | null> {
-    const inEffect: Pick<Block, 'ledgerParameters'> | undefined = await db.run(
+    const inEffect: Pick<Block, 'ledgerParameters'> | null | undefined = await db.run(
         SELECT.one.from(Blocks).columns('ledgerParameters')
             .where(height == null ? { ledgerParameters: { '!=': null } } : { height: { '<=': height }, ledgerParameters: { '!=': null } })
             .orderBy('height desc')
@@ -200,7 +200,7 @@ export async function ledgerParametersAt(db: DbService, height: number | null, f
 // requested height and not the block of the state. A call built on older ones partitions wrongly.
 async function withBlockOf(db: DbService, snapshot: LocatedSnapshot, requestedHeight: number | null, fetchParameters: LedgerParametersFetcher): Promise<ContractStateSnapshot> {
     const coverage = await coverageOf(db);
-    const block: Pick<Block, 'hash'> | undefined = snapshot.height == null ? undefined : await db.run(
+    const block: Pick<Block, 'hash'> | null | undefined = snapshot.height == null ? undefined : await db.run(
         SELECT.one.from(Blocks).columns('hash').where({ height: snapshot.height })
     );
     const ledgerParameters = await storedParameters(db, requestedHeight) ?? await askedParameters(fetchParameters, requestedHeight);
@@ -231,7 +231,7 @@ export async function contractStateAt(
     fetchParameters: LedgerParametersFetcher
 ): Promise<ContractStateSnapshot | null> {
     const address = normalizeContractAddress(rawAddress);
-    const current: ContractState | undefined = await db.run(
+    const current: ContractState | null | undefined = await db.run(
         SELECT.one.from(ContractStates)
             .columns('contractAddress', 'height', 'state', 'zswapState', 'stateHash', 'zswapStateHash', 'contractAction_ID')
             .where({ contractAddress: address })
@@ -312,7 +312,7 @@ export async function contractStateAt(
         return null;
     }
     if (staleHeight !== null && fetched.blockHash) {
-        const block: Pick<Block, 'hash'> | undefined = await db.run(SELECT.one.from(Blocks).columns('hash').where({ height: staleHeight }));
+        const block: Pick<Block, 'hash'> | null | undefined = await db.run(SELECT.one.from(Blocks).columns('hash').where({ height: staleHeight }));
         if (block?.hash && bareHex(block.hash) !== bareHex(fetched.blockHash)) throw new IndexerBehind(address, staleHeight);
     }
     const digest = digestOfBase64(fetched.state);
@@ -372,7 +372,7 @@ export async function compactStoredContractState(
 
     for (const { contractAddress: address } of addresses) {
         if (!address) continue;
-        const newest: (Row<ContractAction, 'ID'> & { height?: number | null }) | undefined = await db.run(
+        const newest: (Row<ContractAction, 'ID'> & { height?: number | null }) | null | undefined = await db.run(
             SELECT.one.from(ContractActions)
                 .columns('ID', 'state', 'zswapState', 'blockHeight as height')
                 .where({ contractAddress: address, state: { '!=': null } })

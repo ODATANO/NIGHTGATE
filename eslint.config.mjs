@@ -1,10 +1,6 @@
 import cds from '@sap/cds/eslint.config.mjs'
 import globals from 'globals'
 import tseslint from 'typescript-eslint'
-import { readFileSync } from 'node:fs'
-
-// Files that still carry `any`, with their count; scripts/check-any-baseline.mjs lets the counts only shrink.
-const anyBaseline = Object.keys(JSON.parse(readFileSync(new URL('./eslint.any-baseline.json', import.meta.url), 'utf8')))
 
 export default [
     {
@@ -45,6 +41,7 @@ export default [
         ]
     },
     ...cds.recommended,
+    { linterOptions: { reportUnusedDisableDirectives: 'error' } },
     {
         // The operator tools are CLIs; their output is the console.
         files: ['scripts/*.mjs'],
@@ -60,7 +57,7 @@ export default [
         }
     },
     {
-        files: ['**/*.ts', 'src/shared/*.mts'],
+        files: ['**/*.ts', 'src/shared/*.mts', 'vitest.config.mts'],
         languageOptions: { parser: tseslint.parser },
         plugins: { '@typescript-eslint': tseslint.plugin },
         rules: {
@@ -71,10 +68,6 @@ export default [
             '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrors: 'none' }],
             '@typescript-eslint/no-explicit-any': 'error'
         }
-    },
-    {
-        files: anyBaseline,
-        rules: { '@typescript-eslint/no-explicit-any': 'warn' }
     },
     {
         // Test doubles stand in for SDK objects.

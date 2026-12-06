@@ -107,7 +107,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
         if (!payloadHash) return req.reject(400, 'payloadHash is required');
         if (!checkRateClass('read', 'read', req)) return;
 
-        const doc: Row<Document, 'ID' | 'payloadHash'> | undefined = await db.run(
+        const doc: Row<Document, 'ID' | 'payloadHash'> | null | undefined = await db.run(
             SELECT.one.from(Documents).where({ ID: anchorId })
         );
         if (!doc) return req.reject(404, `Document ${anchorId} not found`);

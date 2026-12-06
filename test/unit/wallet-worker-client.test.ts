@@ -67,7 +67,6 @@ vi.mock('node:worker_threads', async () => {
         Worker: class {
             constructor(entry: string, opts?: unknown) {
                 latestWorker = new FakeWorker(entry, opts);
-                // eslint-disable-next-line no-constructor-return
                 return latestWorker as any;
             }
         }
