@@ -18,6 +18,12 @@ npm install @odatano/nightgate-tx
 The vault contract comes from `/attestation-vault` and `/attestation-vault-32`,
 at the version the builder uses. Use a release that matches the vault you call.
 
+The builder reads files from `/zk-config` only when they were compiled for its
+compact-runtime. Release 0.28 and later read runtime 0.22, which comes from
+Compact toolchain 0.37 and NIGHTGATE 0.49. A different runtime is refused with
+`EraMismatchError`. Keep the client on the same release line as the server
+it fetches from.
+
 In a browser, where a connected wallet pays, use `connectContract`. See
 [browser.md](browser.md).
 

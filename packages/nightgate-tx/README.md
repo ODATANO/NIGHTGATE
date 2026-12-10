@@ -118,10 +118,11 @@ The reference is [`docs/txbuilder.md`](https://github.com/ODATANO/NIGHTGATE/blob
 - The builder runs on the calling thread. In a server, host it in a `worker_threads` worker, pass `walletSync: false` for value-free calls and always `close()` it.
 - The first build downloads the prover keys from the host's `/zk-config` and caches them under `~/.cache/nightgate-txbuilder`. `circuits: ['attest']` fetches only what you call.
 - Fetch prover keys from the host you submit to. It pins the artifact generation to the deployed contract.
+- The host's `/zk-config` must be compiled for the same compact-runtime as this package, which is 0.22 (NIGHTGATE 0.49 and later). Files of another runtime are refused with `EraMismatchError`.
 - Wasm proving blocks the thread for tens of seconds to minutes per proof. Memory follows the circuit's k, about 1.8 GB RSS at k=17 and 3.5 GB at k=18.
 - `provingMode: 'server'` proves on a proof server you run. It receives the witnesses and sees the coins you spend.
 - Built transactions expire after `ttlMinutes`, default 30.
-- Ledger 9 networks only. Pins `@midnightntwrk/midnight-js-*` 5.0.3, `@midnight-ntwrk/compact-js` 3.0.2, `@midnight-ntwrk/compact-runtime` 0.21.0 and `@midnightntwrk/ledger-v9` 1.0.2, with no `overrides` needed. Two copies of a wasm package reject each other's objects (`expected instance of ...`). Check with `npm ls @midnightntwrk/ledger-v9` that the tree holds one.
+- Ledger 9 networks only. Pins `@midnightntwrk/midnight-js-*` 6.0.0, `@midnightntwrk/compact-js` 6.1.0, `@midnight-ntwrk/compact-runtime` 0.22.0 and `@midnightntwrk/ledger-v9` 1.0.2, with no `overrides` needed. Two copies of a wasm package reject each other's objects (`expected instance of ...`). Check with `npm ls @midnightntwrk/ledger-v9` that the tree holds one.
 
 ## Related
 

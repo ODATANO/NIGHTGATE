@@ -123,7 +123,7 @@ try {
     const { createHash } = await import('node:crypto');
     const proverKey = new Uint8Array([1, 2, 3]);
     const zkManifest = JSON.stringify({
-        'manifest-version': '1', 'runtime-version': '0.21.0',
+        'manifest-version': '1', 'runtime-version': '0.22.0',
         keys: { type: 'directory', 'revokeDisclosure.prover': { type: 'file', size: 3, hash: createHash('sha256').update(proverKey).digest('hex') } }
     });
     const fakeFetch = async (url) => {
@@ -138,7 +138,7 @@ try {
     const zk = new mod.FetchZkConfigProvider('http://x/zk-config/attestation-vault', { fetchFunc: fakeFetch });
     const pk = await zk.getProverKey('revokeDisclosure');
     if (!(pk instanceof Uint8Array) || pk.length !== 3) fail('FetchZkConfigProvider.getProverKey wrong shape');
-    if ((await zk.getArtifactRuntimeVersion()) !== '0.21.0') fail('FetchZkConfigProvider does not name the runtime version of the served manifest');
+    if ((await zk.getArtifactRuntimeVersion()) !== '0.22.0') fail('FetchZkConfigProvider does not name the runtime version of the served manifest');
 
     // InMemoryPrivateStateProvider basic ops.
     const psp = new mod.InMemoryPrivateStateProvider();

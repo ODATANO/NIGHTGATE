@@ -17,7 +17,7 @@ const wallet = vi.hoisted(() => ({
 }));
 vi.mock('@midnightntwrk/midnight-js-contracts', () => sdk);
 vi.mock('@midnightntwrk/midnight-js-dapp-connector-proof-provider', () => wallet);
-vi.mock('@midnight-ntwrk/compact-js', () => ({
+vi.mock('@midnightntwrk/compact-js', () => ({
     CompiledContract: {
         make: (name: string, ctor: unknown) => ({ name, ctor, pipe(step: (c: unknown) => unknown) { return step(this); } }),
         withWitnesses: (witnesses: unknown) => (c: object) => ({ ...c, witnesses }),

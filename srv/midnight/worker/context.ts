@@ -20,7 +20,7 @@ import type * as ContractsSdk from '@midnightntwrk/midnight-js-contracts';
 import type * as IndexerSdk from '@midnightntwrk/midnight-js-indexer-public-data-provider';
 import type * as ProofSdk from '@midnightntwrk/midnight-js-http-client-proof-provider';
 import type * as ZkConfigSdk from '@midnightntwrk/midnight-js-node-zk-config-provider';
-import type * as CompactJsSdk from '@midnight-ntwrk/compact-js';
+import type * as CompactJsSdk from '@midnightntwrk/compact-js';
 import type * as MidnightJsTypes from '@midnightntwrk/midnight-js-types';
 import { parentPort, type MessagePort } from 'node:worker_threads';
 import type { ReplayKind, ReplayTrack } from './sync-replay';
@@ -223,7 +223,7 @@ export async function loadContractsSdk(): Promise<ContractsSdkBundle> {
         import('@midnightntwrk/midnight-js-indexer-public-data-provider'),
         import('@midnightntwrk/midnight-js-http-client-proof-provider'),
         import('@midnightntwrk/midnight-js-node-zk-config-provider'),
-        import('@midnight-ntwrk/compact-js'),
+        import('@midnightntwrk/compact-js'),
         import('@midnightntwrk/midnight-js-types')
     ]);
     cachedContractsSdk = { contracts, indexer, proof, zk, compactJs, types };

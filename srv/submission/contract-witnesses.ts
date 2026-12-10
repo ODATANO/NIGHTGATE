@@ -13,7 +13,7 @@ import {
     type AttestationVaultWitnesses,
     type TokenFactoryWitnesses
 } from '@odatano/contract-kit';
-import type { Witnesses } from '@midnight-ntwrk/compact-js';
+import type { Witnesses } from '@midnightntwrk/compact-js';
 import type { Types } from 'effect';
 
 export type WitnessFactoryInput = BuildWitnessesInput & {

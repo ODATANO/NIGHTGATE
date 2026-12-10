@@ -31,7 +31,7 @@ describe('isLedger8ZkDir', () => {
         try {
             expect(await isLedger8ZkDir(dir)).toBe(false);
             mkdirSync(join(dir, 'compiler'));
-            writeFileSync(join(dir, 'compiler', 'contract-info.json'), JSON.stringify({ 'runtime-version': '0.21.0' }));
+            writeFileSync(join(dir, 'compiler', 'contract-info.json'), JSON.stringify({ 'runtime-version': '0.22.0' }));
             expect(await isLedger8ZkDir(dir)).toBe(false);
             writeFileSync(join(dir, 'compiler', 'contract-info.json'), JSON.stringify({ 'runtime-version': '0.16.0' }));
             expect(await isLedger8ZkDir(dir)).toBe(true);

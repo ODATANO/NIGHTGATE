@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.49.0 - 2026-12-10
+
+`@odatano/nightgate-tx` 0.28.0 ships with it. BREAKING for contracts built
+with an earlier Compact toolchain and for clients of an earlier release.
+
+### Changes
+
+- midnight-js 6.0.0, `@midnightntwrk/compact-js` 6.1.0 (moved from the scope
+  `@midnight-ntwrk`) and `@midnight-ntwrk/compact-runtime` 0.22.0. Ledger,
+  wallet SDK and DApp connector API are unchanged.
+- Contract packages 0.4.0, compiled with Compact toolchain 0.37.0. The
+  verifier keys of `counter`, `attestation-vault` and `attestation-vault-32`
+  are unchanged, so deployed contracts of these keep working. `mint` of
+  `shielded-token`, `mint` and `burn` of `token-factory` and
+  `registerHolder` of `holder-registry` have new verifier keys. A deployed
+  contract of these needs a maintenance update of those keys or a new deploy.
+- BREAKING: runtime 0.22 does not load a module compiled for 0.21. Compile an
+  own contract with Compact toolchain 0.37 before `registerContract`. A saved
+  registration of an older build is skipped at start with a warning.
+- BREAKING: a client reads `/zk-config` only when the runtime in its
+  `compiler/contract-manifest.json` is the one its midnight-js knows. A
+  client on `@odatano/nightgate-tx` 0.27 or earlier fails against this
+  server, and 0.28 fails against an earlier one. Update the server and the
+  clients that fetch from it together.
+- The e2e lanes send `initialPrivateState` as an object. `deploy:e2e` and
+  `wasm-contract:e2e` take `NIGHTGATE_HTTP_USER` and `NIGHTGATE_HTTP_PASSWORD`
+  for a server with a login.
+
+No schema change.
+
 ## 0.48.0 - 2026-12-06
 
 `@odatano/nightgate-tx` 0.27.1 ships with it.

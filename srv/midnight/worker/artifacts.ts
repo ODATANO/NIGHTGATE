@@ -15,7 +15,7 @@ import { log } from './context';
 import { zkProviderBundles } from './contracts';
 import { noteGenerationImported } from './rotation';
 import { errorMessage } from '../../utils/errors';
-import type { Contract } from '@midnight-ntwrk/compact-js';
+import type { Contract } from '@midnightntwrk/compact-js';
 import type { Types } from 'effect';
 import { ZK_ARTIFACT_MANIFEST_DIR, ZK_ARTIFACT_MANIFEST_FILE, hasZkArtifactManifest, zkArtifactManifestPath } from '../../submission/zk-artifact-manifest';
 

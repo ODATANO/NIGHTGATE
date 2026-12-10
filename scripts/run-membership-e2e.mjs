@@ -138,7 +138,7 @@ async function waitForServer() {
     else console.log('WARN no prewarm job');
 
     step('3. deployContract(attestation-vault)');
-    r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: '{}' });
+    r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: {} });
     if (r.status >= 400) fail(`deployContract → ${r.status}: ${pretty(r.body)}`);
     const deployRes = await pollJob(sessionId, r.body.jobId, 'deploy');
     const contractAddress = deployRes.contractAddress;

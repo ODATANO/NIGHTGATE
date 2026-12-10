@@ -27,10 +27,14 @@ function pretty(o) { return JSON.stringify(o, null, 2); }
 if (!VK || !/^[0-9a-fA-F]{64}$/.test(VK)) fail('LACE_VIEWING_KEY (64 hex) is required');
 if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
 
+const AUTH = process.env.NIGHTGATE_HTTP_PASSWORD
+    ? { Authorization: 'Basic ' + Buffer.from(`${process.env.NIGHTGATE_HTTP_USER || 'nightgate'}:${process.env.NIGHTGATE_HTTP_PASSWORD}`).toString('base64') }
+    : {};
+
 async function post(path, body, timeoutMs = 60 * 60 * 1000) {
     const r = await fetch(`${ENDPOINT}${path}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...AUTH },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs)
     });
@@ -42,7 +46,7 @@ async function post(path, body, timeoutMs = 60 * 60 * 1000) {
 
 /** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
 async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
+    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers: { ...AUTH, ...headers }, signal: AbortSignal.timeout(60_000) });
     const text = await r.text();
     let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
     return { status: r.status, body: parsed };
@@ -104,7 +108,7 @@ async function pollJob(sessionId, jobId, label, { timeoutMs = PREWARM_TIMEOUT_MS
 
     step(`2. deployContract(${ARTIFACT})`);
     const tDeploy = Date.now();
-    r = await post('/deployContract', { contractName: ARTIFACT, sessionId, initialPrivateState: '{}' });
+    r = await post('/deployContract', { contractName: ARTIFACT, sessionId, initialPrivateState: {} });
     if (r.status >= 400) fail(`deployContract → HTTP ${r.status}: ${pretty(r.body)}`);
     const deployResult = await pollJob(sessionId, r.body.jobId, 'deploy');
     const deploySecs = ((Date.now() - tDeploy) / 1000).toFixed(1);

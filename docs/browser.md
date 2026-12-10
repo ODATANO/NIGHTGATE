@@ -8,6 +8,11 @@ A NIGHTGATE server supplies the list of its contracts under
 `/contract-manifest` and their proving files under `/zk-config`. It works for
 every contract in that list.
 
+The page and the server must use the same compact-runtime. The page uses
+`@odatano/nightgate-tx` 0.28 or later, the server NIGHTGATE 0.49 or later,
+and both use runtime 0.22. Files of another runtime are refused with
+`EraMismatchError`.
+
 ## Use
 
 ```js

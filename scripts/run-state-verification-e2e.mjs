@@ -148,7 +148,7 @@ async function waitForServer() {
         console.log(`\n--- 3. (reusing AttestationVault ${contractAddress}) ---`);
     } else {
         step('3. deployContract(attestation-vault)');
-        r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: '{}' });
+        r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: {} });
         if (r.status >= 400) fail(`deployContract → ${r.status}: ${pretty(r.body)}`);
         const deployRes = await pollJob(sessionId, r.body.jobId, 'deploy');
         contractAddress = deployRes.contractAddress;

@@ -128,7 +128,7 @@ function expectStatus(r, want, label) {
     if (r.body?.jobId) { await pollJob(sessionId, r.body.jobId, 'prewarm'); console.log('OK   facade synced'); }
 
     step('3. deployContract(attestation-vault)');
-    r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: '{}' });
+    r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: {} });
     if (r.status >= 400) fail(`deployContract → ${r.status}: ${pretty(r.body)}`);
     const contractAddress = (await pollJob(sessionId, r.body.jobId, 'deploy')).contractAddress;
     if (!contractAddress) fail('deploy returned no contractAddress');

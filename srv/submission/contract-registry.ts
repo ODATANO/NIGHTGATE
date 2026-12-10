@@ -14,7 +14,7 @@ import { ensureProverKeys, missingProverKeys, ZK_ASSET_URL_ENV } from './prover-
 import { zkArtifactManifestProblem } from './zk-artifact-manifest';
 import { configMs } from '../utils/config';
 import { artifactImportSpec, importArtifactGeneration } from './artifact-import';
-import type { Contract } from '@midnight-ntwrk/compact-js';
+import type { Contract } from '@midnightntwrk/compact-js';
 import type { Types } from 'effect';
 
 export { artifactImportSpec, importArtifactGeneration };
@@ -330,10 +330,10 @@ export async function resolveContract(name: string, expectedDigest?: string, opt
     let compiledContract: unknown;
     if (opts.compile) {
         const ContractClass = artifactContractClass(await importArtifactGeneration(reg.artifactPath, digest) as ArtifactExports);
-        const compactJs = await import('@midnight-ntwrk/compact-js');
+        const compactJs = await import('@midnightntwrk/compact-js');
         const CompiledContract = compactJs.CompiledContract;
         if (!CompiledContract?.make) {
-            throw new Error(`CompiledContract.make not found in @midnight-ntwrk/compact-js exports; got keys: ${Object.keys(compactJs).join(',')}`);
+            throw new Error(`CompiledContract.make not found in @midnightntwrk/compact-js exports; got keys: ${Object.keys(compactJs).join(',')}`);
         }
         compiledContract = CompiledContract.make(name, ContractClass).pipe(
             CompiledContract.withVacantWitnesses,

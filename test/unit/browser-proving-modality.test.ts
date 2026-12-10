@@ -117,7 +117,7 @@ describe('createNightgateConnectorProviders: zk config', () => {
     const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
     const MANIFEST = JSON.stringify({
         'manifest-version': '1',
-        'runtime-version': '0.21.0',
+        'runtime-version': '0.22.0',
         keys: { type: 'directory', 'attest.verifier': { type: 'file', size: VERIFIER.length, hash: sha256(VERIFIER) } }
     });
 
@@ -146,7 +146,7 @@ describe('createNightgateConnectorProviders: zk config', () => {
 
     it('names the runtime version the artifacts were compiled against, from the served manifest', async () => {
         const providers = await assemble(served);
-        await expect(providers.zkConfigProvider.getArtifactRuntimeVersion()).resolves.toBe('0.21.0');
+        await expect(providers.zkConfigProvider.getArtifactRuntimeVersion()).resolves.toBe('0.22.0');
     });
 
     it('checks a served file against the manifest', async () => {
@@ -158,7 +158,7 @@ describe('createNightgateConnectorProviders: zk config', () => {
 
     it('refuses a manifest other than the pinned one', async () => {
         const pinned = await assemble(served, { expectedManifestHash: sha256(new TextEncoder().encode(MANIFEST)) });
-        await expect(pinned.zkConfigProvider.getArtifactRuntimeVersion()).resolves.toBe('0.21.0');
+        await expect(pinned.zkConfigProvider.getArtifactRuntimeVersion()).resolves.toBe('0.22.0');
         const other = await assemble(served, { expectedManifestHash: '00'.repeat(32) });
         await expect(other.zkConfigProvider.getArtifactRuntimeVersion()).rejects.toThrow(/integrity/);
     });

@@ -213,7 +213,7 @@ describe('artifact generation digest', () => {
 
 // Real-artifact end-to-end resolution is exercised by
 // `npm run integration:contract-registry`: resolveContract imports the REAL
-// @midnight-ntwrk/compact-js to build the CompiledContract wrapper, and unit
+// @midnightntwrk/compact-js to build the CompiledContract wrapper, and unit
 // tests never load the real SDK packages (repo rule; real-SDK verification
 // lives in the scripts/integration-*.mjs lane).
 
@@ -268,7 +268,7 @@ describe('getContractRegistration + loadRegistryFromConfig guards', () => {
 // The absolute Windows path below MUST round-trip through pathToFileURL, the
 // exact ESM trip-hazard the implementation comments call out.
 
-vi.mock('@midnight-ntwrk/compact-js', () => ({
+vi.mock('@midnightntwrk/compact-js', () => ({
     CompiledContract: {
         make: vi.fn((name: string, cls: any) => ({
             pipe: vi.fn((...steps: unknown[]) => ({ compiled: true, name, cls, steps: steps.length }))
@@ -295,7 +295,7 @@ describe('resolveContract', () => {
         // The Contract export of the artifact must be what gets wrapped.
         expect((resolved.compiledContract as any).cls?.name).toBe('Contract');
 
-        const compactJs: any = await import('@midnight-ntwrk/compact-js');
+        const compactJs: any = await import('@midnightntwrk/compact-js');
         expect(compactJs.CompiledContract.withCompiledFileAssets).toHaveBeenCalledWith('/zk/fixture');
     });
 });

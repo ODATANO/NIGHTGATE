@@ -4,7 +4,7 @@
 import type { KeyMaterialProvider } from '@midnightntwrk/zkir-v2';
 import type { ProofProvider, ZKConfigProvider } from '@midnightntwrk/midnight-js-types';
 import type * as MidnightJsTypes from '@midnightntwrk/midnight-js-types';
-import type * as CompactJs from '@midnight-ntwrk/compact-js';
+import type * as CompactJs from '@midnightntwrk/compact-js';
 
 /** Supplies the standard circuits' keys and the BLS parameters, as the SDK's `makeDefaultKeyMaterialProvider` does. */
 export type StandardKeyMaterialProvider = KeyMaterialProvider;
@@ -31,7 +31,7 @@ async function loadDeps(): Promise<WasmProofDeps> {
                 import('@midnightntwrk/zkir-v3'),
                 import('@midnightntwrk/midnight-js-types'),
                 import('@midnightntwrk/wallet-sdk-prover-client/effect'),
-                import('@midnight-ntwrk/compact-js')
+                import('@midnightntwrk/compact-js')
             ]);
             return {
                 zkir,

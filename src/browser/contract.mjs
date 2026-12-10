@@ -52,7 +52,7 @@ export async function connectContract(opts = {}) {
     const [assembled, contracts, { CompiledContract }, walletMod] = await Promise.all([
         createNightgateConnectorProviders({ connector, manifest, manifestUrl, contractName, fetchFn, webSocket, proving, proofServerUrl, expectedManifestHash }),
         import('@midnightntwrk/midnight-js-contracts'),
-        import('@midnight-ntwrk/compact-js'),
+        import('@midnightntwrk/compact-js'),
         import('@midnightntwrk/midnight-js-dapp-connector-proof-provider')
     ]);
     if (assembled.provingModality === 'none') {

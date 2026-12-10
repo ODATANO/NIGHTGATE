@@ -1,6 +1,6 @@
 // Runs connectWallet, connectWalletForSigning, DUST registration and deployContract against a running NIGHTGATE.
 // Run: LACE_VIEWING_KEY="..." LACE_MNEMONIC="word1 word2 ..." node scripts/run-deploy-e2e.mjs
-// Env: NIGHTGATE_URL, DEPLOY_E2E_ARTIFACT (default counter), DEPLOY_E2E_SKIP_DUST_REG=1 after a prior registration.
+// Env: NIGHTGATE_URL, NIGHTGATE_HTTP_USER and NIGHTGATE_HTTP_PASSWORD for a server with a login, DEPLOY_E2E_ARTIFACT (default counter), DEPLOY_E2E_SKIP_DUST_REG=1 after a prior registration.
 
 import bip39 from 'bip39';
 import { Agent, setGlobalDispatcher } from 'undici';
@@ -37,13 +37,17 @@ if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC.trim())) {
 }
 const mnemonic = MNEMONIC.trim();
 
+const AUTH = process.env.NIGHTGATE_HTTP_PASSWORD
+    ? { Authorization: 'Basic ' + Buffer.from(`${process.env.NIGHTGATE_HTTP_USER || 'nightgate'}:${process.env.NIGHTGATE_HTTP_PASSWORD}`).toString('base64') }
+    : {};
+
 async function post(path, body, timeoutMs = 60 * 60 * 1000) {
     // First-time facade sync on a fresh seed can take MANY minutes (shielded
     // chain scan + dust scan from genesis). Override the default 5-min undici
     // headers timeout via a long AbortSignal.
     const r = await fetch(`${ENDPOINT}${path}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...AUTH },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs)
     });
@@ -55,7 +59,7 @@ async function post(path, body, timeoutMs = 60 * 60 * 1000) {
 
 /** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
 async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
+    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers: { ...AUTH, ...headers }, signal: AbortSignal.timeout(60_000) });
     const text = await r.text();
     let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
     return { status: r.status, body: parsed };
@@ -162,7 +166,7 @@ async function waitForServer() {
     r = await post('/deployContract', {
         contractName: artifact,
         sessionId,
-        initialPrivateState: '{}'
+        initialPrivateState: {}
     });
     if (r.status >= 400) {
         console.error(`FAIL deployContract → HTTP ${r.status}: ${pretty(r.body)}`);

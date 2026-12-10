@@ -142,7 +142,7 @@ const freshBindCalls = (pid) => {
     let vault = process.env.REPRO_VAULT || '';
     if (!vault) {
         step('2. deploy throwaway vault');
-        r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: '{}' });
+        r = await post('/deployContract', { contractName: 'attestation-vault', sessionId, initialPrivateState: {} });
         if (r.status !== 200 && r.status !== 201) fail(`deployContract → HTTP ${r.status}: ${pretty(r.body)}`);
         const dep = await pollJobTerminal(sessionId, r.body.jobId, 'deploy');
         if (!dep.ok) fail(`deploy failed: ${dep.errorCode}: ${dep.errorMessage}`);

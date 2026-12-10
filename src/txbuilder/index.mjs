@@ -468,7 +468,7 @@ export async function createTxBuilder(opts) {
         import('@midnightntwrk/wallet-sdk-unshielded-wallet'),
         import('@midnightntwrk/wallet-sdk-dust-wallet'),
         import('@midnightntwrk/wallet-sdk-abstractions'),
-        import('@midnight-ntwrk/compact-js'),
+        import('@midnightntwrk/compact-js'),
         import('@midnightntwrk/midnight-js-contracts'),
         import('@midnightntwrk/midnight-js-node-zk-config-provider'),
         import('@midnightntwrk/midnight-js-indexer-public-data-provider'),

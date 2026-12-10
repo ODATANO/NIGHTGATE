@@ -314,7 +314,7 @@ describe('txbuilder: a lineage package as the asset source', () => {
         const digest = opts.digest ?? computeArtifactGenerationDigest({ artifactPath: join(zk, 'contract', 'index.js'), privateStateId: 'fakePrivateState', zkConfigPath: zk });
         await writeFile(join(pkgRoot, 'contract.json'), JSON.stringify({
             name: 'fake', role: 'example', privateStateId: 'fakePrivateState', artifactPath: 'managed/fake/contract/index.js', zkConfigPath: 'managed/fake',
-            circuits: ['burn', 'mint'], compactCompiler: '0.36.0', compactRuntime: '0.21.0', digest, zkAssetUrl: ASSETS, zkAssetLayout: 'flat'
+            circuits: ['burn', 'mint'], compactCompiler: '0.37.0', compactRuntime: '0.22.0', digest, zkAssetUrl: ASSETS, zkAssetLayout: 'flat'
         }));
         return zk;
     }

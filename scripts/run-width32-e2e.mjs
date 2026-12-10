@@ -76,7 +76,7 @@ const tDeploy = Date.now();
 let deployed;
 for (let attempt = 1; ; attempt++) {
     try {
-        deployed = await ng.deployContract({ contractName: 'attestation-vault-32', sessionId, initialPrivateState: '{}' });
+        deployed = await ng.deployContract({ contractName: 'attestation-vault-32', sessionId, initialPrivateState: {} });
         break;
     } catch (e) {
         const msg = String(e?.errorMessage ?? e?.message ?? e);

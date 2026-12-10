@@ -191,7 +191,7 @@ vi.mock('@midnightntwrk/midnight-js-http-client-proof-provider', () => ({ httpCl
 vi.mock('@midnightntwrk/midnight-js-node-zk-config-provider', () => ({
     NodeZkConfigProvider: vi.fn().mockImplementation(function (dir: string) { return { tag: 'zkConfig', directory: dir }; } as any)
 }));
-vi.mock('@midnight-ntwrk/compact-js', () => ({
+vi.mock('@midnightntwrk/compact-js', () => ({
     CompiledContract: {
         make: vi.fn(() => ({ pipe: vi.fn(() => ({ compiled: true })) })),
         withVacantWitnesses: vi.fn(),

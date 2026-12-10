@@ -127,7 +127,7 @@ function domainSepBytes() {
     } else {
         step('3. deployContract(shielded-token)');
         const tDeploy = Date.now();
-        r = await post('/deployContract', { contractName: 'shielded-token', sessionId, initialPrivateState: '{}' });
+        r = await post('/deployContract', { contractName: 'shielded-token', sessionId, initialPrivateState: {} });
         if (r.status >= 400) fail(`deployContract → HTTP ${r.status}: ${pretty(r.body)}`);
         const dep = await pollJob(sessionId, r.body.jobId, 'deploy');
         if (!dep.ok) fail(`deploy failed: ${dep.errorCode}: ${dep.errorMessage}`);

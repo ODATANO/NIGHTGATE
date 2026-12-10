@@ -16,7 +16,7 @@ import { ArtifactContract, ContractRegistration, artifactAssetPath, generationCa
 import { createPrivateStateProxy } from './private-state';
 import { BoundSubmitIntent, WorkerWalletProvider, buildSponsoredWalletProvider, buildWorkerWalletProvider } from './submit';
 import { computeAttesterId, hexToBytes32 } from '@odatano/contract-kit';
-import type { CompiledContract, Witnesses } from '@midnight-ntwrk/compact-js';
+import type { CompiledContract, Witnesses } from '@midnightntwrk/compact-js';
 import type { Ledger9ContractProviders, Ledger9FoundContract } from '@midnightntwrk/midnight-js-contracts';
 import type { PrivateStateProvider, ProofProvider, PublicDataProvider, ZKConfigProvider } from '@midnightntwrk/midnight-js-types';
 import { DEPLOY_ENTRY_POINT, resolveSponsorEntry } from './sponsor';
@@ -66,7 +66,7 @@ export async function getOrCompileContract(
     const CompiledContract = compactJs.CompiledContract;
     if (!CompiledContract?.make) {
         throw new Error(
-            `CompiledContract.make not found in @midnight-ntwrk/compact-js exports; got keys: ${Object.keys(compactJs).join(',')}`
+            `CompiledContract.make not found in @midnightntwrk/compact-js exports; got keys: ${Object.keys(compactJs).join(',')}`
         );
     }
 

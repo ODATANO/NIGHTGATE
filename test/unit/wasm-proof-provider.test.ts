@@ -35,7 +35,7 @@ vi.mock('@midnightntwrk/wallet-sdk-prover-client/effect', () => ({
     }
 }));
 
-vi.mock('@midnight-ntwrk/compact-js', () => ({
+vi.mock('@midnightntwrk/compact-js', () => ({
     parseContractKeyLocation: (loc: string) => {
         const m = /^contract:([0-9a-f]{64})\/(\w+)\?vk=([0-9a-f]{64})$/.exec(loc);
         return m ? { contractAddress: m[1], circuitId: m[2], verifierKeyHash: m[3] } : undefined;
