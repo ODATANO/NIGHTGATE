@@ -14,6 +14,9 @@ export default [
             'scratch/**',
             // Private context and helpers (gitignored, never published).
             'local_docs/**',
+            // Local working copies of another tool (gitignored).
+            '**/improve.blue/**',
+            'plutus-ml-dsa-44/**',
             '**/gen/**',
             '@cds-models/**',
             'src/**/*.js',

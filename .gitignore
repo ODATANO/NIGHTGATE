@@ -130,3 +130,7 @@ local_docs/
 # wallet pre-sync: seeds in, sync states out
 *.local.json
 presync/
+
+# Local working copies of another tool
+improve.blue/
+plutus-ml-dsa-44/

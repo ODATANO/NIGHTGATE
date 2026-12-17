@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.49.1 - 2026-12-17
+
+`@odatano/nightgate-tx` unchanged. No schema change.
+
+### Security
+
+- `Dockerfile` builds both stages from `node:26.15.1-slim`. Node.js 26.15.1
+  fixes CVE-2026-143945 in `JSON.parse()`: a malformed, deeply nested
+  document can crash the process or run code.
+
+### Changes
+
+- The release workflow leaves the text of an existing GitHub release alone.
+
 ## 0.49.0 - 2026-12-10
 
 `@odatano/nightgate-tx` 0.28.0 ships with it. BREAKING for contracts built

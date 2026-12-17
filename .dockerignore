@@ -56,3 +56,6 @@ scripts/probe-*.mjs
 !scripts/probe-indexer.mjs
 scripts/split-night-utxos.mjs
 .ng-types-probe
+# local working copies of another tool
+**/improve.blue
+plutus-ml-dsa-44
