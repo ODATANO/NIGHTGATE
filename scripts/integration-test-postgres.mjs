@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { finish, ok } from './lib/checks.mjs';
+import { NO_ENV_FILE } from './lib/no-env-file.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -379,7 +380,7 @@ try {
     const commandless = '77777777-0000-4000-8000-00000000000f';
     await upgrade.run(`INSERT INTO midnight_backgroundjobs (id, kind, status) VALUES ('${commandless}', 'sponsorUnboundTransaction', 'succeeded')`);
     let refusal = null;
-    try { execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { refusal = err; }
+    try { execFileSync(process.execPath, [...NO_ENV_FILE, tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { refusal = err; }
     ok('postgres: the tool refuses a job row without its command, names the fix and renames nothing',
         refusal?.status === 1 && String(refusal.stderr).includes('job-without-command (1 rows). Delete the finished jobs')
             && (await columnsOf('midnight_backgroundjobs')).includes('indexertxhash'),
@@ -390,13 +391,13 @@ try {
     await upgrade.run(`INSERT INTO midnight_learnedtokentypes (tokentype, sponsorsessionid) VALUES ('ee', '${'5'.repeat(40)}'), ('ef', '${sponsorSessionId}')`);
     const lengthOf = async (table, column) => (await upgrade.run(`SELECT character_maximum_length AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${table}' AND column_name = '${column}'`))[0]?.n;
     let tooLong = null;
-    try { execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { tooLong = err; }
+    try { execFileSync(process.execPath, [...NO_ENV_FILE, tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { tooLong = err; }
     ok('postgres: the tool refuses a session id longer than a UUID, names the rows and shortens nothing',
         tooLong?.status === 1 && String(tooLong.stderr).includes('1 row(s) of midnight_LearnedTokenTypes hold a sponsorSessionId longer than 36 characters')
             && Number(await lengthOf('midnight_learnedtokentypes', 'sponsorsessionid')) === 64 && (await columnsOf('midnight_backgroundjobs')).includes('indexertxhash'),
         tooLong ? `exit ${tooLong.status}: ${String(tooLong.stderr).trim()}` : 'the tool did not refuse');
     await upgrade.run("DELETE FROM midnight_learnedtokentypes WHERE tokentype = 'ee'");
-    const firstRun = execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv }).toString();
+    const firstRun = execFileSync(process.execPath, [...NO_ENV_FILE, tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv }).toString();
     const sessionLengths = await Promise.all(SHORTER_COLUMNS.map(c => lengthOf(c.table.toLowerCase(), c.column.toLowerCase())));
     const keptSessions = (await upgrade.run(`SELECT (SELECT sessionid FROM midnight_backgroundjobs WHERE id = '${oldJobId}') AS job, (SELECT sponsorsessionid FROM midnight_learnedtokentypes WHERE tokentype = 'ef') AS learned`))[0];
     ok('postgres: the session id columns hold a UUID after the tool and keep their values',
@@ -468,7 +469,7 @@ try {
     const viewedSession = (await upgrade.run('SELECT sessionid, userid, label FROM nightgateservice_walletsessions'))[0];
     ok('postgres: a wallet session keeps its session id, read through its view',
         viewedSession?.sessionid === oldSessionId && viewedSession?.userid === 'lane-user' && viewedSession?.label === 'kept', JSON.stringify(viewedSession));
-    const secondRun = execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv }).toString();
+    const secondRun = execFileSync(process.execPath, [...NO_ENV_FILE, tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv }).toString();
     ok('postgres: a second run of the tool changes nothing', secondRun.includes('0 column(s) renamed, 0 key(s) moved, 0 column(s) text now, 0 column(s) shorter, 0 position column(s) filled'), secondRun.trim().split('\n').at(-1));
     let secondDeploy = null;
     try { await cds.deploy(csn).to(upgrade); } catch (err) { secondDeploy = err; }

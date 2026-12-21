@@ -39,9 +39,6 @@ const ENV_KEYS = [
     'NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION',
     'NIGHTGATE_ALLOW_MAINNET_SUBMISSION',
     'NIGHTGATE_CLOSE_SESSIONS_ON_RESTART',
-    // Submission endpoints: a developer .env for live runs (or the IDE test
-    // extension propagating it) would otherwise win over the config-based
-    // expectations in these tests; same scrub wallet-sessions.test.ts does.
     'NIGHTGATE_INDEXER_HTTP_URL',
     'NIGHTGATE_INDEXER_WS_URL',
     'NIGHTGATE_PROOF_SERVER_URL',

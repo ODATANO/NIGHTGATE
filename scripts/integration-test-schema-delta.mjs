@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { finish, ok } from './lib/checks.mjs';
+import { NO_ENV_FILE } from './lib/no-env-file.mjs';
 // The built-in driver, the same one the tool uses.
 import { DatabaseSync } from 'node:sqlite';
 
@@ -49,7 +50,7 @@ INSERT INTO midnight_PendingSubmissions (ID, sessionId, actionType, submittedAt,
 `);
 db.close();
 
-const firstRun = execFileSync(process.execPath, [tool, dbPath], { cwd: repoRoot }).toString();
+const firstRun = execFileSync(process.execPath, [...NO_ENV_FILE, tool, dbPath], { cwd: repoRoot }).toString();
 process.stdout.write(firstRun);
 
 const after = new DatabaseSync(dbPath, { readOnly: true });
@@ -135,7 +136,7 @@ after.close();
 
 // ---- A second run changes nothing ------------------------------------------------
 {
-    const secondRun = execFileSync(process.execPath, [tool, dbPath], { cwd: repoRoot }).toString();
+    const secondRun = execFileSync(process.execPath, [...NO_ENV_FILE, tool, dbPath], { cwd: repoRoot }).toString();
     process.stdout.write(secondRun);
     ok('a second run renames no column and rebuilds no table', secondRun.includes('0 columns renamed') && secondRun.includes(', 0 rebuilt,'), secondRun.trim().split('\n').at(-1));
     const again = new DatabaseSync(dbPath, { readOnly: true });

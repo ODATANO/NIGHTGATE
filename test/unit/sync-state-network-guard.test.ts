@@ -29,7 +29,7 @@ function fakeDb(existingRow: any): any {
 }
 
 describe('ensureSyncStateSingleton', () => {
-    // A local .env must not change the configured network.
+    // The setup file names a network, these tests expect none.
     beforeEach(() => { vi.stubEnv('NIGHTGATE_NETWORK', ''); });
 
     it('throws fail-closed when the stored network differs from the configured network', async () => {

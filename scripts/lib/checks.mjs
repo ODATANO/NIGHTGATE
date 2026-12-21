@@ -1,4 +1,6 @@
 // The checks of an integration lane. One lane runs per process, so the count lives in the module.
+import './no-env-file.mjs';
+
 let failures = 0;
 
 /** Prints OK or FAIL for one check, with `detail` when it is given. */

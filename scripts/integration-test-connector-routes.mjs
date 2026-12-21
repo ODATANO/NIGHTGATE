@@ -18,7 +18,6 @@ cds.env.requires ??= {};
 cds.env.requires.nightgate = {
     contracts: { 'attestation-vault': { address: PINNED_ADDRESS } }
 };
-// cds loads .env on first cds.env access, so pin the network after that load.
 process.env.NIGHTGATE_NETWORK = 'undeployed';
 
 // --- Load the REAL compiled route handlers + registry ----------------------

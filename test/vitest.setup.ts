@@ -1,4 +1,6 @@
 /** Runs before every test file. Booted services skip initialize(), so no crawler or wallet worker starts. */
+import '../scripts/lib/no-env-file.mjs';
+
 process.env.SKIP_AUTO_INIT = 'true';
 // The suites run on a test network. The default network is mainnet, where submission is gated off.
 process.env.NIGHTGATE_NETWORK ??= 'preprod';

@@ -88,6 +88,7 @@ describe('agent token reads over HTTP', () => {
     });
 
     it('the grant lets a token call every bound read function, which then answers for itself', async () => {
+        vi.stubEnv('NIGHTGATE_INDEXER_HTTP_URL', 'http://indexer.local/api/v4/graphql');
         // The booted service calls the module's export, so a spy keeps these reads off the network.
         const supplement: typeof import('../../srv/crawler/indexer-supplement') = require('../../srv/crawler/indexer-supplement');
         const noParameters = vi.spyOn(supplement, 'fetchLedgerParameters').mockResolvedValue(null);

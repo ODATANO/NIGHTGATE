@@ -189,7 +189,7 @@ async function runCleanupPass(db: Parameters<typeof startSessionCleanup>[0]): Pr
 
 const createMockRequest = (data: Record<string, unknown>, options: FakeRequestOptions = {}) => fakeRequest(data, { user: { id: TEST_USER_ID }, ...options });
 
-// nightgate-config.ts reads these variables before the mocked cds.env, so a value from the project's .env would win.
+// nightgate-config.ts reads these variables before the mocked cds.env, so a value from the shell would win.
 const NIGHTGATE_ENV_KEYS = [
     'NIGHTGATE_NETWORK',
     'NIGHTGATE_NODE_URL',
