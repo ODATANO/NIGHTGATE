@@ -1,14 +1,13 @@
-/**
- * Hex is stored lowercase without `0x`. A read finds a stored value by either
- * spelling and letter case, an action or function takes its hex parameters the
- * same way, and a value that is not hex is refused. Runs against the booted
- * services and a real in-memory database.
- */
+/** Hex is stored lowercase without `0x`. Reads, actions and functions take either spelling and letter case, and a value that is not
+ *  hex is refused. Runs on the booted services and the in-memory database. */
 import cds from '@sap/cds';
 import { normalizeHexParams } from '../../srv/utils/hex-input';
+import { serviceOperations } from '../../srv/utils/model-parts';
 import { deriveAccountId } from '../../srv/submission/wallet-material-factory';
+import { clearChainTables, seedBlock, seedTransaction } from '../fixtures/chain-rows';
+import { AccountKeys, ContractActions, ContractStates, LearnedTokenTypes, ReorgLog, TransactionIdentifiers, WalletSessions, WalletSyncStates } from '#cds-models/midnight';
 
-const cap = cds.test(__dirname + '/../..') as any;
+const cap = cds.test(__dirname + '/../..');
 
 const API = '/odata/v4/midnight';
 const INDEXER = '/odata/v4/midnight-indexer';
@@ -41,27 +40,19 @@ let txId: string;
 beforeAll(async () => {
     const db = await cds.connect.to('db');
     const { INSERT, DELETE } = cds.ql;
-    for (const entity of ['ContractStates', 'ContractActions', 'TransactionIdentifiers', 'Transactions', 'Blocks', 'ReorgLog', 'LearnedTokenTypes']) {
-        await db.run(DELETE.from(`midnight.${entity}`));
-    }
-    blockId = cds.utils.uuid();
-    txId = cds.utils.uuid();
-    await db.run(INSERT.into('midnight.Blocks').entries({
-        ID: blockId, hash: BLOCK_HASH, height: 7, protocolVersion: 1, timestamp: 1_700_000_000, author: AUTHOR
-    }));
-    await db.run(INSERT.into('midnight.Transactions').entries({
-        ID: txId, blockHeight: 7, indexInBlock: 0, extrinsicHash: TX_HASH, txHash: LEDGER_HASH, protocolVersion: 1,
-        transactionType: 'REGULAR', circuit: '0xAB', contractAddress: CONTRACT, block_ID: blockId
-    }));
-    await db.run(INSERT.into('midnight.TransactionIdentifiers').entries({ txId: IDENTIFIER, transaction_ID: txId }));
-    await db.run(INSERT.into('midnight.ContractActions').entries({
+    await clearChainTables(db);
+    await db.run(DELETE.from(LearnedTokenTypes));
+    blockId = await seedBlock(db, 7, { hash: BLOCK_HASH, author: AUTHOR, stateRoot: null });
+    txId = await seedTransaction(db, blockId, { extrinsicHash: TX_HASH, txHash: LEDGER_HASH, circuit: '0xAB', contractAddress: CONTRACT });
+    await db.run(INSERT.into(TransactionIdentifiers).entries({ txId: IDENTIFIER, transaction_ID: txId }));
+    await db.run(INSERT.into(ContractActions).entries({
         ID: cds.utils.uuid(), blockHeight: 7, indexInBlock: 0, actionIndex: 0, contractAddress: CONTRACT, actionType: 'CALL', transaction_ID: txId
     }));
-    await db.run(INSERT.into('midnight.ContractStates').entries({ contractAddress: CONTRACT, height: 7 }));
-    await db.run(INSERT.into('midnight.ReorgLog').entries({
+    await db.run(INSERT.into(ContractStates).entries({ contractAddress: CONTRACT, height: 7 }));
+    await db.run(INSERT.into(ReorgLog).entries({
         ID: cds.utils.uuid(), detectedAt: new Date().toISOString(), forkHeight: 7, oldTipHash: TIP, newTipHash: BLOCK_HASH
     }));
-    await db.run(INSERT.into('midnight.LearnedTokenTypes').entries({ tokenType: TOKEN_TYPE }));
+    await db.run(INSERT.into(LearnedTokenTypes).entries({ tokenType: TOKEN_TYPE }));
 });
 
 describe('a filter finds a stored hex value in either spelling', () => {
@@ -198,7 +189,7 @@ describe('the hex parameters of an action or function take either spelling', () 
             expect((await post('connectWallet', { viewingKey: sent })).status).toBe(200);
         }
         const db = await cds.connect.to('db');
-        const accounts = (id: string) => db.run(cds.ql.SELECT.from('midnight.AccountKeys').columns('accountId').where({ accountId: id }));
+        const accounts = (id: string) => db.run(cds.ql.SELECT.from(AccountKeys).columns('accountId').where({ accountId: id }));
         expect(await accounts(deriveAccountId(key))).toHaveLength(1);
         expect(await accounts(deriveAccountId(key.toUpperCase()))).toHaveLength(0);
 
@@ -213,10 +204,10 @@ describe('the hex parameters of an action or function take either spelling', () 
         const sent = key.slice(0, 32).toUpperCase() + key.slice(32);
         const db = await cds.connect.to('db');
         const now = new Date().toISOString();
-        await db.run(cds.ql.INSERT.into('midnight.WalletSyncStates').entries({
+        await db.run(cds.ql.INSERT.into(WalletSyncStates).entries({
             accountId: deriveAccountId(sent), sdkVersion: 'wallet-sdk-facade@test', keyScheme: 'dek1', createdAt: now, updatedAt: now
         }));
-        const stored = (id: string) => db.run(cds.ql.SELECT.from('midnight.WalletSyncStates').columns('accountId').where({ accountId: id }));
+        const stored = (id: string) => db.run(cds.ql.SELECT.from(WalletSyncStates).columns('accountId').where({ accountId: id }));
 
         expect((await post('connectWallet', { viewingKey: sent })).status).toBe(200);
         expect(await stored(deriveAccountId(sent))).toHaveLength(0);
@@ -226,9 +217,9 @@ describe('the hex parameters of an action or function take either spelling', () 
     test('a connect is refused while an open session holds the wallet under another spelling', async () => {
         const key = hex('5d');
         const db = await cds.connect.to('db');
-        const { hashViewingKey } = require('../../srv/utils/crypto');
+        const { hashViewingKey }: typeof import('../../srv/utils/crypto') = require('../../srv/utils/crypto');
         const now = new Date().toISOString();
-        await db.run(cds.ql.INSERT.into('midnight.WalletSessions').entries({
+        await db.run(cds.ql.INSERT.into(WalletSessions).entries({
             sessionId: '00000000-0000-4000-8000-0000000005d1', userId: 'someone', viewingKeyHash: hashViewingKey(key.toUpperCase()),
             encryptedViewingKey: 'held', connectedAt: now, expiresAt: now, isActive: true
         }));
@@ -236,7 +227,7 @@ describe('the hex parameters of an action or function take either spelling', () 
         const refused = await post('connectWallet', { viewingKey: key });
         expect(refused.status).toBe(409);
         expect(refused.data.error.code).toBe('ACCOUNT_MOVE_BLOCKED');
-        const sessions = await db.run(cds.ql.SELECT.from('midnight.WalletSessions').columns('sessionId').where({ viewingKeyHash: hashViewingKey(key) }));
+        const sessions = await db.run(cds.ql.SELECT.from(WalletSessions).columns('sessionId').where({ viewingKeyHash: hashViewingKey(key) }));
         expect(sessions).toHaveLength(0);
     });
 
@@ -281,7 +272,7 @@ describe('the hex parameters of an action or function take either spelling', () 
 });
 
 describe('normalizeHexParams', () => {
-    const operation = (name: string) => (cds.services.NightgateService as any).actions[name];
+    const operation = (name: string) => serviceOperations(cds.services.NightgateService)?.[name];
     const UPPER = `0X${hex('ab').toUpperCase()}`;
     const BARE = hex('ab');
 

@@ -24,24 +24,24 @@
         <FunctionImport Name="verifyPredicate" Function="NightgateVerifyService.verifyPredicate"/>
         <FunctionImport Name="verifyDisclosure" Function="NightgateVerifyService.verifyDisclosure"/>
       </EntityContainer>
-      <ComplexType Name="return_NightgateVerifyService_verifyAttestation">
+      <ComplexType Name="AttestationVerification">
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="attested" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="contentRootOk" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="schemaOk" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="bindingRegistered" Type="Edm.Boolean" Nullable="false"/>
-        <Property Name="attesterId" Type="Edm.String" Nullable="false"/>
-        <Property Name="payloadHash" Type="Edm.String" Nullable="false"/>
-        <Property Name="recordKey" Type="Edm.String" Nullable="false"/>
-        <Property Name="documentId" Type="Edm.String" Nullable="false"/>
+        <Property Name="attesterId" Type="Edm.String"/>
+        <Property Name="payloadHash" Type="Edm.String"/>
+        <Property Name="recordKey" Type="Edm.String"/>
+        <Property Name="documentId" Type="Edm.String"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
       </ComplexType>
-      <ComplexType Name="return_NightgateVerifyService_verifyPredicate">
+      <ComplexType Name="PredicateVerification">
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="proven" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
       </ComplexType>
-      <ComplexType Name="return_NightgateVerifyService_verifyDisclosure">
+      <ComplexType Name="DisclosureVerification">
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="granted" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="level" Type="Edm.Int32"/>
@@ -56,7 +56,7 @@
         <Parameter Name="schemaId" Type="Edm.String"/>
         <Parameter Name="contractName" Type="Edm.String"/>
         <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
-        <ReturnType Type="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation"/>
+        <ReturnType Type="NightgateVerifyService.AttestationVerification"/>
       </Function>
       <Function Name="verifyPredicate" IsBound="false" IsComposable="false">
         <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
@@ -73,7 +73,7 @@
         <Parameter Name="k" Type="Edm.Int32"/>
         <Parameter Name="contractName" Type="Edm.String"/>
         <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
-        <ReturnType Type="NightgateVerifyService.return_NightgateVerifyService_verifyPredicate"/>
+        <ReturnType Type="NightgateVerifyService.PredicateVerification"/>
       </Function>
       <Function Name="verifyDisclosure" IsBound="false" IsComposable="false">
         <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
@@ -83,7 +83,7 @@
         <Parameter Name="minLevel" Type="Edm.Int32"/>
         <Parameter Name="contractName" Type="Edm.String"/>
         <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
-        <ReturnType Type="NightgateVerifyService.return_NightgateVerifyService_verifyDisclosure"/>
+        <ReturnType Type="NightgateVerifyService.DisclosureVerification"/>
       </Function>
       <Annotations Target="NightgateVerifyService.verifyAttestation(Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String,Edm.String)/contractAddress">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
@@ -351,16 +351,16 @@
           </Collection>
         </Annotation>
       </Annotations>
-      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/attesterId">
+      <Annotations Target="NightgateVerifyService.AttestationVerification/attesterId">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/payloadHash">
+      <Annotations Target="NightgateVerifyService.AttestationVerification/payloadHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/recordKey">
+      <Annotations Target="NightgateVerifyService.AttestationVerification/recordKey">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateVerifyService.return_NightgateVerifyService_verifyAttestation/documentId">
+      <Annotations Target="NightgateVerifyService.AttestationVerification/documentId">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
     </Schema>

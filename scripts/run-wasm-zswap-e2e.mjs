@@ -1,84 +1,17 @@
-// Mints a shielded test token, then sends it to itself so the zswap circuits prove in-process. Mint needs a proof server.
-// Run: npm run wasm-zswap:e2e against `NIGHTGATE_PROVING_MODE=wasm npm run dev`
+// Mints a shielded test token, then sends it to itself so the zswap circuits prove in-process.
+// Run: npm run wasm-zswap:e2e against `NIGHTGATE_PROVING_MODE=wasm npm run serve:sync`
 // Env: ZSWAP_E2E_CONTRACT, ZSWAP_E2E_SKIP_MINT=1, ZSWAP_E2E_SEND_AMOUNT, ZSWAP_E2E_SYNC_RETRIES, plus the shared LACE_* vars.
 
-import bip39 from 'bip39';
 import { createRequire } from 'node:module';
-import { Agent, setGlobalDispatcher } from 'undici';
+import { fail, step, pretty, sleep, post, pollJob, waitForServer, walletCredentials } from './lib/e2e-client.mjs';
 
 const require = createRequire(import.meta.url);
 const { rawTokenType } = require('@midnight-ntwrk/compact-runtime');
 
-setGlobalDispatcher(new Agent({
-    headersTimeout: 0,
-    bodyTimeout: 0,
-    connectTimeout: 30_000
-}));
-
-const URL_BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const ENDPOINT = `${URL_BASE}/odata/v4/midnight`;
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 const DOMAIN_SEP_STR = 'nightgate:zswap-e2e'; // must match shielded-token.compact pad(32, ...)
 const SEND_AMOUNT = process.env.ZSWAP_E2E_SEND_AMOUNT || '1000000';
 const SYNC_RETRIES = parseInt(process.env.ZSWAP_E2E_SYNC_RETRIES || '20', 10);
-const PREWARM_TIMEOUT_MS = parseInt(process.env.E2E_PREWARM_TIMEOUT_MIN || '240', 10) * 60_000;
-const JOB_POLL_MS = parseInt(process.env.E2E_JOB_POLL_INTERVAL_MS || '5000', 10);
-
-function fail(msg) { console.error(`\nFAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
-function pretty(o) { return JSON.stringify(o, null, 2); }
-
-if (!VK || !/^[0-9a-fA-F]{64}$/.test(VK)) fail('LACE_VIEWING_KEY (64 hex) is required');
-if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
-
-async function post(path, body, timeoutMs = 60 * 60 * 1000) {
-    const r = await fetch(`${ENDPOINT}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
-    });
-    const text = await r.text();
-    let parsed;
-    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
-async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Poll a job to a terminal state. Returns { ok, result | errorCode+errorMessage }. */
-async function pollJob(sessionId, jobId, label, { timeoutMs = PREWARM_TIMEOUT_MS, intervalMs = JOB_POLL_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let lastStatus = null;
-    while (Date.now() < deadline) {
-        const r = await jobStatus(jobId, sessionId);
-        if (r.status !== 200) fail(`getJobStatus(${jobId}) → HTTP ${r.status}: ${pretty(r.body)}`);
-        const { status, result, errorCode, errorMessage } = r.body;
-        if (status !== lastStatus) {
-            process.stdout.write(`\n     [${label}] ${jobId.slice(0, 8)} status=${status}`);
-            lastStatus = status;
-        } else {
-            process.stdout.write('.');
-        }
-        if (status === 'succeeded') {
-            process.stdout.write('\n');
-            return { ok: true, result: result ?? {} };
-        }
-        if (status === 'failed') {
-            process.stdout.write('\n');
-            return { ok: false, errorCode, errorMessage };
-        }
-        await new Promise(r => setTimeout(r, intervalMs));
-    }
-    fail(`[${label}] job ${jobId} did not finish within ${timeoutMs / 1000}s`);
-}
 
 function domainSepBytes() {
     const ds = new Uint8Array(32);
@@ -87,17 +20,7 @@ function domainSepBytes() {
 }
 
 (async () => {
-    step('Waiting for NIGHTGATE to be reachable');
-    {
-        const deadline = Date.now() + 30_000;
-        let up = false;
-        while (Date.now() < deadline && !up) {
-            try { up = (await fetch(`${URL_BASE}/odata/v4/midnight-indexer/getHealth()`)).ok; } catch { /* retry */ }
-            if (!up) await new Promise(r => setTimeout(r, 1000));
-        }
-        if (!up) fail(`Server at ${URL_BASE} did not respond within 30s`);
-        console.log('OK   server up');
-    }
+    await waitForServer();
 
     step('1. connectWallet + connectWalletForSigning (prewarm)');
     let r = await post('/connectWallet', { viewingKey: VK });
@@ -108,10 +31,7 @@ function domainSepBytes() {
 
     r = await post('/connectWalletForSigning', { sessionId, mnemonic: MNEMONIC });
     if (r.status !== 200 && r.status !== 201) fail(`connectWalletForSigning → HTTP ${r.status}: ${pretty(r.body)}`);
-    if (r.body?.jobId) {
-        const pw = await pollJob(sessionId, r.body.jobId, 'prewarm');
-        if (!pw.ok) fail(`prewarm failed: ${pw.errorCode}: ${pw.errorMessage}`);
-    }
+    if (r.body?.jobId) await pollJob(sessionId, r.body.jobId, 'prewarm');
     console.log('OK   prewarm done');
 
     step('2. deriveWalletInfo → own shielded address');
@@ -130,9 +50,8 @@ function domainSepBytes() {
         r = await post('/deployContract', { contractName: 'shielded-token', sessionId, initialPrivateState: {} });
         if (r.status >= 400) fail(`deployContract → HTTP ${r.status}: ${pretty(r.body)}`);
         const dep = await pollJob(sessionId, r.body.jobId, 'deploy');
-        if (!dep.ok) fail(`deploy failed: ${dep.errorCode}: ${dep.errorMessage}`);
-        contractAddress = dep.result?.contractAddress;
-        if (!contractAddress) fail(`no contractAddress: ${pretty(dep.result)}`);
+        contractAddress = dep.contractAddress;
+        if (!contractAddress) fail(`no contractAddress: ${pretty(dep)}`);
         console.log(`OK   deployed in ${((Date.now() - tDeploy) / 1000).toFixed(1)}s: ${contractAddress}`);
     }
 
@@ -153,8 +72,7 @@ function domainSepBytes() {
         });
         if (r.status >= 400) fail(`submitContractCall(mint) → HTTP ${r.status}: ${pretty(r.body)}`);
         const mint = await pollJob(sessionId, r.body.jobId, 'mint');
-        if (!mint.ok) fail(`mint failed: ${mint.errorCode}: ${mint.errorMessage}`);
-        console.log(`OK   minted in ${((Date.now() - tMint) / 1000).toFixed(1)}s: txHash=${mint.result?.txHash}`);
+        console.log(`OK   minted in ${((Date.now() - tMint) / 1000).toFixed(1)}s: txHash=${mint.txHash}`);
     }
 
     step(`5. Shielded SELF-transfer of ${SEND_AMOUNT} token atoms (zswap proves in-process)`);
@@ -171,15 +89,17 @@ function domainSepBytes() {
             tokenType
         });
         if (r.status >= 400) fail(`sendToken → HTTP ${r.status}: ${pretty(r.body)}`);
-        const send = await pollJob(sessionId, r.body.jobId, `send#${attempt}`);
+        const send = await pollJob(sessionId, r.body.jobId, `send#${attempt}`, { expect: 'any' });
         if (send.ok) {
             sendResult = send.result;
             sendSecs = ((Date.now() - tSend) / 1000).toFixed(1);
             break;
         }
+        // The transfer may be on its way, so a second send could pay twice.
+        if (send.status !== 'failed') fail(`send job ${send.status}: ${send.errorCode}: ${send.errorMessage}`);
         console.log(`     attempt ${attempt}/${SYNC_RETRIES} failed (${send.errorCode}: ${String(send.errorMessage).slice(0, 100)});`);
         console.log('     minted coin probably not synced yet, retrying in 30s...');
-        await new Promise(r => setTimeout(r, 30_000));
+        await sleep(30_000);
     }
     if (!sendResult?.txId) fail(`shielded self-transfer did not succeed within ${SYNC_RETRIES} attempts`);
 

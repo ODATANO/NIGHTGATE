@@ -1,8 +1,4 @@
-/**
- * What a handler does around a job start: the value budget of a request that
- * only repeated an earlier one goes back, and rows written ahead of a job are
- * removed when no job starts.
- */
+/** A request that only repeated an earlier one gets its value budget back. */
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 const grants = vi.hoisted(() => ({
@@ -12,11 +8,16 @@ const grants = vi.hoisted(() => ({
 }));
 vi.mock('../../srv/sessions/agent-grants', () => grants);
 
-import { runSubmission, startJobWithRows, takeValueBudget } from '../../srv/submission/actions/common';
+import { runSubmission, takeValueBudget } from '../../srv/submission/actions/common';
+import { fakeRequest, requestGrant } from '../fixtures/fake-request';
 
 const TYPE = 'AB'.repeat(32);
 const db = { run: vi.fn() };
-const request = (grant: boolean) => ({ agentGrant: grant ? { ID: 'grant-1' } : undefined, reject: vi.fn() }) as any;
+const request = (grant: boolean) => {
+    const req = fakeRequest();
+    if (grant) req.agentGrant = requestGrant({ ID: 'grant-1' });
+    return req;
+};
 
 describe('the value budget of a repeated request', () => {
     beforeEach(() => {
@@ -54,30 +55,5 @@ describe('the value budget of a repeated request', () => {
         grants.refundValueBudget.mockRejectedValueOnce(new Error('database is locked'));
         await expect(runSubmission(req, async () => ({ jobId: 'j3', deduplicated: true }))).resolves.toMatchObject({ jobId: 'j3' });
         expect(req.reject).not.toHaveBeenCalled();
-    });
-});
-
-describe('rows written ahead of a job', () => {
-    const rowsDb = (dropFails: boolean) => ({
-        run: vi.fn(async (q: any): Promise<any> => { if (q?.DELETE && dropFails) throw new Error('database is locked'); })
-    });
-
-    it('a failed cleanup does not replace the reason no job started', async () => {
-        const store = rowsDb(true);
-        const reason = new Error('idempotency key was used with a different payload');
-        await expect(startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} } as any, async () => { throw reason; })).rejects.toBe(reason);
-        expect(store.run).toHaveBeenCalledTimes(2);
-    });
-
-    it('a failed cleanup does not fail a repeated request', async () => {
-        const store = rowsDb(true);
-        const earlier = { jobId: 'j1', status: 'pending', deduplicated: true };
-        await expect(startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} } as any, async () => earlier as any)).resolves.toBe(earlier);
-    });
-
-    it('a started job keeps its rows', async () => {
-        const store = rowsDb(false);
-        await startJobWithRows(store as any, 'midnight.Documents' as any, ['d1'], { INSERT: {} } as any, async () => ({ jobId: 'j2', status: 'pending' }) as any);
-        expect(store.run).toHaveBeenCalledTimes(1);
     });
 });

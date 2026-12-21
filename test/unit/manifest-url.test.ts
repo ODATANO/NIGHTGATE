@@ -1,7 +1,6 @@
 // The server emits relative /zk-config URLs unless a public base is
 // configured; the browser bundle resolves them against the manifest's URL.
 import { describe, it, expect } from 'vitest';
-// @ts-expect-error plain ESM without a declaration next to it
 import { resolveManifestUrl } from '../../src/browser/providers.mjs';
 
 describe('resolveManifestUrl', () => {

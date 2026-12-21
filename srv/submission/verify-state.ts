@@ -1,12 +1,10 @@
 // Verify functions that read the live contract state from the public indexer.
 // They never look at the caller, because they are also served anonymously.
-// SPDX-License-Identifier: Apache-2.0
 
 import cds, { type ActionRequest } from '@sap/cds';
 import { verifyAttestation, verifyDisclosure, verifyPredicate } from '#cds-models/NightgateService';
 import type { PredicateAttestation } from '#cds-models/midnight';
-import { resolveContract, ContractNotRegisteredError, getContractRegistration, slotWidthOf } from './contract-registry';
-import { CoercionError } from './arg-coercion';
+import { resolveContract, getContractRegistration, slotWidthOf, type ResolvedContract } from './contract-registry';
 import type { readAttestationStateForContract } from './attestation-state';
 import type { readPredicateStateForContract } from './predicate-state';
 import type { readDisclosureLevelForContract } from './disclosure-grants';
@@ -18,11 +16,11 @@ import {
     resolveNightgateRuntimeConfig,
     type NightgateNetwork,
     VALID_NIGHTGATE_NETWORKS,
+    isNightgateNetwork,
     resolveOverrideIndexerEndpoints,
     getNightgateConfig
 } from '../utils/nightgate-config';
 import { errorMessage, isNightgateError } from '../utils/errors';
-
 
 export const DEFAULT_ATTESTATION_VAULT_REF = 'attestation-vault';
 
@@ -41,7 +39,7 @@ export function vaultDims(compiledRef: string | null | undefined): { width: numb
 export const UINT64_MAX = (1n << 64n) - 1n;
 
 /** What is wrong with the form of an integer from a request, or null. JSON rounds a number above 2^53 before any handler sees it, so only text carries such a value. */
-export function integerFormProblem(raw: unknown, name: string): string | null {
+function integerFormProblem(raw: unknown, name: string): string | null {
     if (typeof raw === 'number' && Number.isInteger(raw) && !Number.isSafeInteger(raw)) {
         return `${name} is above 2^53 as a JSON number, which is rounded on the way; send it as a decimal string`;
     }
@@ -49,11 +47,32 @@ export function integerFormProblem(raw: unknown, name: string): string | null {
     return null;
 }
 
+/** A non-negative integer argument up to `max`: the value, or what is wrong with it. */
+export function readUnsignedArg(raw: unknown, name: string, max: bigint, exceeds: string): bigint | string {
+    if (raw === undefined || raw === null || raw === '') return `${name} is required`;
+    const form = integerFormProblem(raw, name);
+    if (form) return form;
+    let n: bigint;
+    try { n = BigInt(raw as string | number | bigint); } catch { return `${name} must be an integer (decimal string)`; }
+    if (n < 0n) return `${name} must be a non-negative integer`;
+    if (n > max) return `${name} ${exceeds}`;
+    return n;
+}
+
+export const VALUE_EXCEEDS = 'exceeds Uint<64>';
+
 export type PredicateKind = 'numeric' | 'equality' | 'membership' | 'integrity' | 'diff';
 export type ClaimPredicate = NonNullable<PredicateAttestation['predicate']>;
 
-/** The single parser for predicate names, so an unknown name never yields a wrong claim. `opCode` is set for numeric predicates only. */
-export function parsePredicate(literal: unknown): { predicate: ClaimPredicate; kind: PredicateKind; opCode: number | null } | null {
+type ParsedAs<P extends ClaimPredicate, K extends PredicateKind, Op extends 0 | 1 | null> = { predicate: P; kind: K; opCode: Op };
+/** A predicate name with its kind. Only a numeric predicate has an operator code. */
+export type ParsedPredicate =
+    | ParsedAs<'lessOrEqual', 'numeric', 0> | ParsedAs<'greaterOrEqual', 'numeric', 1>
+    | ParsedAs<'bytesEquality', 'equality', null> | ParsedAs<'setMembership', 'membership', null>
+    | ParsedAs<'documentIntegrity', 'integrity', null> | ParsedAs<'documentDiff', 'diff', null>;
+
+/** The single parser for predicate names, so an unknown name never yields a wrong claim. */
+export function parsePredicate(literal: unknown): ParsedPredicate | null {
     if (literal === 'lessOrEqual') return { predicate: literal, kind: 'numeric', opCode: 0 };
     if (literal === 'greaterOrEqual') return { predicate: literal, kind: 'numeric', opCode: 1 };
     if (literal === 'bytesEquality') return { predicate: literal, kind: 'equality', opCode: null };
@@ -112,11 +131,11 @@ export function parseVerifyNetworkOverride(
     req: ActionRequest<unknown, unknown>
 ): { ok: boolean; network?: NightgateNetwork } {
     if (!raw) return { ok: true };
-    if (!(VALID_NIGHTGATE_NETWORKS as readonly string[]).includes(raw)) {
+    if (!isNightgateNetwork(raw)) {
         req.reject(400, `network must be one of: ${VALID_NIGHTGATE_NETWORKS.join(', ')}`);
         return { ok: false };
     }
-    return { ok: true, network: raw as NightgateNetwork };
+    return { ok: true, network: raw };
 }
 
 export interface VerifyStateDeps {
@@ -130,12 +149,11 @@ export interface VerifyStateDeps {
 
 const VERIFY_RETRY_AFTER_S = 10;
 
-async function runVerify<T>(req: ActionRequest<unknown, unknown>, op: () => Promise<T>): Promise<T> {
+/** Runs a read of contract state. A failed read reaches the caller as its error, with `Retry-After` when a retry helps. */
+export async function runVerify<T>(req: ActionRequest<unknown, unknown>, op: () => Promise<T>): Promise<T> {
     try {
         return await op();
     } catch (err) {
-        if (err instanceof CoercionError) return req.reject(400, err.message);
-        if (err instanceof ContractNotRegisteredError) return req.reject(404, err.message);
         if (isNightgateError(err)) {
             if (err.retryable) req.http?.res?.set?.('Retry-After', String(VERIFY_RETRY_AFTER_S));
             // CAP hides 5xx messages in production. This one says whether a retry helps, so it stays.
@@ -154,39 +172,49 @@ export function registerVerifyStateHandlers(srv: cds.ApplicationService, deps: V
     const disclosureLevelReader = deps.disclosureLevelReader ?? readDisclosureLevelInWorker;
     const gate = deps.gate ?? ((req: ActionRequest<unknown, unknown>) => checkRateClass('verify', 'verify', req));
 
+    /** Where a reader finds the contract: its artifact, the indexer of the asked network and that indexer's newest block. */
+    type StateSource = Pick<ResolvedContract, 'artifactPath' | 'artifactDigest'> & { contractProvidersConfig: ContractProvidersConfig; tipHeight: number };
+
+    /** Runs `read` on the contract state at the indexer's newest block. Without an indexer for the network the answer is `negative`. */
+    async function readState<N, T>(
+        req: ActionRequest<unknown, unknown>,
+        data: { contractName?: string | null; network?: string | null },
+        negative: N,
+        read: (source: StateSource) => Promise<T>
+    ): Promise<N | T | undefined> {
+        const netParsed = parseVerifyNetworkOverride(data.network, req);
+        if (!netParsed.ok) return;
+        if (!liveProviderConfigured(netParsed.network)) return negative;
+        return runVerify(req, async () => {
+            const resolved = await contractResolver(vaultRef(data.contractName));
+            const contractProvidersConfig = contractProvidersConfigForNetwork(resolved.zkConfigPath, netParsed.network);
+            const tipHeight = await indexerTipHeight(contractProvidersConfig.indexerHttpUrl);
+            return read({ artifactPath: resolved.artifactPath, artifactDigest: resolved.artifactDigest, contractProvidersConfig, tipHeight });
+        });
+    }
+
     srv.on(verifyAttestation, async (req) => {
         if (!(await gate(req))) return;
         const data = req.data;
 
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
+        const contractAddress = data.contractAddress;
+        if (!contractAddress) return req.reject(400, 'contractAddress is required');
         // With a documentId, a given payloadHash or attesterId must match the document's attestation.
         if (!data.documentId && !(data.attesterId && data.payloadHash)) {
             return req.reject(400, 'attesterId and payloadHash (the record), or documentId (a bound document id), are required');
         }
-        const netParsed = parseVerifyNetworkOverride(data.network, req);
-        if (!netParsed.ok) return;
+        const NEGATIVE = { verified: false, attested: false, contentRootOk: false, schemaOk: false, bindingRegistered: false, attesterId: null, payloadHash: null, recordKey: null, documentId: null, blockHeight: null };
 
-        const compiledRef = vaultRef(data.contractName);
-
-        const NEGATIVE = { verified: false, attested: false, contentRootOk: false, schemaOk: false, bindingRegistered: false, attesterId: '', payloadHash: '', recordKey: '', documentId: '', blockHeight: null };
-
-        if (!liveProviderConfigured(netParsed.network)) return NEGATIVE;
-
-        return runVerify(req, async () => {
-            const resolved = await contractResolver(compiledRef);
-            const contractProvidersConfig = contractProvidersConfigForNetwork(resolved.zkConfigPath, netParsed.network);
-            const blockHeight = await indexerTipHeight(contractProvidersConfig.indexerHttpUrl);
+        return readState(req, data, NEGATIVE, async (source) => {
+            const blockHeight = source.tipHeight;
             const state = await attestationStateReader({
-                contractAddress: data.contractAddress!,
+                contractAddress,
                 attesterId: data.attesterId ? data.attesterId.toLowerCase() : undefined,
                 payloadHash: data.payloadHash ? data.payloadHash.toLowerCase() : undefined,
                 documentId: data.documentId ? data.documentId.toLowerCase() : undefined,
                 contentRoot: data.contentRoot ?? undefined,
                 schemaId: data.schemaId ?? undefined,
-                artifactPath: resolved.artifactPath,
-                artifactDigest: resolved.artifactDigest,
-                contractProvidersConfig,
-                tipHeight: blockHeight
+                ...source
             });
 
             if (!state) return { ...NEGATIVE, blockHeight };
@@ -213,9 +241,10 @@ export function registerVerifyStateHandlers(srv: cds.ApplicationService, deps: V
         if (!(await gate(req))) return;
         const data = req.data;
 
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
-        if (!data.attesterId) return req.reject(400, 'attesterId is required (the attester whose record carries the claim)');
-        if (!data.payloadHash) return req.reject(400, 'payloadHash is required');
+        const { contractAddress, attesterId, payloadHash } = data;
+        if (!contractAddress) return req.reject(400, 'contractAddress is required');
+        if (!attesterId) return req.reject(400, 'attesterId is required (the attester whose record carries the claim)');
+        if (!payloadHash) return req.reject(400, 'payloadHash is required');
 
         const parsed = parsePredicate(data.predicate);
         if (!parsed) return req.reject(400, "predicate must be 'lessOrEqual', 'greaterOrEqual', 'bytesEquality', 'setMembership', 'documentIntegrity' or 'documentDiff'");
@@ -251,13 +280,10 @@ export function registerVerifyStateHandlers(srv: cds.ApplicationService, deps: V
             }
         } else if (parsed.kind === 'numeric') {
             if (!data.fieldKey) return req.reject(400, `fieldKey is required for predicate '${data.predicate}'`);
-            if (data.threshold === undefined || data.threshold === null) return req.reject(400, 'threshold is required');
-            const form = integerFormProblem(data.threshold, 'threshold');
-            if (form) return req.reject(400, form);
-            try { thresholdBig = BigInt(data.threshold); } catch { return req.reject(400, 'threshold must be an integer'); }
-            if (thresholdBig < 0n) return req.reject(400, 'threshold must be a non-negative integer');
-            if (thresholdBig > UINT64_MAX) return req.reject(400, 'threshold exceeds Uint<64>');
-            op = parsed.opCode!;
+            const threshold = readUnsignedArg(data.threshold, 'threshold', UINT64_MAX, VALUE_EXCEEDS);
+            if (typeof threshold === 'string') return req.reject(400, threshold);
+            thresholdBig = threshold;
+            op = parsed.opCode;
         } else if (parsed.kind === 'equality') {
             if (!data.fieldKey) return req.reject(400, "fieldKey is required for predicate 'bytesEquality'");
             if (!data.expectedDigest) {
@@ -272,23 +298,13 @@ export function registerVerifyStateHandlers(srv: cds.ApplicationService, deps: V
             setRoot = data.setRoot.toLowerCase();
         }
 
-        const netParsed = parseVerifyNetworkOverride(data.network, req);
-        if (!netParsed.ok) return;
-
-        const compiledRef = vaultRef(data.contractName);
-
         const NEGATIVE = { verified: false, proven: false, blockHeight: null };
 
-        if (!liveProviderConfigured(netParsed.network)) return NEGATIVE;
-
-        return runVerify(req, async () => {
-            const resolved = await contractResolver(compiledRef);
-            const contractProvidersConfig = contractProvidersConfigForNetwork(resolved.zkConfigPath, netParsed.network);
-            const blockHeight = await indexerTipHeight(contractProvidersConfig.indexerHttpUrl);
+        return readState(req, data, NEGATIVE, async (source) => {
             const proven = await predicateStateReader({
-                contractAddress: data.contractAddress!,
-                attesterId: data.attesterId!.toLowerCase(),
-                payloadHash: data.payloadHash!.toLowerCase(),
+                contractAddress,
+                attesterId: attesterId.toLowerCase(),
+                payloadHash: payloadHash.toLowerCase(),
                 attesterIdB: data.attesterIdB ? data.attesterIdB.toLowerCase() : undefined,
                 fieldKey: data.fieldKey ? data.fieldKey.toLowerCase() : undefined,
                 threshold: thresholdBig,
@@ -298,14 +314,11 @@ export function registerVerifyStateHandlers(srv: cds.ApplicationService, deps: V
                 payloadHashB,
                 allowedMask,
                 k,
-                slotWidth: vaultDims(compiledRef).width,
-                artifactPath: resolved.artifactPath,
-                artifactDigest: resolved.artifactDigest,
-                contractProvidersConfig,
-                tipHeight: blockHeight
+                slotWidth: vaultDims(data.contractName).width,
+                ...source
             });
 
-            return { verified: proven === true, proven: proven === true, blockHeight };
+            return { verified: proven === true, proven: proven === true, blockHeight: source.tipHeight };
         });
     });
 
@@ -313,34 +326,24 @@ export function registerVerifyStateHandlers(srv: cds.ApplicationService, deps: V
         if (!(await gate(req))) return;
         const data = req.data;
 
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
-        if (!data.attesterId) return req.reject(400, 'attesterId is required (the attester whose record carries the grant)');
-        if (!data.payloadHash) return req.reject(400, 'payloadHash is required');
-        if (!data.grantee) return req.reject(400, 'grantee is required');
+        const { contractAddress, attesterId, payloadHash, grantee } = data;
+        if (!contractAddress) return req.reject(400, 'contractAddress is required');
+        if (!attesterId) return req.reject(400, 'attesterId is required (the attester whose record carries the grant)');
+        if (!payloadHash) return req.reject(400, 'payloadHash is required');
+        if (!grantee) return req.reject(400, 'grantee is required');
 
-        const netParsed = parseVerifyNetworkOverride(data.network, req);
-        if (!netParsed.ok) return;
-
-        const compiledRef = vaultRef(data.contractName);
         const minLevel = data.minLevel ?? 0;
 
         const NEGATIVE = { verified: false, granted: false, level: null, blockHeight: null };
 
-        if (!liveProviderConfigured(netParsed.network)) return NEGATIVE;
-
-        return runVerify(req, async () => {
-            const resolved = await contractResolver(compiledRef);
-            const contractProvidersConfig = contractProvidersConfigForNetwork(resolved.zkConfigPath, netParsed.network);
-            const blockHeight = await indexerTipHeight(contractProvidersConfig.indexerHttpUrl);
+        return readState(req, data, NEGATIVE, async (source) => {
+            const blockHeight = source.tipHeight;
             const level = await disclosureLevelReader({
-                contractAddress: data.contractAddress!,
-                attesterId: data.attesterId!.toLowerCase(),
-                payloadHash: data.payloadHash!.toLowerCase(),
-                grantee: data.grantee!.toLowerCase(),
-                artifactPath: resolved.artifactPath,
-                artifactDigest: resolved.artifactDigest,
-                contractProvidersConfig,
-                tipHeight: blockHeight
+                contractAddress,
+                attesterId: attesterId.toLowerCase(),
+                payloadHash: payloadHash.toLowerCase(),
+                grantee: grantee.toLowerCase(),
+                ...source
             });
 
             if (level === null) return { ...NEGATIVE, blockHeight };

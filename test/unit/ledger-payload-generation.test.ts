@@ -1,8 +1,5 @@
-/**
- * Tests for the ledger generation `decodeLedgerPayload` picks: a block's runtime
- * version names the ledger that wrote its transactions. Both ledgers are fakes,
- * so no wasm loads here.
- */
+/** The ledger generation `decodeLedgerPayload` picks: a block's runtime version names the ledger that wrote its transactions.
+ *  Both ledgers are fakes, so no wasm loads. */
 
 const ledger9 = vi.hoisted(() => ({ Transaction: { deserialize: vi.fn(() => ({ identifiers: () => ['nine'] })) } }));
 const ledger8 = vi.hoisted(() => ({ Transaction: { deserialize: vi.fn(() => ({ identifiers: () => ['eight'] })) } }));

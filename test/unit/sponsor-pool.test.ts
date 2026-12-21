@@ -1,15 +1,13 @@
-/**
- * Sponsor pool leases (`srv/submission/sponsor-pool.ts`): one in-flight dust
- * spend per wallet, rotation over the pool, cooldown after failures.
- */
+/** srv/submission/sponsor-pool.ts: one dust spend in flight per wallet, rotation over the pool, a cooldown after failures. */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
     pickFreeSponsor, acquireSponsor, releaseSponsor, benchSponsor,
     isRetryableSponsorFailure, __resetSponsorPoolForTests, PLATFORM_POOL_SENTINEL,
     sponsorCandidatesNonExclusive, isPreInclusionReject, isCallNotAppliedFailure, decideSponsorFailure
 } from '../../srv/submission/sponsor-pool';
 import { WorkerSubmitError } from '../../srv/midnight/wallet-worker-protocol';
+import { codedSubmitError } from '../fixtures/worker-errors';
 import { NightgateError } from '../../srv/utils/errors';
 
 const isDustRace = (msg: string) => decideSponsorFailure(new Error(msg)).decision === 'dust-rebuild';
@@ -38,13 +36,22 @@ describe('sponsor pool', () => {
         expect(await acquireSponsor(POOL, 0)).toBe(second);
     });
 
-    it('waits for a lease to free up, bounded', async () => {
-        for (const id of POOL) { await acquireSponsor([id], 0); }
-        const t0 = Date.now();
-        setTimeout(() => releaseSponsor('sp-b'), 600);
-        const got = await acquireSponsor(POOL, 5_000);
-        expect(got).toBe('sp-b');
-        expect(Date.now() - t0).toBeGreaterThanOrEqual(500);
+    it('waits for a lease to free up, and refuses once the wait is over', async () => {
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
+        try {
+            for (const id of POOL) { await acquireSponsor([id], 0); }
+            const acquiring = acquireSponsor(POOL, 5_000);
+            await vi.advanceTimersByTimeAsync(1_000);
+            releaseSponsor('sp-b');
+            await vi.advanceTimersByTimeAsync(500);
+            expect(await acquiring).toBe('sp-b');
+
+            const refused = acquireSponsor(POOL, 2_000).catch((e: Error) => e);
+            await vi.advanceTimersByTimeAsync(2_000);
+            expect(await refused).toMatchObject({ message: expect.stringMatching(/busy or cooling down/) });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('leases a sponsor at the sync gate before one that lags, LRU within each group', async () => {
@@ -71,6 +78,31 @@ describe('sponsor pool', () => {
         expect(pickFreeSponsor(['sp-a'], Date.now() + 61_000)).toBe('sp-a');
     });
 
+    it('the sentinel is a RESERVED UUID (every carrying surface is Edm.Guid)', () => {
+        expect(PLATFORM_POOL_SENTINEL).toBe('00000000-0000-0000-0000-706f6f6c0000');
+        expect(PLATFORM_POOL_SENTINEL).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    });
+});
+
+describe('non-exclusive candidates (unbound path)', () => {
+    it('excludes benched sponsors for the cooldown instead of merely sorting them last', () => {
+        benchSponsor('sp-a', 60_000);
+        expect(sponsorCandidatesNonExclusive(['sp-a', 'sp-b', 'sp-c'])).toEqual(['sp-b', 'sp-c']);
+        // a single-member pool whose only sponsor is benched yields NO candidate
+        expect(sponsorCandidatesNonExclusive(['sp-a'])).toEqual([]);
+        // once the cooldown is over it is back
+        expect(sponsorCandidatesNonExclusive(['sp-a'], Date.now() + 61_000)).toEqual(['sp-a']);
+    });
+
+    it('orders sponsors at the sync gate first, keeps lagging ones as later candidates, never un-benches', async () => {
+        const atGate = (id: string) => id === 'sp-c';
+        expect(sponsorCandidatesNonExclusive(['sp-a', 'sp-b', 'sp-c'], Date.now(), atGate)).toEqual(['sp-c', 'sp-a', 'sp-b']);
+        benchSponsor('sp-c', 60_000);
+        expect(sponsorCandidatesNonExclusive(['sp-a', 'sp-b', 'sp-c'], Date.now(), atGate)).toEqual(['sp-a', 'sp-b']);
+    });
+});
+
+describe('submit outcome classification', () => {
     it('classifies sponsor-state failures as retryable, caller failures as not', () => {
         for (const err of sponsorHealthFailures()) expect(isRetryableSponsorFailure(err), err.message).toBe(true);
         expect(isRetryableSponsorFailure(new Error('1010: Invalid Transaction: Custom error: 170'))).toBe(true);
@@ -119,40 +151,13 @@ describe('sponsor pool', () => {
         expect(isDustRace('circuit \'x\' is not sponsorable')).toBe(false);
     });
 
-    it('the sentinel is a RESERVED UUID (every carrying surface is Edm.Guid)', () => {
-        expect(PLATFORM_POOL_SENTINEL).toBe('00000000-0000-0000-0000-706f6f6c0000');
-        expect(PLATFORM_POOL_SENTINEL).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    });
-});
-
-describe('non-exclusive candidates (unbound path)', () => {
-    beforeEach(() => __resetSponsorPoolForTests());
-
-    it('EXCLUDES benched sponsors for the cooldown instead of merely sorting them last', () => {
-        benchSponsor('sp-a', 60_000);
-        expect(sponsorCandidatesNonExclusive(['sp-a', 'sp-b', 'sp-c'])).toEqual(['sp-b', 'sp-c']);
-        // a single-member pool whose only sponsor is benched yields NO candidate
-        expect(sponsorCandidatesNonExclusive(['sp-a'])).toEqual([]);
-        // once the cooldown is over it is back
-        expect(sponsorCandidatesNonExclusive(['sp-a'], Date.now() + 61_000)).toEqual(['sp-a']);
-    });
-
-    it('orders sponsors at the sync gate first, keeps lagging ones as later candidates, never un-benches', async () => {
-        const atGate = (id: string) => id === 'sp-c';
-        expect(sponsorCandidatesNonExclusive(['sp-a', 'sp-b', 'sp-c'], Date.now(), atGate)).toEqual(['sp-c', 'sp-a', 'sp-b']);
-        benchSponsor('sp-c', 60_000);
-        expect(sponsorCandidatesNonExclusive(['sp-a', 'sp-b', 'sp-c'], Date.now(), atGate)).toEqual(['sp-a', 'sp-b']);
-    });
-
     it('a bare pool Invalid is generic; coded rejects and our own markers are not', () => {
         expect(isGenericInvalid('Transaction submission error <- SubmissionError: Transaction submission failed <- TransactionInvalidError: Transaction is invalid and was rejected by the node')).toBe(true);
         expect(isGenericInvalid('1010: Invalid Transaction: Custom error: 196')).toBe(false);
         expect(isGenericInvalid('sponsored transaction 00ab is in block 1 but its contract call did NOT apply (ledger result PARTIAL_SUCCESS, failed segment 1); ...')).toBe(false);
         expect(isGenericInvalid('submit watch timed out after 60000ms without a Finalized status')).toBe(false);
     });
-});
 
-describe('submit outcome classification', () => {
     it('pre-inclusion rejects are rebuildable and clear the hash; not-applied is rebuildable but on-chain; a watch timeout is ambiguous', () => {
         const rejects = [
             '1010: Invalid Transaction: Custom error: 196',
@@ -177,24 +182,21 @@ describe('submit outcome classification', () => {
 });
 
 describe('decideSponsorFailure (one table for both sponsoring channels)', () => {
-    const coded = (code: any, extra: Record<string, unknown> = {}, message = 'm') =>
-        new WorkerSubmitError({ name: 'Error', message, code, retryable: false, ...extra } as any);
 
     it('branches on the carried code, never on the text', () => {
         // The text would match the sponsor-health regex; the code says policy.
-        expect(decideSponsorFailure(coded('policy', {}, 'wallet not genuinely synced within 180000ms'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
-        expect(decideSponsorFailure(coded('ambiguous'))).toEqual({ decision: 'ambiguous', generic: false, preInclusion: false });
-        expect(decideSponsorFailure(coded('landed-not-applied'))).toEqual({ decision: 'landed-not-applied', generic: false, preInclusion: false });
-        expect(decideSponsorFailure(coded('dust-race', { ledgerCode: '1010/170', retryable: true }))).toEqual({ decision: 'dust-rebuild', generic: false, preInclusion: true });
-        expect(decideSponsorFailure(coded('dust-race', { ledgerCode: 'pool-invalid', retryable: true }))).toEqual({ decision: 'dust-rebuild', generic: true, preInclusion: true });
-        expect(decideSponsorFailure(coded('pre-mempool-reject', { ledgerCode: '1010/188' }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
-        expect(decideSponsorFailure(coded('transport', { retryable: true }))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
-        expect(decideSponsorFailure(coded('transport', { ledgerCode: 'closing-socket', retryable: true }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
-        expect(decideSponsorFailure(coded('causality'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
+        expect(decideSponsorFailure(codedSubmitError('policy', {}, 'wallet not genuinely synced within 180000ms'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
+        expect(decideSponsorFailure(codedSubmitError('ambiguous'))).toEqual({ decision: 'ambiguous', generic: false, preInclusion: false });
+        expect(decideSponsorFailure(codedSubmitError('landed-not-applied'))).toEqual({ decision: 'landed-not-applied', generic: false, preInclusion: false });
+        expect(decideSponsorFailure(codedSubmitError('dust-race', { ledgerCode: '1010/170' }))).toEqual({ decision: 'dust-rebuild', generic: false, preInclusion: true });
+        expect(decideSponsorFailure(codedSubmitError('dust-race', { ledgerCode: 'pool-invalid' }))).toEqual({ decision: 'dust-rebuild', generic: true, preInclusion: true });
+        expect(decideSponsorFailure(codedSubmitError('pre-mempool-reject', { ledgerCode: '1010/188' }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
+        expect(decideSponsorFailure(codedSubmitError('transport'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
+        expect(decideSponsorFailure(codedSubmitError('transport', { ledgerCode: 'closing-socket' }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
+        expect(decideSponsorFailure(codedSubmitError('causality'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
     });
 
-    it('a dust race rebuilds on the SAME sponsor; it never benches it', () => {
-        // Matches both the dust-race and the sponsor-health patterns.
+    it('a dust race is decided as a rebuild, though it is also a retryable sponsor failure', () => {
         const race = new Error('Transaction submission error <- 1010: Invalid Transaction: Custom error: 170');
         expect(isRetryableSponsorFailure(race)).toBe(true);
         expect(decideSponsorFailure(race).decision).toBe('dust-rebuild');
@@ -212,7 +214,7 @@ describe('decideSponsorFailure (one table for both sponsoring channels)', () => 
 describe('coded sponsor-health failures', () => {
     it('an unsynced sponsor fails over and nothing was sent', () => {
         // As it arrives from the worker: the classification plus the coded error as cause.
-        const err = new WorkerSubmitError({ name: 'NightgateError', message: 'wallet sync stalled (state peek timed out)', code: 'transport', ledgerCode: 'wallet-not-synced', retryable: true });
+        const err = new WorkerSubmitError({ name: 'NightgateError', message: 'wallet sync stalled (state peek timed out)', causes: [], code: 'transport', ledgerCode: 'wallet-not-synced' });
         err.cause = new NightgateError('WALLET_NOT_SYNCED', 'wallet sync stalled (state peek timed out)');
         expect(decideSponsorFailure(err)).toEqual({ decision: 'failover', generic: false, preInclusion: true });
     });

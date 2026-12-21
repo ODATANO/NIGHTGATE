@@ -34,7 +34,9 @@ describe('revocable keystore', () => {
         await expect(ks.signDataAsync(new Uint8Array([1]))).rejects.toThrow('signing key dropped');
         expect(() => ks.getSecretKey()).toThrow('signing key dropped');
         expect(() => ks.getPublicKey()).toThrow('signing key dropped');
-        expect(inner.signData).not.toHaveBeenCalled();
+        expect(() => ks.getAddress()).toThrow('signing key dropped');
+        expect(() => ks.getBech32Address()).toThrow('signing key dropped');
+        for (const method of Object.values(inner)) expect(method).not.toHaveBeenCalled();
         ks.revoke();
     });
 });

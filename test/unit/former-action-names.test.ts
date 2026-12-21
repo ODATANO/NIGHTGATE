@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest';
 import cds from '@sap/cds';
 import { RENAMED_ACTIONS } from '../../srv/submission/job-kinds';
 
-const cap = cds.test(__dirname + '/../..') as any;
+const cap = cds.test(__dirname + '/../..');
 const MAIN = '/odata/v4/midnight';
 
 const statusOf = async (p: Promise<any>): Promise<number> => (await p.catch((e: any) => e.response ?? e)).status;

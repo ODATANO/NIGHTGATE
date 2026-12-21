@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
-import cds from '@sap/cds';
-import type { Request, predicate, ordering_term } from '@sap/cds';
+import cds, { type Request, type predicate, type ordering_term } from '@sap/cds';
 import { NIGHTGATE_INDEXES } from './db-indexes';
 import { NightgateError } from './errors';
 
@@ -13,6 +11,11 @@ const nameOf = (token: Token): string | undefined => {
     const ref = (token as { ref?: unknown[] })?.ref;
     if (!Array.isArray(ref) || !ref.every(s => typeof s === 'string')) return undefined;
     return (ref as string[]).join('_').toLowerCase();
+};
+
+const isValue = (token: Token): boolean => {
+    const t = token as { val?: unknown; list?: unknown } | null;
+    return typeof t === 'object' && t !== null && ('val' in t || Array.isArray(t.list));
 };
 
 function splitAt(tokens: predicate, keyword: string): predicate[] {
@@ -31,10 +34,11 @@ function conditionUsesIndex(tokens: predicate, indexed: ReadonlySet<string>): bo
     }
     const [left, op, right] = tokens;
     if (typeof op !== 'string' || !INDEX_OPERATORS.has(op.toLowerCase())) return false;
+    const isIndexed = (token: Token): boolean => indexed.has(nameOf(token) ?? '');
     // `x is not null` reads every row that has a value.
-    if (op.toLowerCase() === 'is' && typeof right === 'string' && right.toLowerCase() === 'not') return false;
-    const column = nameOf(left) ?? (op.toLowerCase() === 'is' ? undefined : nameOf(right));
-    return column !== undefined && indexed.has(column);
+    if (op.toLowerCase() === 'is') return isIndexed(left) && typeof right === 'string' && right.toLowerCase() === 'null';
+    // A column compared with another column narrows nothing, so the other side must be a value.
+    return (isIndexed(left) && isValue(right)) || (isValue(left) && isIndexed(right));
 }
 
 /** True when the database can find the rows through an index: one condition joined with `and` uses it, or every branch of an `or` does. */
@@ -67,6 +71,20 @@ export function indexedColumns(entity: cds.entity): Set<string> {
     return columns;
 }
 
+/** The indexed columns a sort can start with. PostgreSQL sorts nulls first ascending and last descending,
+ *  so a plain index serves the sort only on a column that holds no null. */
+export function sortableColumns(entity: cds.entity): Set<string> {
+    const table = entity.name.replace(/\./g, '_');
+    const nullOrdered = new Set(NIGHTGATE_INDEXES
+        .filter(spec => spec.table === table && !spec.where && /NULLS/i.test(spec.postgres?.split(',')[0] ?? ''))
+        .map(spec => spec.columns[0].split(' ')[0].toLowerCase()));
+    const holdsNoNull = (column: string): boolean => {
+        const element = Object.entries(entity.elements).find(([name]) => name.toLowerCase() === column)?.[1];
+        return element?.key === true || element?.notNull === true;
+    };
+    return new Set([...indexedColumns(entity)].filter(c => holdsNoNull(c) || nullOrdered.has(c)));
+}
+
 /** The database entity a service entity reads from. */
 function baseEntity(served: cds.entity): cds.entity | undefined {
     const from = (served.query as { SELECT?: { from?: { ref?: unknown[] } } } | undefined)?.SELECT?.from?.ref?.[0];
@@ -76,18 +94,18 @@ function baseEntity(served: cds.entity): cds.entity | undefined {
 }
 
 /** Why the read cannot use an index, or null when it can. A read along a key or an association is narrowed by its path. */
-export function unindexedReason(query: { SELECT?: { from?: unknown; where?: predicate; orderBy?: ordering_term[]; search?: unknown; groupBy?: unknown[]; having?: unknown } }, indexed: ReadonlySet<string>): string | null {
+export function unindexedReason(query: { SELECT?: { from?: unknown; where?: predicate; orderBy?: ordering_term[]; search?: unknown; groupBy?: unknown[]; having?: unknown } }, indexed: ReadonlySet<string>, sortable: ReadonlySet<string> = indexed): string | null {
     const select = query.SELECT;
     if (!select) return null;
     if (select.search) return '$search is not supported';
     if (select.groupBy?.length || select.having) return '$apply with grouping is not supported';
     const path = (select.from as { ref?: unknown[] } | undefined)?.ref;
     if (path && (path.length > 1 || (path[0] as { where?: unknown })?.where)) return null;
-    if (select.where?.length && !whereUsesIndex(select.where, indexed)) return '$filter needs a condition with =, <, <=, >, >=, in or eq null on an indexed column, joined with and';
+    if (select.where?.length && !whereUsesIndex(select.where, indexed)) return '$filter needs a condition with =, <, <=, >, >=, in or eq null between an indexed column and a value, joined with and';
     const first = select.orderBy?.[0];
     if (first) {
         const column = nameOf(first as Token);
-        if (!column || !indexed.has(column)) return '$orderby must start with an indexed column';
+        if (!column || !sortable.has(column)) return '$orderby must start with an indexed column that holds no null';
     }
     return null;
 }
@@ -95,20 +113,24 @@ export function unindexedReason(query: { SELECT?: { from?: unknown; where?: pred
 /** Refuses a read of a large table with 400 when its filter or sort would read the whole table. */
 export function attachIndexedReads(srv: cds.ApplicationService, entities: readonly string[]): void {
     const indexedOf = new Map<string, Set<string>>();
+    const sortableOf = new Map<string, Set<string>>();
     for (const name of entities) {
         const served = srv.entities[name];
         const base = served ? baseEntity(served) : undefined;
         if (!base) throw new Error(`attachIndexedReads: ${srv.name}.${name} reads from no database entity`);
-        indexedOf.set(name, new Set([...indexedColumns(base)].filter(c => Object.keys(served.elements).some(e => e.toLowerCase() === c))));
+        const isServed = (c: string): boolean => Object.keys(served.elements).some(e => e.toLowerCase() === c);
+        indexedOf.set(name, new Set([...indexedColumns(base)].filter(isServed)));
+        sortableOf.set(name, new Set([...sortableColumns(base)].filter(isServed)));
     }
     srv.before('READ', [...entities], (req: Request) => {
         const name = String(req.target?.name ?? '').slice(srv.name.length + 1);
         const indexed = indexedOf.get(name);
         if (!indexed) return;
-        const reason = unindexedReason(req.query as Parameters<typeof unindexedReason>[0], indexed);
+        const sortable = sortableOf.get(name) ?? indexed;
+        const reason = unindexedReason(req.query as Parameters<typeof unindexedReason>[0], indexed, sortable);
         if (!reason) return;
         const elements = Object.keys(srv.entities[name].elements);
-        const columns = [...indexed].map(c => elements.find(e => e.toLowerCase() === c) ?? c).join(', ');
-        return req.reject(new NightgateError('QUERY_NOT_INDEXED', `${name}: ${reason}. Indexed columns: ${columns}`));
+        const named = (set: ReadonlySet<string>) => [...set].map(c => elements.find(e => e.toLowerCase() === c) ?? c).join(', ');
+        return req.reject(new NightgateError('QUERY_NOT_INDEXED', `${name}: ${reason}. Indexed columns: ${named(indexed)}. A sort starts with: ${named(sortable)}`));
     });
 }

@@ -1,18 +1,17 @@
 // Database access for background job rows: status changes, leases and job admission errors.
-// SPDX-License-Identifier: Apache-2.0
-import { withLockContentionRetry, LOCK_CONTENTION_ATTEMPTS } from './db-write-retry';
+import { afterLockAttempts, withLockContentionRetry } from './db-write-retry';
 import cds from '@sap/cds';
-import crypto from 'crypto';
 import { AsyncResource } from 'async_hooks';
-import { AgentGrants, BackgroundJobs, TransactionIdentifiers, PredicateAttestations, DisclosureGrants, type AgentGrant, type BackgroundJob, type PredicateAttestation } from '#cds-models/midnight';
+import { AgentGrants, BackgroundJobs, PendingSubmissions, TransactionIdentifiers, PredicateAttestations, DisclosureGrants, type AgentGrant, type BackgroundJob, type PredicateAttestation } from '#cds-models/midnight';
 import { type SubmissionErrorClassification } from './TransactionSubmitter';
-import { configString, configMs } from '../utils/config';
+import { runtimeInstanceId } from '../utils/runtime-topology';
 import { affectedRows, textsOf, type DbRunner } from '../utils/db-types';
-import { NightgateError, errorMessage, isNodeRejectCode, isTableErrorCode, type JobErrorCode } from '../utils/errors';
+import { JOB_ADMISSION_RETRY_AFTER_S, NightgateError, errorMessage, isNodeRejectCode, isTableErrorCode, type JobErrorCode } from '../utils/errors';
 import { parseJsonStringList } from '../utils/json-list';
 import { RENAMED_JOB_KINDS, currentActionName } from './job-kinds';
-import { storedCommand } from './job-registry';
+import { jobKindTraits, storedCommand } from './job-registry';
 import { isJobObject, parseJobJson, safeStringify } from './job-json';
+import type { SubmitIntentCoordinates } from './submit-intent';
 
 const { SELECT, UPDATE } = cds.ql;
 
@@ -25,8 +24,12 @@ export interface ReconciliationEvidence {
     txId: string | null;
     txHash: string | null;
     contractAddress: string | null;
+    /** The calls of the transaction as the attempt row recorded them at the send, in the order of the command. */
+    circuits: string[];
     finalizedAt: string | null;
     blockHeight: number;
+    /** What the attempt row recorded before the send. Empty for a job without an attempt row. */
+    coordinates: SubmitIntentCoordinates;
 }
 
 export class WorkflowReconciliationRequiredError extends Error {
@@ -43,9 +46,21 @@ export function runWithoutAmbientTx<T>(fn: () => Promise<T>): Promise<T> {
     return detachedJobScope.runInAsyncScope(fn);
 }
 
-/** Where-clause of a job's attempt row: by its id when recorded, else by the transaction's identifier. */
+/** Where-clause of a job's attempt row: by its id when recorded, else by the transaction's identifier. Without either it matches no row. */
 export function attemptRowOf(ref: { submissionId?: string | null; txId?: string | null }): Record<string, unknown> {
-    return ref.submissionId ? { ID: ref.submissionId } : { txId: ref.txId };
+    if (ref.submissionId) return { ID: ref.submissionId };
+    // A null identifier would read as `txId IS NULL` and match the rows of other jobs. No row has a null key.
+    return ref.txId ? { txId: ref.txId } : { ID: null };
+}
+
+/** Closes the attempt rows of jobs that ended before they announced a transaction. A row with an identifier stays open for the reconciler. */
+export async function closeUnannouncedAttempts(tx: DbRunner, submissionIds: string[], errorCode: JobErrorCode): Promise<void> {
+    if (submissionIds.length === 0) return;
+    await tx.run(
+        UPDATE.entity(PendingSubmissions)
+            .set({ status: 'failed', errorCode, errorMessage: 'The job ended before it announced a transaction; nothing was sent.' })
+            .where({ ID: { in: submissionIds }, status: 'pending', txId: null })
+    );
 }
 
 /** Why a workflow fails with its child: the child's error and the steps already on chain. */
@@ -53,14 +68,13 @@ export function childFailedMessage(failed: BackgroundJob, siblings: BackgroundJo
     const landed = siblings.filter(child => child.status === 'succeeded').map(child => child.workflowStep ?? child.ID);
     return `Child job ${failed.ID} (workflow step '${failed.workflowStep ?? '?'}') failed [${failed.errorCode ?? 'UNKNOWN'}]: ${String(failed.errorMessage ?? 'unknown error').slice(0, 1500)}` +
         (landed.length ? ` Steps already on chain: ${landed.join(', ')}.` : ' No step of this workflow is on chain.') +
-        ' A new attempt needs a new idempotencyKey.';
+        ' A new attempt runs every step again.';
 }
 
 export async function getJobById(jobId: string): Promise<BackgroundJob | null> {
     if (!jobId) return null;
     const db = await cds.connect.to('db');
-    const row = await db.run(SELECT.one.from(BackgroundJobs).where({ ID: jobId }));
-    return (row as BackgroundJob | undefined) || null;
+    return await db.run(SELECT.one.from(BackgroundJobs).where({ ID: jobId })) ?? null;
 }
 
 /** After this many re-queues a job fails, so a job that stops its owner every time does not run forever. */
@@ -71,9 +85,9 @@ export async function hasCompletedChild(parentJobId: string): Promise<boolean> {
     try {
         const db = await cds.connect.to('db');
         if (!db) return true;
-        const children = await db.run(
+        const children: Array<Pick<BackgroundJob, 'status' | 'txId' | 'txHash'>> | null | undefined = await db.run(
             SELECT.from(BackgroundJobs).columns('status', 'txId', 'txHash').where({ parentJobId })
-        ) as Array<{ status?: string; txId?: string | null; txHash?: string | null }>;
+        );
         if (!Array.isArray(children)) return true;
         return children.some(c => c.status === 'succeeded' || c.status === 'reconciliation_required' || !!c.txId || !!c.txHash);
     } catch (err) {
@@ -84,6 +98,14 @@ export async function hasCompletedChild(parentJobId: string): Promise<boolean> {
         );
         return true;
     }
+}
+
+/** Ends the message of a workflow that is parked because one of its steps is done or on chain. */
+export const WORKFLOW_FINISHES_FROM_STEPS = 'A step of this workflow is done or on chain. The workflow finishes from its steps once they are settled; do not submit it again.';
+
+/** True for a workflow with a step done or on chain. Park such a job instead of failing it: a failed job frees its idempotency key for a second, paid run. */
+export async function workflowWithCompletedStep(job: Pick<BackgroundJob, 'ID' | 'kind'>): Promise<boolean> {
+    return jobKindTraits(job.kind).workflowParent && await hasCompletedChild(job.ID);
 }
 
 /** Parks the pending workflows of these sessions that have a step done or on chain. The reconciler finishes them from their steps. */
@@ -103,7 +125,6 @@ async function parkWorkflowsWithCompletedStep(db: DbRunner, sessionIds: string[]
                 errorCode: 'CHILD_RECONCILIATION_REQUIRED',
                 errorMessage: 'The server restarted while a step of this workflow was done or on chain. The workflow finishes from its steps once they are settled; do not submit it again.',
                 leaseOwner: null,
-                leaseExpiresAt: null,
                 heartbeatAt: null
             })
             .where({ ID: { in: withStep }, status: 'pending' })
@@ -111,7 +132,7 @@ async function parkWorkflowsWithCompletedStep(db: DbRunner, sessionIds: string[]
 }
 
 /** Fails pending jobs whose wallet session was closed at restart. Must run before jobs start, since such a job can no longer decrypt its keys.
- *  A workflow with a step done or on chain is parked instead: it needs no keys to finish, and failing it would invite a second, paid run. */
+ *  A workflow with a step done or on chain is parked instead: failing it would invite a second, paid run. */
 export async function dropPendingJobsForClosedSessions(sessionIds: string[]): Promise<number> {
     if (sessionIds.length === 0) return 0;
     const db = await cds.connect.to('db');
@@ -129,7 +150,6 @@ export async function dropPendingJobsForClosedSessions(sessionIds: string[]): Pr
                         errorMessage: 'Dropped on restart: the wallet session this job signs with was closed by the restart cleanup, so a replay could no longer decrypt its signing material. Reconnect and submit the action again if it is still wanted.',
                         finishedAt: new Date().toISOString(),
                         leaseOwner: null,
-                        leaseExpiresAt: null,
                         heartbeatAt: null
                     })
                     .where({ status: 'pending', sessionId: { in: sessionIds.slice(i, i + 200) } })
@@ -166,13 +186,13 @@ export async function backfillRowOwners(db: DbRunner): Promise<number> {
         const open = new Map(unowned.map(r => [r.ID, r.modifiedAt ?? null]));
         const newestMs = unowned.reduce((max, r) => Math.max(max, Date.parse(r.createdAt ?? '') || 0), 0);
         const jobsOf = SELECT.from(BackgroundJobs).columns('ID', 'requestedBy', 'sessionId', 'request', 'command', 'commandEncoding')
-            .where({ kind: { in: [...source.kinds] }, requestedBy: { '!=': null } });
+            .where({ kind: { in: [...source.kinds] } });
         if (newestMs > 0) jobsOf.and({ createdAt: { '<=': new Date(newestMs + OWNER_BACKFILL_SLACK_MS).toISOString() } });
         const jobs: BackgroundJob[] = (await db.run(jobsOf)) ?? [];
         for (const job of jobs) {
             // A single proof names its row only in the command.
             const named = new Set<unknown>();
-            for (const read of [() => parseJobJson(job.request), () => (job.command ? storedCommand(job) : null)]) {
+            for (const read of [() => parseJobJson(job.request), () => storedCommand(job)]) {
                 let fields: unknown = null;
                 try { fields = read(); } catch { /* unreadable: nothing to take from it */ }
                 for (const id of source.rowIds(isJobObject(fields) ? fields : {})) named.add(id);
@@ -250,7 +270,8 @@ export const RENAMED_JOB_CODES: Readonly<Record<string, JobErrorCode>> = {
     TxFailed: 'TX_FAILED', NetworkOrTimeout: 'NETWORK_OR_TIMEOUT', SubmitAmbiguous: 'SUBMIT_AMBIGUOUS', PoolInvalid: 'POOL_INVALID',
     SubmitIntentRejected: 'SUBMIT_INTENT_REJECTED', SubmitIntentTimeout: 'SUBMIT_INTENT_TIMEOUT', SponsorPolicyRefused: 'SPONSOR_REFUSED',
     BatchCausalityViolation: 'BATCH_CAUSALITY_VIOLATION', BatchGasBudgetExceeded: 'BATCH_GAS_BUDGET_EXCEEDED', MalformedResult: 'MALFORMED_RESULT',
-    WalletSigningNotAvailable: 'WALLET_SIGNING_NOT_AVAILABLE', UnknownError: 'UNKNOWN_ERROR', ContractTypeError: 'CONTRACT_CONFIG_INVALID',
+    WalletSigningNotAvailable: 'PRECONDITION_FAILED', WALLET_SIGNING_NOT_AVAILABLE: 'PRECONDITION_FAILED',
+    UnknownError: 'UNKNOWN_ERROR', ContractTypeError: 'CONTRACT_CONFIG_INVALID',
     IncompleteCallTxPrivateStateConfig: 'CONTRACT_CONFIG_INVALID', IncompleteFindContractPrivateStateConfig: 'CONTRACT_CONFIG_INVALID'
 };
 
@@ -299,7 +320,7 @@ export async function renameStoredActions(db: DbRunner): Promise<number> {
     return changed;
 }
 
-export async function findLatestJob(kind: string, sessionId: string): Promise<{ ID: string; status: string } | null> {
+export async function findLatestJob(kind: string, sessionId: string): Promise<Pick<BackgroundJob, 'ID' | 'status'> | null> {
     const db = await cds.connect.to('db');
     const row = await runWithoutAmbientTx(() => db.run(
         SELECT.one.from(BackgroundJobs).columns('ID', 'status')
@@ -323,7 +344,6 @@ export async function supersedeQueuedJobs(kind: string, sessionId: string, exclu
             errorMessage: 'Superseded by a newer job of the same kind for this session; the successor job carries the live status.',
             finishedAt: new Date().toISOString(),
             leaseOwner: null,
-            leaseExpiresAt: null,
             heartbeatAt: null
         })
         .where(where);
@@ -358,8 +378,6 @@ export async function supersedeQueuedJobs(kind: string, sessionId: string, exclu
     return count;
 }
 
-
-
 /** The `BackgroundJobs.idempotencyKey` column width. */
 export const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
 
@@ -388,8 +406,7 @@ export class IdempotencyConflictError extends NightgateError {
 
 /** The database was too busy to accept the job. Nothing was written, the caller may resend (503). */
 export class JobAdmissionBusyError extends NightgateError {
-    /** `Retry-After`, seconds. */
-    readonly retryAfterSeconds = 2;
+    readonly retryAfterSeconds = JOB_ADMISSION_RETRY_AFTER_S;
     constructor(kind: string) {
         super('JOB_ADMISSION_BUSY', `the server is busy writing another job and could not admit this ${kind} request; nothing was submitted, retry in a moment`, { exposeMessage: true });
     }
@@ -406,9 +423,8 @@ export async function markRunning(jobId: string): Promise<boolean> {
                     .set({
                         status: 'running',
                         startedAt: new Date().toISOString(),
-                        leaseOwner: getRuntimeWorkerId(),
-                        heartbeatAt: new Date().toISOString(),
-                        leaseExpiresAt: leaseExpiry()
+                        leaseOwner: runtimeInstanceId(),
+                        heartbeatAt: new Date().toISOString()
                     })
                     .where({ ID: jobId, status: 'pending' })
             );
@@ -428,12 +444,11 @@ export async function markSucceeded(jobId: string, result: unknown): Promise<voi
                         result: safeStringify(result),
                         finishedAt: new Date().toISOString(),
                         leaseOwner: null,
-                        leaseExpiresAt: null,
                         heartbeatAt: null
                     })
                     .where({
                         ID: jobId,
-                        leaseOwner: getRuntimeWorkerId(),
+                        leaseOwner: runtimeInstanceId(),
                         status: { in: ['running', 'external_execution', 'submitted'] }
                     })
             );
@@ -455,12 +470,11 @@ export async function markFailed(jobId: string, classification: SubmissionErrorC
                             errorMessage: classification.message.slice(0, 4000),
                             finishedAt: new Date().toISOString(),
                             leaseOwner: null,
-                            leaseExpiresAt: null,
                             heartbeatAt: null
                         })
                         .where({
                             ID: jobId,
-                            leaseOwner: getRuntimeWorkerId(),
+                            leaseOwner: runtimeInstanceId(),
                             status: { in: ['running', 'external_execution', 'submitted'] }
                         })
                 );
@@ -470,8 +484,8 @@ export async function markFailed(jobId: string, classification: SubmissionErrorC
     } catch (err) {
         // No caller can handle this, so log the real error for the operator.
         cds.log('nightgate').error(
-            `markFailed(${jobId}): could not persist the failure status after ${LOCK_CONTENTION_ATTEMPTS} attempts; ` +
-            `job row stays non-terminal until restart recovery. Unpersisted error: ${classification.code}: ${classification.message}`,
+            `markFailed(${jobId}): could not persist the failure status${afterLockAttempts(err)}; ` +
+            `the job row keeps its status until the lease reclaimer or a restart settles it. Unpersisted error: ${classification.code}: ${classification.message}`,
             err
         );
     }
@@ -489,12 +503,11 @@ export async function markReconciliationRequired(jobId: string, classification: 
                             errorCode: classification.code.slice(0, 64),
                             errorMessage: classification.message.slice(0, 4000),
                             leaseOwner: null,
-                            leaseExpiresAt: null,
                             heartbeatAt: null
                         })
                         .where({
                             ID: jobId,
-                            leaseOwner: getRuntimeWorkerId(),
+                            leaseOwner: runtimeInstanceId(),
                             status: { in: ['running', 'external_execution', 'submitted'] }
                         })
                 );
@@ -503,28 +516,14 @@ export async function markReconciliationRequired(jobId: string, classification: 
         });
     } catch (writeErr) {
         cds.log('nightgate').error(
-            `markReconciliationRequired(${jobId}): could not persist the safety status after ${LOCK_CONTENTION_ATTEMPTS} attempts; ` +
-            `job row stays non-terminal until restart recovery. Unpersisted error: ${classification.code}: ${classification.message}`,
+            `markReconciliationRequired(${jobId}): could not persist the safety status${afterLockAttempts(writeErr)}; ` +
+            `the job row keeps its status until the lease reclaimer or a restart settles it. Unpersisted error: ${classification.code}: ${classification.message}`,
             writeErr
         );
     }
 }
 
-/** When the reclaimer may take the job over: the last heartbeat plus NIGHTGATE_JOB_LEASE_TTL_MS. */
-const leaseExpiry = (): string => new Date(Date.now() + configMs('NIGHTGATE_JOB_LEASE_TTL_MS')).toISOString();
-
 const JOB_HEARTBEAT_MS = 30_000;
-
-let runtimeWorkerId: string | undefined;
-
-export function getRuntimeWorkerId(): string {
-    return runtimeWorkerId ??= (
-        configString('NIGHTGATE_INSTANCE_ID')
-        || process.env.CF_INSTANCE_GUID
-        || process.env.HOSTNAME
-        || crypto.randomUUID()
-    );
-}
 
 export function startLeaseHeartbeat(jobId: string): () => void {
     const timer = setInterval(() => {
@@ -533,10 +532,9 @@ export function startLeaseHeartbeat(jobId: string): () => void {
             await db.run(
                 UPDATE.entity(BackgroundJobs)
                     .set({
-                        heartbeatAt: new Date().toISOString(),
-                        leaseExpiresAt: leaseExpiry()
+                        heartbeatAt: new Date().toISOString()
                     })
-                    .where({ ID: jobId, status: { in: ['running', 'external_execution', 'submitted'] }, leaseOwner: getRuntimeWorkerId() })
+                    .where({ ID: jobId, status: { in: ['running', 'external_execution', 'submitted'] }, leaseOwner: runtimeInstanceId() })
             );
         }).catch(err => cds.log('nightgate').warn(`heartbeat(${jobId}) failed: ${errorMessage(err)}`));
     }, JOB_HEARTBEAT_MS);
@@ -555,15 +553,14 @@ export async function markJobExternalExecution(jobId: string, submission: { subm
                 status: 'external_execution',
                 submissionId: submission.submissionId ?? null,
                 externalExecutionAt: new Date().toISOString(),
-                heartbeatAt: new Date().toISOString(),
-                leaseExpiresAt: leaseExpiry()
+                heartbeatAt: new Date().toISOString()
             })
-            .where({ ID: jobId, status: 'running', leaseOwner: getRuntimeWorkerId() })
+            .where({ ID: jobId, status: 'running', leaseOwner: runtimeInstanceId() })
     ));
     if (affectedRows(affected) === 1) return;
     // The job is still ours but already past `running`: this is a second submission.
     const current = await getJobById(jobId);
-    if (current && current.leaseOwner === getRuntimeWorkerId()
+    if (current && current.leaseOwner === runtimeInstanceId()
         && (current.status === 'external_execution' || current.status === 'submitted')) {
         throw new Error(`markJobExternalExecution(${jobId}): job already crossed the external-effect boundary; a background job may perform at most one external submission.`);
     }
@@ -590,12 +587,11 @@ export async function markJobBroadcastOn(
                 chainStatus: 'pending',
                 ...(first ? { externalExecutionAt: now } : {}),
                 submittedAt: now,
-                heartbeatAt: now,
-                leaseExpiresAt: leaseExpiry()
+                heartbeatAt: now
             })
             .where(first
-                ? { ID: jobId, status: 'running', leaseOwner: getRuntimeWorkerId() }
-                : { ID: jobId, status: { in: ['external_execution', 'submitted'] }, leaseOwner: getRuntimeWorkerId() })
+                ? { ID: jobId, status: 'running', leaseOwner: runtimeInstanceId() }
+                : { ID: jobId, status: { in: ['external_execution', 'submitted'] }, leaseOwner: runtimeInstanceId() })
     );
     if (affectedRows(affected) === 1) return;
     throw new Error(`Lease lost before markJobBroadcastOn(${jobId})${first ? '' : ' (rebuild attempt)'}`);
@@ -615,15 +611,13 @@ export async function markJobSubmissionRejectedOn(
                 txHash: null,
                 chainStatus: null,
                 submissionId: submission.submissionId ?? null,
-                heartbeatAt: new Date().toISOString(),
-                leaseExpiresAt: leaseExpiry()
+                heartbeatAt: new Date().toISOString()
             })
-            .where({ ID: jobId, status: { in: ['external_execution', 'submitted'] }, leaseOwner: getRuntimeWorkerId(), ...(submission.txId ? { txId: submission.txId } : {}) })
+            .where({ ID: jobId, status: { in: ['external_execution', 'submitted'] }, leaseOwner: runtimeInstanceId(), ...(submission.txId ? { txId: submission.txId } : {}) })
     );
     if (affectedRows(affected) === 1) return;
     throw new Error(`Lease lost (or identifier already moved) before markJobSubmissionRejectedOn(${jobId})`);
 }
-
 
 /** Marks the job submitted. The identifier and the hash stay as announced unless the submission names them. */
 export async function markJobSubmitted(jobId: string, submission: { submissionId?: string; txId?: string; txHash?: string }): Promise<void> {
@@ -638,16 +632,10 @@ export async function markJobSubmitted(jobId: string, submission: { submissionId
                     ...(submission.txHash ? { txHash: submission.txHash } : {}),
                     chainStatus: 'pending',
                     submittedAt: new Date().toISOString(),
-                    heartbeatAt: new Date().toISOString(),
-                    leaseExpiresAt: leaseExpiry()
+                    heartbeatAt: new Date().toISOString()
                 })
-                .where({ ID: jobId, status: { in: ['external_execution', 'submitted'] }, leaseOwner: getRuntimeWorkerId() })
+                .where({ ID: jobId, status: { in: ['external_execution', 'submitted'] }, leaseOwner: runtimeInstanceId() })
         );
     });
     if (affectedRows(affected) !== 1) throw new Error(`Lease lost before markJobSubmitted(${jobId})`);
-}
-
-/** Test hook: forget the worker id. */
-export function __resetStoreForTests(): void {
-    runtimeWorkerId = undefined;
 }

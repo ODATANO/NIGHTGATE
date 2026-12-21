@@ -1,6 +1,5 @@
 // Picks a sponsor wallet from the pool and decides what to do when one fails.
 // State is kept in memory, so each server process needs its own set of wallets.
-// SPDX-License-Identifier: Apache-2.0
 
 import { classifySubmitFailure } from '../midnight/submit-error-classification';
 import { findNightgateError } from '../utils/errors';

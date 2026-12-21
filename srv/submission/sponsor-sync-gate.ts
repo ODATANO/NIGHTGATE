@@ -1,8 +1,7 @@
 // The worker regularly reports whether each sponsor wallet is synced and ready.
 // The main thread reads these reports, and pool selection prefers ready sponsors.
-// SPDX-License-Identifier: Apache-2.0
 
-import { walletGetSyncProgress } from '../midnight/wallet-worker-client';
+import { walletGetSyncProgress, type WalletSyncProgress } from '../midnight/wallet-worker-client';
 import { configMs, configNumber } from '../utils/config';
 
 /**
@@ -12,11 +11,8 @@ export function syncReadingMaxAgeMs(): number {
     return Math.max(configMs('NIGHTGATE_PROGRESS_WATCH_MS') * 2, configNumber('NIGHTGATE_SYNC_PROGRESS_STALE_S') * 1000);
 }
 
-export type SyncReading = {
-    caughtUp?: boolean; updatedAt?: string; appliedIndex?: string; streamTip?: string;
-    behindEvents?: string | null; indexerFresh?: boolean; isConnected?: boolean;
-    indexerTipAgeMs?: number | null; indexerError?: string | null;
-} | null;
+export type SyncReading = Pick<WalletSyncProgress, 'caughtUp' | 'updatedAt' | 'appliedIndex' | 'streamTip' | 'behindEvents'
+    | 'indexerFresh' | 'isConnected' | 'indexerTipAgeMs' | 'indexerError'> | null;
 
 function staleIndexerDetail(p: NonNullable<SyncReading>): string {
     if (p.indexerError) return `indexer unreachable (${p.indexerError})`;
@@ -26,15 +22,15 @@ function staleIndexerDetail(p: NonNullable<SyncReading>): string {
 
 export function syncGateReading(p: SyncReading, now: number = Date.now()): { caughtUp: boolean; reason: string | null } {
     if (!p) return { caughtUp: false, reason: 'sponsor wallet has not reported its sync state yet' };
-    const updatedMs = p.updatedAt ? Date.parse(p.updatedAt) : NaN;
+    const updatedMs = Date.parse(p.updatedAt);
     if (!Number.isFinite(updatedMs) || now - updatedMs > syncReadingMaxAgeMs()) {
         const age = Number.isFinite(updatedMs) ? `${Math.round((now - updatedMs) / 1000)}s old` : 'undated';
         return { caughtUp: false, reason: `sponsor wallet sync reading is ${age}` };
     }
-    if (p.caughtUp === true) return { caughtUp: true, reason: null };
-    const details = [`appliedIndex ${p.appliedIndex ?? '?'}`, `stream tip ${p.streamTip ?? '?'}`];
-    if (p.isConnected === false) details.push('not connected');
-    if (p.indexerFresh === false) details.push(staleIndexerDetail(p));
+    if (p.caughtUp) return { caughtUp: true, reason: null };
+    const details = [`appliedIndex ${p.appliedIndex}`, `stream tip ${p.streamTip}`];
+    if (!p.isConnected) details.push('not connected');
+    if (!p.indexerFresh) details.push(staleIndexerDetail(p));
     return { caughtUp: false, reason: `sponsor wallet is not at the sync gate: ${p.behindEvents ?? '?'} events behind (${details.join(', ')})` };
 }
 
@@ -44,6 +40,10 @@ const sponsorAccounts = new Map<string, string>();
 
 export function noteSponsorAccount(sponsorSessionId: string, accountId: string): void {
     sponsorAccounts.set(sponsorSessionId, accountId);
+}
+
+export function forgetSponsorAccounts(sponsorSessionIds: Iterable<string>): void {
+    for (const sponsorSessionId of sponsorSessionIds) sponsorAccounts.delete(sponsorSessionId);
 }
 
 /** The worker key of a pool sponsor, known once it was resolved. */

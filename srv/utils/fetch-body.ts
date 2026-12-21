@@ -1,6 +1,6 @@
 // Downloads a file. A lost connection, a torn body, HTTP 429 or a 5xx get more tries, any other answer is final.
 // No imports: the builder and the server share this file.
-export const FETCH_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000];
+const FETCH_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000];
 
 export interface FetchBodyOptions {
     fetchFn?: typeof fetch;

@@ -1,8 +1,4 @@
-/**
- * Crawler Retry Utilities Tests
- *
- * Tests for isTransientError() and calcBackoff() from srv/utils/retry.ts.
- */
+/** The error classification and backoff of srv/utils/retry.ts, and isUniqueViolation. */
 
 import { isTransientError, calcBackoff } from '../../srv/utils/retry';
 import { isUniqueViolation } from '../../srv/utils/db-errors';
@@ -38,7 +34,7 @@ describe('isTransientError', () => {
 describe('isTransientError for the database', () => {
   // A store that failed for one of these says nothing about the block, so the crawler must not halt at it.
   it.each([
-    'ResourceRequest timed out',
+    'Pool resource could not be acquired within 30s',
     'Connection terminated unexpectedly',
     'terminating connection due to administrator command',
     'the database system is starting up',

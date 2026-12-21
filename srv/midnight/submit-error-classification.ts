@@ -1,13 +1,10 @@
 // Sorts a failed submit into a code from `wallet-worker-protocol.ts`. Later decisions use only the code.
-// SPDX-License-Identifier: Apache-2.0
 
-import { classificationHaystack, ledgerErrorCode } from '../utils/format-error';
+import { classificationHaystack } from '../utils/format-error';
+import { INVALID_TX_RE, LOW_PRIORITY_CODE_RE, LOW_PRIORITY_TEXT_RE, NODE_TRANSPORT_RE, NO_REPLY_RE, POOL_DROPPED_RE, ledgerErrorCode, nodeAnswerText } from '../utils/node-rejects';
 import { findNightgateError, NightgateError, errorMessage } from '../utils/errors';
 import { dustRaceLedgerCode } from '../submission/dust-race';
-import { parseBatchCallStages } from '../../src/shared/batch-segment-order.mjs';
-import {
-    carriedSubmitFailure, type BatchCallStageInfo, type SubmitFailureInfo
-} from './wallet-worker-protocol';
+import { carriedSubmitFailure, type SubmitFailureInfo } from './wallet-worker-protocol';
 
 /** The worker refused to pay fees for a transaction, because of its content or the allow list. */
 export class SponsorRefusalError extends NightgateError {
@@ -22,7 +19,7 @@ const MAX_CHAIN = 8;
 type ErrorFields = { name?: unknown; code?: unknown; calls?: unknown; phase?: unknown; blockHeight?: unknown; cause?: unknown } | null | undefined;
 
 /** The error followed by its nested causes, outermost first. Stops at a loop or after a few entries. */
-export function errorChain(err: unknown): unknown[] {
+function errorChain(err: unknown): unknown[] {
     const out: unknown[] = [];
     const seen = new Set<unknown>();
     let cur: unknown = err;
@@ -44,29 +41,20 @@ function nameOf(e: unknown): string {
     return typeof name === 'string' ? name : '';
 }
 
-export { parseBatchCallStages };
-
-// The connection failed or closed, so the request may never have been sent.
-// The worker asks the indexer whether the transaction exists before it sends it again.
-const TRANSPORT_RE = /disconnected from|Normal Closure|Abnormal Closure|WebSocket is not connected|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|Unable to connect/i;
-// Sent but no reply. The tx may already be in the mempool or in a block, so never send it
-// again (that fails with 1013, duplicate) and never rebuild it. A later check looks it up.
-const NO_REPLY_RE = /TimeoutError|TimeoutException|timed? ?out|no reply|no response|request timeout/i;
-
 /** Maps our own error codes to a submit failure. */
 function codedSubmitFailure(err: NightgateError | undefined): SubmitFailureInfo | undefined {
     switch (err?.code) {
         // Nothing was built or sent yet, so another wallet or a later retry may succeed.
-        case 'WALLET_NOT_SYNCED': return { code: 'transport', ledgerCode: 'wallet-not-synced', retryable: true };
-        case 'SUBMIT_INTENT_TIMEOUT': return { code: 'pre-mempool-reject', ledgerCode: 'intent-timeout', retryable: false };
-        case 'SUBMIT_INTENT_REJECTED': return { code: 'pre-mempool-reject', ledgerCode: 'intent-rejected', retryable: false };
-        case 'SPONSOR_REFUSED': return { code: 'policy', retryable: false };
+        case 'WALLET_NOT_SYNCED': return { code: 'transport', ledgerCode: 'wallet-not-synced' };
+        case 'SUBMIT_INTENT_TIMEOUT': return { code: 'pre-mempool-reject', ledgerCode: 'intent-timeout' };
+        case 'SUBMIT_INTENT_REJECTED': return { code: 'pre-mempool-reject', ledgerCode: 'intent-rejected' };
+        case 'SPONSOR_REFUSED': return { code: 'policy' };
         default: return undefined;
     }
 }
 
-/** First match wins. The "no reply" check is last because other errors also say "timed out". */
-/** `announced: false` says the failed call had not announced a tx yet, so a missing reply cannot mean "sent but unknown". */
+/** First match wins. The "no reply" check is last because other errors also say "timed out".
+ *  `announced: false` says no tx was announced, so nothing was sent and a missing reply is a failure to retry. */
 export function classifySubmitFailure(err: unknown, sent: { announced?: boolean } = {}): SubmitFailureInfo {
     const carried = carriedSubmitFailure(err);
     if (carried) return carried;
@@ -74,70 +62,67 @@ export function classifySubmitFailure(err: unknown, sent: { announced?: boolean 
     const chain = errorChain(err);
     const names = chain.map(nameOf);
     const message = errorMessage(err);
-    const haystack = `${message} ${classificationHaystack(err)}`;
+    const haystack = nodeAnswerText(`${message} ${classificationHaystack(err)}`);
 
     // The SDK may pass on only the message, so the message text is also checked.
     const causality = chain.find((e) => (e as ErrorFields)?.code === 'BATCH_CAUSALITY_VIOLATION' || nameOf(e) === 'BatchCausalityError') as ErrorFields;
     if (causality || /violates the ledger's causality constraint/.test(haystack)) {
-        const own = Array.isArray(causality?.calls) ? causality.calls as BatchCallStageInfo[] : undefined;
-        return { code: 'causality', retryable: false, calls: own?.length ? own : parseBatchCallStages(haystack) };
+        return { code: 'causality' };
     }
     if (chain.some((e) => (e as ErrorFields)?.code === 'BATCH_GAS_BUDGET_EXCEEDED') || /runs out of gas on the ledger/.test(haystack)) {
-        return { code: 'gas-budget', retryable: false };
+        return { code: 'gas-budget' };
     }
     // An earlier send of the same transaction has no known outcome, so it may still land.
     // This wins over the checks below, which would match its nested causes.
-    if (names.includes('SubmitOutcomeUnknownError')) return { code: 'ambiguous', ledgerCode: 'unresolved-send', retryable: false };
+    if (names.includes('SubmitOutcomeUnknownError')) return { code: 'ambiguous', ledgerCode: 'unresolved-send' };
     const coded = codedSubmitFailure(findNightgateError(err));
     if (coded) return coded;
     // Only a failure while connecting is safe to resend. Later failures may have reached the node.
     const phased = chain.find((e) => nameOf(e) === 'SubmitPhaseError' && typeof (e as ErrorFields)?.phase === 'string') as ErrorFields;
     if (phased) {
-        if (phased.phase === 'connect') return { code: 'transport', ledgerCode: 'not-sent', retryable: true };
-        if (phased.phase === 'request') return { code: 'ambiguous', ledgerCode: 'no-reply', retryable: false };
-        return { code: 'ambiguous', retryable: false };
+        if (phased.phase === 'connect') return { code: 'transport', ledgerCode: 'not-sent' };
+        if (phased.phase === 'request') return { code: 'ambiguous', ledgerCode: 'no-reply' };
+        return { code: 'ambiguous' };
     }
     if (names.includes('SubmitWatchTimeoutError') || /submit watch timed out/i.test(haystack)) {
-        return { code: 'ambiguous', retryable: false };
+        return { code: 'ambiguous' };
     }
     if (names.includes('TxFailedError') || /did NOT apply|but did not apply/i.test(haystack)) {
         // The block height lets a chain rollback find the job. Without it the job waits for the indexer check.
-        const blockHeight = errorChain(err).map(e => (e as ErrorFields)?.blockHeight).find((v): v is number => Number.isInteger(v) && (v as number) >= 0);
-        return { code: 'landed-not-applied', retryable: false, ...(Number.isInteger(blockHeight) ? { blockHeight } : {}) };
+        const blockHeight = chain.map(e => (e as ErrorFields)?.blockHeight).find((v): v is number => Number.isInteger(v) && (v as number) >= 0);
+        return { code: 'landed-not-applied', ...(blockHeight === undefined ? {} : { blockHeight }) };
     }
     if (names.includes('SponsorRefusalError') || /refusing to sponsor/i.test(haystack)) {
-        return { code: 'policy', retryable: false };
+        return { code: 'policy' };
     }
     if (/submit-intent was not acknowledged/i.test(haystack)) {
-        return { code: 'pre-mempool-reject', ledgerCode: 'intent-timeout', retryable: false };
+        return { code: 'pre-mempool-reject', ledgerCode: 'intent-timeout' };
     }
     if (/submit-intent rejected/i.test(haystack)) {
-        return { code: 'pre-mempool-reject', ledgerCode: 'intent-rejected', retryable: false };
+        return { code: 'pre-mempool-reject', ledgerCode: 'intent-rejected' };
     }
     const dustRace = dustRaceLedgerCode(err);
-    if (dustRace) return { code: 'dust-race', ledgerCode: dustRace, retryable: true };
-    if (/InvalidDustSpendProof/i.test(haystack)) return { code: 'dust-race', ledgerCode: '1010/170', retryable: true };
+    if (dustRace) return { code: 'dust-race', ledgerCode: dustRace };
+    if (/InvalidDustSpendProof/i.test(haystack)) return { code: 'dust-race', ledgerCode: '1010/170' };
     // The node marked the tx invalid without a ledger code. Usually another tx spent the
     // same dust first. It can also be a caller tx that is invalid. One rebuild is allowed.
     if (/TransactionInvalidError|Transaction is invalid and was rejected by the node/i.test(haystack)) {
-        return { code: 'dust-race', ledgerCode: 'pool-invalid', retryable: true };
+        return { code: 'dust-race', ledgerCode: 'pool-invalid' };
     }
     // We sent on a socket we were closing ourselves, so nothing was sent.
-    if (/closing socket/i.test(haystack)) return { code: 'transport', ledgerCode: 'closing-socket', retryable: true };
-    // Checked before 1010, because the numbers in this message could be misread as a 1010 code.
-    if (/priority is too low|\b1014\s*:/i.test(haystack)) {
-        return { code: 'pre-mempool-reject', ledgerCode: '1014', retryable: false };
-    }
-    if (/\b1016\s*:|immediately dropped/i.test(haystack)) {
-        return { code: 'pre-mempool-reject', ledgerCode: '1016', retryable: true };
-    }
-    if (/\b1010\s*:|invalid transaction/i.test(haystack)) {
+    if (/closing socket/i.test(haystack)) return { code: 'transport', ledgerCode: 'closing-socket' };
+    if (LOW_PRIORITY_TEXT_RE.test(haystack)) return { code: 'pre-mempool-reject', ledgerCode: '1014' };
+    if (INVALID_TX_RE.test(haystack)) {
         const custom = ledgerErrorCode(haystack);
-        return { code: 'pre-mempool-reject', ledgerCode: custom ? `1010/${custom}` : '1010', retryable: false };
+        return { code: 'pre-mempool-reject', ledgerCode: custom ? `1010/${custom}` : '1010' };
     }
-    if (TRANSPORT_RE.test(haystack)) return { code: 'transport', retryable: true };
-    if (NO_REPLY_RE.test(haystack) && sent.announced !== false) return { code: 'ambiguous', ledgerCode: 'no-reply', retryable: false };
-    return { code: 'internal', retryable: false };
+    if (LOW_PRIORITY_CODE_RE.test(haystack)) return { code: 'pre-mempool-reject', ledgerCode: '1014' };
+    if (POOL_DROPPED_RE.test(haystack)) return { code: 'pre-mempool-reject', ledgerCode: '1016' };
+    // The worker asks the indexer whether the transaction exists before it sends it again.
+    if (NODE_TRANSPORT_RE.test(haystack)) return { code: 'transport' };
+    // A sent tx may be in the pool or a block. Sending it again fails with 1013 and a rebuild could land twice.
+    if (NO_REPLY_RE.test(haystack)) return sent.announced === false ? { code: 'transport', ledgerCode: 'not-sent' } : { code: 'ambiguous', ledgerCode: 'no-reply' };
+    return { code: 'internal' };
 }
 
 /** The node refused the transaction before the mempool and no fee was spent. */

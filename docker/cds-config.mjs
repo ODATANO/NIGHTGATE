@@ -4,6 +4,10 @@
 // Prints the JSON on stdout. Exits 2 with a message on stderr when the environment is unusable.
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const { redactUrlCredentials } = createRequire(import.meta.url)('../srv/utils/redact-url.js');
 
 // Splits the URL into the pg Pool fields that `@cap-js/postgres` takes. Supported sslmode values are disable, require and verify-full.
 // require encrypts but does not check the certificate. Other modes are refused, because JSON config cannot express them exactly.
@@ -11,7 +15,7 @@ export function postgresCredentials(url) {
     let u;
     try { u = new URL(url); } catch { throw new Error('NIGHTGATE_DB_URL is not a valid URL'); }
     if (!/^postgres(ql)?:$/i.test(u.protocol)) {
-        throw new Error(`NIGHTGATE_DB_URL must be a postgres:// URL (got '${url.replace(/:\/\/[^@]*@/, '://***@').slice(0, 40)}…'); for SQLite use NIGHTGATE_DB_PATH`);
+        throw new Error(`NIGHTGATE_DB_URL must be a postgres:// URL (got '${redactUrlCredentials(url)}'); for SQLite use NIGHTGATE_DB_PATH`);
     }
     const database = decodeURIComponent(u.pathname.replace(/^\//, ''));
     if (!u.hostname || !database) throw new Error('NIGHTGATE_DB_URL needs a host and a database name (postgres://user:pw@host:5432/db)');
@@ -72,7 +76,7 @@ export function authConfig(env = process.env) {
     return { kind: 'basic', impl: '@odatano/cap-auth', realm: 'nightgate', users: { [user]: { password, roles } } };
 }
 
-/** CAP finds `@cap-js/postgres` only among devDependencies outside production, so the image injects the kind from its package.json. */
+/** The `postgres` kind as `@cap-js/postgres` declares it. Passing it along makes the binding independent of CAP's plugin loading. */
 export function postgresKind() {
     let pkg;
     try { pkg = createRequire(import.meta.url)('@cap-js/postgres/package.json'); }
@@ -80,6 +84,21 @@ export function postgresKind() {
     const kind = pkg?.cds?.requires?.kinds?.postgres;
     if (!kind?.impl) throw new Error('@cap-js/postgres/package.json carries no cds.requires.kinds.postgres definition');
     return kind;
+}
+
+/** Binds `cds` like the image does: to NIGHTGATE_DB_URL, else to a SQLite file, which must exist.
+ *  The file is the first of `positional`, else NIGHTGATE_DB_PATH, else the package's `db/midnight.db`. */
+export function bindDatabase(cds, { positional, env = process.env } = {}) {
+    if (String(env.NIGHTGATE_DB_URL ?? '').trim()) {
+        cds.env.requires.kinds = { ...(cds.env.requires.kinds ?? {}), postgres: postgresKind() };
+        cds.env.requires.db = databaseConfig(env);
+        return;
+    }
+    const file = path.resolve(positional?.[0] || env.NIGHTGATE_DB_PATH || fileURLToPath(new URL('../db/midnight.db', import.meta.url)));
+    if (!fs.existsSync(file)) {
+        throw new Error(`no database at ${file} (${positional ? 'pass the path as an argument, ' : ''}set NIGHTGATE_DB_PATH, or NIGHTGATE_DB_URL for PostgreSQL)`);
+    }
+    cds.env.requires.db = databaseConfig({ ...env, NIGHTGATE_DB_PATH: file });
 }
 
 // CAP logs every request header except the masked ones. The image adds the agent token here, so the mask holds before the server module loads.

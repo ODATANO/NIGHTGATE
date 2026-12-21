@@ -1,47 +1,43 @@
-/**
- * The typed config table (`srv/utils/config-table.ts` + `config.ts`): one
- * parser for every knob, the CAP mapping, the worker snapshot, and the docs
- * pinned to the table.
- */
+/** The typed config table of srv/utils/config-table.ts and config.ts: one parser per setting, the CAP mapping,
+ *  the worker snapshot, and the docs that list the table. */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import {
-    CONFIG_TABLE, camelConfigKey, capConfigKey, capConfigValue, formerCapKeys, formerEnvKeys, parseConfigValue, configSpec, configTableMarkdownRows, resolveConfigTable
+    CONFIG_TABLE, camelConfigKey, capConfigKey, capConfigValue, formerCapKeys, formerEnvKeys, parseConfigValue, configSpec, configTableMarkdownRows, enumConfigValue, resolveConfigTable
 } from '../../srv/utils/config-table';
 import {
     __resetConfigForTests, configMs, configNumber, configInt, configBool, configFlag, configString, configEnum, configList,
-    configIsSet, pinResolvedConfig, resolvedConfigSnapshot, setConfigOverrideSource, setConfigWarnSink, configNumberFrom
+    configIsSet, resolvedConfigSnapshot, setConfigOverrideSource, setConfigWarnSink, configNumberFrom
 } from '../../srv/utils/config';
 
 const KEYS = ['NIGHTGATE_WORKER_RPC_TIMEOUT_MS', 'NIGHTGATE_SAVE_INTERVAL_MS', 'NIGHTGATE_CRAWLER_ENABLED', 'NIGHTGATE_PROVING_MODE',
     'NIGHTGATE_FEE_SPONSOR_SESSIONS', 'NIGHTGATE_PREWARM_STALL_MS', 'NIGHTGATE_SIGNING_RATE_LIMIT', 'NIGHTGATE_WORKER_YOUNG_GEN_MB',
     'NIGHTGATE_SPONSOR_ALLOW_DEPLOY', 'NIGHTGATE_INSTANCE_ID'];
-const saved: Record<string, string | undefined> = {};
 let warnings: string[] = [];
 
 beforeEach(() => {
-    for (const k of KEYS) { saved[k] = process.env[k]; delete process.env[k]; }
+    for (const k of KEYS) vi.stubEnv(k, undefined);
     __resetConfigForTests();
     warnings = [];
     setConfigWarnSink((m) => warnings.push(m));
 });
 afterEach(() => {
-    for (const k of KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
     __resetConfigForTests();
 });
 
 describe('config table: parsing rules', () => {
     it('an empty value is unset: the default applies, never 0', () => {
-        process.env.NIGHTGATE_PREWARM_STALL_MS = '';
+        vi.stubEnv('NIGHTGATE_PREWARM_STALL_MS', '');
         expect(configMs('NIGHTGATE_PREWARM_STALL_MS')).toBe(600000);
-        process.env.NIGHTGATE_SAVE_INTERVAL_MS = '   ';
+        vi.stubEnv('NIGHTGATE_SAVE_INTERVAL_MS', '   ');
         expect(configMs('NIGHTGATE_SAVE_INTERVAL_MS')).toBe(60000);
         expect(warnings).toEqual([]);
     });
 
     it('a non-numeric value warns once and keeps the default (a mistyped timeout cannot fire immediately)', () => {
-        process.env.NIGHTGATE_WORKER_RPC_TIMEOUT_MS = 'abc';
+        vi.stubEnv('NIGHTGATE_WORKER_RPC_TIMEOUT_MS', 'abc');
         expect(configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).toBe(1800000);
         expect(configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).toBe(1800000);
         expect(warnings).toHaveLength(1);
@@ -50,43 +46,60 @@ describe('config table: parsing rules', () => {
     });
 
     it('below the minimum is invalid (default), above the maximum is clamped, both with a warning', () => {
-        process.env.NIGHTGATE_SAVE_INTERVAL_MS = '10';
+        vi.stubEnv('NIGHTGATE_SAVE_INTERVAL_MS', '10');
         expect(configMs('NIGHTGATE_SAVE_INTERVAL_MS')).toBe(60000);
-        process.env.NIGHTGATE_PREWARM_STALL_MS = '-5';
+        vi.stubEnv('NIGHTGATE_PREWARM_STALL_MS', '-5');
         expect(configMs('NIGHTGATE_PREWARM_STALL_MS')).toBe(600000);
-        process.env.NIGHTGATE_WORKER_YOUNG_GEN_MB = '99999';
+        vi.stubEnv('NIGHTGATE_WORKER_YOUNG_GEN_MB', '99999');
         expect(configNumber('NIGHTGATE_WORKER_YOUNG_GEN_MB')).toBe(2048);
         expect(warnings.some(w => /below the minimum/.test(w))).toBe(true);
         expect(warnings.some(w => /above the maximum/.test(w))).toBe(true);
     });
 
+    it('a timer setting ends at the longest Node timer, the session lifetime at one year', () => {
+        const thirtyDays = 30 * 24 * 3_600_000;
+        vi.stubEnv('NIGHTGATE_SAVE_INTERVAL_MS', String(thirtyDays));
+        expect(configMs('NIGHTGATE_SAVE_INTERVAL_MS')).toBe(2 ** 31 - 1);
+        vi.stubEnv('NIGHTGATE_SESSION_TTL_MS', String(thirtyDays));
+        expect(configMs('NIGHTGATE_SESSION_TTL_MS')).toBe(thirtyDays);
+        vi.stubEnv('NIGHTGATE_SESSION_TTL_MS', String(400 * 24 * 3_600_000));
+        expect(configMs('NIGHTGATE_SESSION_TTL_MS')).toBe(365 * 24 * 3_600_000);
+    });
+
     it('booleans accept true/false, 1/0, yes/no, on/off and warn on anything else', () => {
         for (const [raw, want] of [['true', true], ['1', true], ['yes', true], ['ON', true], ['false', false], ['0', false], ['no', false], ['off', false]] as const) {
-            process.env.NIGHTGATE_CRAWLER_ENABLED = raw;
+            vi.stubEnv('NIGHTGATE_CRAWLER_ENABLED', raw);
             expect(configBool('NIGHTGATE_CRAWLER_ENABLED'), raw).toBe(want);
         }
-        process.env.NIGHTGATE_CRAWLER_ENABLED = 'maybe';
+        vi.stubEnv('NIGHTGATE_CRAWLER_ENABLED', 'maybe');
         expect(configBool('NIGHTGATE_CRAWLER_ENABLED')).toBeUndefined();
         expect(warnings.at(-1)).toMatch(/is not a boolean/);
-        delete process.env.NIGHTGATE_CRAWLER_ENABLED;
+        vi.stubEnv('NIGHTGATE_CRAWLER_ENABLED', undefined);
         expect(configBool('NIGHTGATE_CRAWLER_ENABLED')).toBeUndefined();   // tri-state: unset
         expect(configFlag('NIGHTGATE_SPONSOR_ALLOW_SWAPS')).toBe(false);   // defaulted
     });
 
     it('enums match case-insensitively and report the canonical spelling', () => {
-        process.env.NIGHTGATE_PROVING_MODE = 'WASM';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'WASM');
         expect(configEnum('NIGHTGATE_PROVING_MODE')).toBe('wasm');
-        process.env.NIGHTGATE_PROVING_MODE = 'gpu';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'gpu');
         expect(configEnum('NIGHTGATE_PROVING_MODE')).toBeUndefined();
         expect(warnings.at(-1)).toMatch(/is not one of server \| wasm/);
-        process.env.NIGHTGATE_PROVING_MODE = 'Server';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'Server');
         expect(configEnum('NIGHTGATE_PROVING_MODE')).toBe('server');
     });
 
+    it('enumConfigValue gives a raw value as the table spells it, and nothing for a value the table does not list', () => {
+        expect(enumConfigValue('NIGHTGATE_PROVING_MODE', ' WASM ')).toBe('wasm');
+        expect(enumConfigValue('NIGHTGATE_SUBMIT_WAIT', 'Finalized')).toBe('finalized');
+        expect(enumConfigValue('NIGHTGATE_PROVING_MODE', 'gpu')).toBeUndefined();
+        expect(enumConfigValue('NIGHTGATE_PROVING_MODE', '')).toBeUndefined();
+    });
+
     it('lists split on commas and drop blanks', () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = ' a , ,b,';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', ' a , ,b,');
         expect(configList('NIGHTGATE_FEE_SPONSOR_SESSIONS')).toEqual(['a', 'b']);
-        delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
         expect(configList('NIGHTGATE_FEE_SPONSOR_SESSIONS')).toEqual([]);
     });
 
@@ -165,7 +178,7 @@ describe('config table: CAP mapping', () => {
     it('the lifetime of a wallet session is a checked number, whatever form the configuration gives it', () => {
         const ttl = (env: Record<string, string>, overrides?: Record<string, unknown>) => resolveConfigTable(env, overrides).values.NIGHTGATE_SESSION_TTL_MS;
         expect(ttl({})).toBe(86_400_000);
-        // Text from the CDS configuration used to be added to the clock as text, which broke connectWallet.
+        // Text from the CDS configuration becomes a number, so it is never added to the clock as text.
         expect(ttl({}, { sessionTtlMs: '3600000' })).toBe(3_600_000);
         expect(ttl({ NIGHTGATE_SESSION_TTL_MS: '120000' }, { sessionTtlMs: 3_600_000 })).toBe(120_000);
         // Below the minimum of one minute the default applies, with a warning.
@@ -189,7 +202,7 @@ describe('config table: CAP mapping', () => {
         setConfigOverrideSource(() => ({ workerRpcTimeoutMs: 5000, encryptionKey: 'nope' }));
         expect(configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).toBe(5000);
         expect(configIsSet('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).toBe(true);
-        process.env.NIGHTGATE_WORKER_RPC_TIMEOUT_MS = '7000';
+        vi.stubEnv('NIGHTGATE_WORKER_RPC_TIMEOUT_MS', '7000');
         expect(configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).toBe(7000);
         expect(resolveConfigTable({}, { encryptionKey: 'nope' }).values.ENCRYPTION_KEY).toBeUndefined();
         expect(resolveConfigTable({}, { receiptSigningKey: 'a'.repeat(64) }).values.NIGHTGATE_RECEIPT_SIGNING_KEY).toBeUndefined();
@@ -197,18 +210,38 @@ describe('config table: CAP mapping', () => {
 });
 
 describe('config table: the worker reads the resolved snapshot, not its env', () => {
-    it('a pinned snapshot answers every accessor and the env is ignored', () => {
-        process.env.NIGHTGATE_SAVE_INTERVAL_MS = '20000';
+    /** Reads settings in a worker thread that gets `config` as the wallet worker does, with its own env. Loads the built config.js. */
+    const readInWorker = (config: Record<string, unknown>, keys: string[]) => new Promise<unknown>((resolve, reject) => {
+        const worker = new Worker(
+            "const { parentPort, workerData } = require('node:worker_threads');"
+                + 'parentPort.postMessage(workerData.keys.map(key => require(workerData.module).configMs(key)));',
+            {
+                eval: true,
+                workerData: { config, keys, module: path.resolve(__dirname, '../../srv/utils/config.js') },
+                env: { ...process.env, NIGHTGATE_SAVE_INTERVAL_MS: '30000' }
+            }
+        );
+        worker.once('message', (values) => { resolve(values); void worker.terminate(); });
+        worker.once('error', reject);
+    });
+
+    it('the snapshot of the main thread answers in the worker and the env there is ignored', async () => {
+        vi.stubEnv('NIGHTGATE_SAVE_INTERVAL_MS', '20000');
         const snapshot = resolvedConfigSnapshot();
         expect(snapshot.NIGHTGATE_SAVE_INTERVAL_MS).toBe(20000);
         expect(Object.keys(snapshot)).not.toContain('ENCRYPTION_KEY');
         expect(Object.keys(snapshot)).not.toContain('ENCRYPTION_KEYS');
-        pinResolvedConfig(snapshot);
-        process.env.NIGHTGATE_SAVE_INTERVAL_MS = '30000';
-        expect(configMs('NIGHTGATE_SAVE_INTERVAL_MS')).toBe(20000);
-        // a key the (older) main thread did not send keeps its default
-        pinResolvedConfig({ NIGHTGATE_SAVE_INTERVAL_MS: 20000 });
-        expect(configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).toBe(1800000);
+        expect(await readInWorker(snapshot, ['NIGHTGATE_SAVE_INTERVAL_MS'])).toEqual([20000]);
+    });
+
+    it('a key the CAP block sets reaches the worker without an env variable', async () => {
+        setConfigOverrideSource(() => ({ proofTimeoutMs: 900000 }));
+        const snapshot = resolvedConfigSnapshot();
+        expect(await readInWorker(snapshot, ['NIGHTGATE_PROOF_TIMEOUT_MS'])).toEqual([900000]);
+    });
+
+    it('a key the main thread did not send keeps its default in the worker', async () => {
+        expect(await readInWorker({ NIGHTGATE_SAVE_INTERVAL_MS: 20000 }, ['NIGHTGATE_WORKER_RPC_TIMEOUT_MS'])).toEqual([1800000]);
     });
 });
 

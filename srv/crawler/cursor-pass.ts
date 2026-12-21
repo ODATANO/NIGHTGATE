@@ -83,7 +83,7 @@ export async function advancePassCursor(db: cds.DatabaseService, column: PassCur
     return advanced;
 }
 
-/** A pause between passes that `wake()` ends early, so a stop never waits out a long backoff. */
+/** A pause that `wake()` ends early. A wake while nobody sleeps is lost, so a loop checks its flag before it sleeps. */
 export class PassPause {
     private wakeUp: (() => void) | null = null;
 
@@ -103,4 +103,46 @@ export class PassPause {
     wake(): void {
         this.wakeUp?.();
     }
+}
+
+/** Runs `once` until `running()` is false. `once` answers the pause before the next run, and a stop never waits it out. */
+export async function runPassLoop(pause: PassPause, running: () => boolean, once: () => Promise<number>): Promise<void> {
+    while (running()) {
+        const delay = await once();
+        if (running()) await pause.sleep(delay);
+    }
+}
+
+/** Pairs the items of two lists that share a key, in list order. A key with different counts on the two sides gets no pair and is reported. */
+export function pairInOrder<A, B>(
+    mine: readonly A[],
+    theirs: readonly B[],
+    keyOfMine: (item: A) => string | null,
+    keyOfTheirs: (item: B) => string | null,
+    mismatch: (key: string, mine: number, theirs: number) => void
+): Array<{ mine: A; theirs: B }> {
+    const theirGroups = groupByKey(theirs, keyOfTheirs);
+    const pairs: Array<{ mine: A; theirs: B }> = [];
+    for (const [key, own] of groupByKey(mine, keyOfMine)) {
+        const matched = theirGroups.get(key);
+        if (!matched) continue;
+        if (matched.length !== own.length) {
+            mismatch(key, own.length, matched.length);
+            continue;
+        }
+        own.forEach((item, i) => pairs.push({ mine: item, theirs: matched[i] }));
+    }
+    return pairs;
+}
+
+function groupByKey<T>(items: readonly T[], keyOf: (item: T) => string | null): Map<string, T[]> {
+    const groups = new Map<string, T[]>();
+    for (const item of items) {
+        const key = keyOf(item);
+        if (key === null) continue;
+        const list = groups.get(key) ?? [];
+        list.push(item);
+        groups.set(key, list);
+    }
+    return groups;
 }

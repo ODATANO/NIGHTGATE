@@ -1,39 +1,27 @@
-/**
- * `checkSponsorableShape` with unshielded offers and `checkTransferShape` (wallet-worker):
- * a sponsored call may move the caller's own unshielded tokens into the contract under
- * public, checkable rules; a sponsored transfer is an offer and nothing else that nets to zero.
- */
+/** `checkSponsorableShape` with unshielded offers, and `checkTransferShape`. A sponsored call may move the caller's own unshielded tokens
+ *  into the contract under public rules. A sponsored transfer is one offer that nets to zero and nothing else. */
 
 import { describe, it, expect, beforeAll, vi } from 'vitest';
+import type { UnshieldedMove } from '../../srv/submission/submit-intent';
+import { offerBalance, unshieldedKey } from '../fixtures/ledger-balance';
 
 vi.mock('node:worker_threads', async () => {
-    const actual = await vi.importActual<any>('node:worker_threads');
-    return { ...actual, parentPort: { on: vi.fn(), postMessage: vi.fn() } };
+    const { workerThreadsWithFakeParentPort } = await vi.importActual<typeof import('../fixtures/fake-parent-port')>('../fixtures/fake-parent-port');
+    return workerThreadsWithFakeParentPort(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
 
-let workerExports: any;
+type WorkerModule = typeof import('../../srv/midnight/wallet-worker');
+/** A transaction as the sponsor checks read it. The stand-ins here carry only the fields the checks touch. */
+type CheckedTx = Parameters<WorkerModule['checkSponsorableShape']>[0];
+let workerExports: WorkerModule;
 beforeAll(async () => {
-    process.env.SKIP_AUTO_INIT = 'true';
     workerExports = await import('../../srv/midnight/wallet-worker.js');
 });
 
 const CALL = (address: string, entryPoint: string) => ({ address, entryPoint });
-const unshieldedKey = (raw: string) => ({ tag: 'unshielded', raw });
-// A ledger balance from the offers alone, as for a call that takes nothing in.
-function offerBalance(intents: Map<number, any>, segment: number): Map<unknown, unknown> {
-    const sums = new Map<string, bigint>();
-    for (const [id, intent] of intents) {
-        for (const [seg, key] of [[0, 'guaranteedUnshieldedOffer'], [id, 'fallibleUnshieldedOffer']] as const) {
-            if (seg !== segment) continue;
-            for (const i of intent?.[key]?.inputs ?? []) if (typeof i.value === 'bigint') sums.set(i.type, (sums.get(i.type) ?? 0n) + i.value);
-            for (const o of intent?.[key]?.outputs ?? []) if (typeof o.value === 'bigint') sums.set(o.type, (sums.get(o.type) ?? 0n) - o.value);
-        }
-    }
-    return new Map([...sums].map(([type, v]) => [unshieldedKey(type), v]));
-}
-function tx(intents: Array<Record<string, unknown>>, top: Record<string, unknown> = {}) {
+function tx(intents: Array<Record<string, unknown>>, top: Record<string, unknown> = {}): CheckedTx {
     const map = new Map(intents.map((i, n) => [n + 1, i]));
-    return { intents: map, imbalances: (segment: number) => offerBalance(map, segment), ...top };
+    return { intents: map, imbalances: (segment: number) => offerBalance(map, segment), ...top } as unknown as CheckedTx;
 }
 
 describe('unshielded offers next to a call', () => {
@@ -51,9 +39,9 @@ describe('unshielded offers next to a call', () => {
     const output = (value: bigint, owner: string, type = NIGHT) => ({ value, owner, type });
     const payIn = (inputs: unknown[], outputs: unknown[]) => tx([{ actions: [CALL(C, 'deposit')], fallibleUnshieldedOffer: { inputs, outputs } }]);
     const canonical = payIn([input(50n)], [output(10n, C), output(40n, ADDR_A)]);
-    const allowed = (t: unknown, extra: Record<string, unknown> = {}, patch?: Record<string, unknown>) => {
-        const collectUnshielded: unknown[] = [];
-        const calls = workerExports.checkSponsorableShape(patch ? { ...(t as object), ...patch } : t, 5000, [C], ['deposit'], {
+    const allowed = (t: CheckedTx, extra: Record<string, unknown> = {}, patch?: Record<string, unknown>) => {
+        const collectUnshielded: UnshieldedMove[] = [];
+        const calls = workerExports.checkSponsorableShape(patch ? { ...t, ...patch } as CheckedTx : t, 5000, [C], ['deposit'], {
             nightTokenType: NIGHT, allowUnshieldedOffers: true, addressFromKey, sponsorInputKeys: [SPONSOR_KEY], collectUnshielded, ...extra
         });
         return { calls, collectUnshielded };
@@ -119,6 +107,14 @@ describe('unshielded offers next to a call', () => {
         expect(() => allowed(canonical, { addressFromKey: undefined })).toThrow(/neither a sponsorable contract/);
     });
 
+    it('an output of zero value is no claimed payout and follows the rules of every other output', () => {
+        expect(() => allowed(payIn([input(50n)], [output(10n, C), output(40n, ADDR_A), output(0n, ADDR_B)])))
+            .toThrow(/pays b2b2b2b2b2b2b2b2…, which is neither a sponsorable contract nor an owner of its inputs/);
+        expect(() => allowed(payIn([], [output(0n, ADDR_B)]))).toThrow(/neither a sponsorable contract/);
+        expect(allowed(payIn([input(50n)], [output(10n, C), output(40n, ADDR_A), output(0n, ADDR_A)])).collectUnshielded)
+            .toEqual([{ type: NIGHT, amount: '10', to: C }]);
+    });
+
     it('moves NIGHT or a listed unshielded type, nothing else', () => {
         const credit = payIn([input(5n, KEY_A, CREDIT)], [output(5n, C, CREDIT)]);
         expect(() => allowed(credit)).toThrow(/token type cccccccccccccccc…, which is neither NIGHT nor in allowedUnshieldedTokenTypes/);
@@ -164,7 +160,7 @@ describe('unshielded offers next to a call', () => {
         });
 
         it('reads claims only from calls on the given contracts and skips unreadable entries', () => {
-            const actions = [claim([[NIGHT, ADDR_B, 30n]]), claim([[NIGHT, ADDR_A, 7n]], OTHER), { address: C, guaranteedTranscript: { effects: { claimedUnshieldedSpends: new Map<unknown, unknown>([['x', 1n], [[{ tag: 'shielded', raw: NIGHT }, { address: ADDR_A }], 2n]]) } } }];
+            const actions = [claim([[NIGHT, ADDR_B, 30n]]), claim([[NIGHT, ADDR_A, 7n]], OTHER), { address: C, guaranteedTranscript: { effects: { claimedUnshieldedSpends: new Map<unknown, unknown>([['x', 1n], [[{ tag: 'shielded', raw: NIGHT }, { address: ADDR_A }], 2n]]) } } }] as unknown as Parameters<WorkerModule['claimedPayouts']>[0];
             expect(workerExports.claimedPayouts(actions, new Set([C]))).toEqual(new Map([[`${NIGHT}:${ADDR_B}`, 30n]]));
             expect(workerExports.claimedPayouts(undefined, new Set([C]))).toEqual(new Map());
         });
@@ -174,7 +170,7 @@ describe('unshielded offers next to a call', () => {
         expect(() => allowed(tx([{ actions: [CALL(C, 'deposit')], fallibleUnshieldedOffer: { inputs: 'x', outputs: [] } }]))).toThrow(/not inspectable/);
         expect(() => allowed(payIn([input('ten')], [output(10n, C)]))).toThrow(/value that is not readable/);
         expect(() => allowed(canonical, {}, { imbalances: undefined })).toThrow(/not inspectable \(no imbalances\)/);
-        expect(() => allowed(canonical, {}, { imbalances: () => { throw new Error('segment does not exist'); } })).toThrow(/balance of segment 1 is not readable/);
+        expect(() => allowed(canonical, {}, { imbalances: () => { throw new Error('segment does not exist'); } })).toThrow(/the transaction has a balance of segment 1 that is not readable/);
         expect(() => allowed(canonical, {}, { imbalances: () => new Map() })).toThrow(/reports no balance of token type/);
     });
 });
@@ -188,7 +184,7 @@ describe('checkTransferShape', () => {
         guaranteedOffer: { inputs: [{ nullifier: nullifier(1) }], outputs: [{}, {}], transients: [], deltas: new Map(), ...over },
         imbalances: () => new Map([[T, 0n]]),
         ...top
-    });
+    }) as unknown as CheckedTx;
 
     it('accepts an offer and nothing else that nets to zero, and reports its inputs', () => {
         expect(workerExports.checkTransferShape(transfer(), 4)).toEqual({ inputs: 1, outputs: 2, nullifiers: [nullifier(1)] });
@@ -220,7 +216,7 @@ describe('checkUnshieldedTransferShape', () => {
     const offer = (inputs: unknown[], outputs: unknown[], signatures: unknown[] = inputs.map(() => ({}))) => ({ inputs, outputs, signatures });
     const pay = offer([input(50n)], [output(10n, ADDR_B), output(40n, ADDR_A)]);
     const send = (o: unknown = pay, key = 'fallibleUnshieldedOffer', intent: Record<string, unknown> = {}, top: Record<string, unknown> = {}) => tx([{ actions: [], [key]: o, ...intent }], top);
-    const check = (t: unknown, bytes = 600, options: Record<string, unknown> = {}) =>
+    const check = (t: CheckedTx, bytes = 600, options: Record<string, unknown> = {}) =>
         workerExports.checkUnshieldedTransferShape(t, bytes, { addressFromKey, sponsorInputKeys: [SPONSOR_KEY], ...options });
 
     it('reads type, amount and recipient from the offer, with or without change', () => {
@@ -277,7 +273,7 @@ describe('checkUnshieldedTransferShape', () => {
         expect(() => check(send(offer([input('ten')], [output(10n, ADDR_B)])))).toThrow(/value that is not readable/);
         expect(() => check(send(offer([{ ...input(50n), owner: { tag: 'schnorr', value: 'zz' } }], [output(50n, ADDR_B)])))).toThrow(/input without a readable owner key/);
         expect(() => check(send(offer([input(50n)], [output(50n, 'short')])))).toThrow(/output without a readable owner/);
-        expect(() => check({ intents: undefined, imbalances: () => new Map() })).toThrow(/not inspectable \(no intents\)/);
+        expect(() => check({ intents: undefined, imbalances: () => new Map() } as unknown as CheckedTx)).toThrow(/not inspectable \(no intents\)/);
         expect(() => workerExports.checkUnshieldedTransferShape(tx([{ actions: [] }]), 600, { addressFromKey }, 'not a transfer')).toThrow(/^not a transfer: the transfer carries no unshielded offer/);
     });
 });

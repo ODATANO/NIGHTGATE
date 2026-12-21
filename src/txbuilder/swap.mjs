@@ -1,12 +1,15 @@
 // Swaps of private tokens between two wallets, without a contract. Each side builds and proves one half.
 // Two matching halves join into one transaction, so both sides trade or neither does. The sponsor pays the fee.
-// SPDX-License-Identifier: Apache-2.0
 
 import { createRequire } from 'node:module';
-import { assertIndexerAnswers, gatewayIndexerUrls } from './api-provider.mjs';
+import { assertIndexerAnswers, indexerUrlsFor } from './api-provider.mjs';
+import { sealTx, openTx, syncedAtLedger9 } from './wallet-tx.mjs';
+import { loadSwapSdk } from './wallet-sdk.mjs';
+import { WALLET_COST_PARAMETERS } from '../shared/wallet-costs.mjs';
 
 const require = createRequire(import.meta.url);
 const { assertSeedHex, bareHex, HEX64_RE } = require('../../srv/utils/hex-patterns.js');
+const { deserializeProven, shieldedTransferShape, swapHalfShape } = require('../../srv/midnight/transaction-shapes.js');
 
 /** Prefix of an offer file, the text form of a swap half. */
 export const SWAP_OFFER_PREFIX = 'swapoffer';
@@ -14,9 +17,9 @@ export const SWAP_OFFER_PREFIX = 'swapoffer';
 const offerFile = () => require('../../srv/utils/offer-file.js');
 const midnightAddress = () => require('../../srv/utils/midnight-address.js');
 const loadLedger = () => import('@midnightntwrk/ledger-v9');
-import { sealTx, openTx, shieldedKeysByEpoch, syncedAtLedger9 } from './wallet-tx.mjs';
 
-function rawTokenTypeOf(value, name) {
+/** A raw token type as 64 lowercase hex characters. Throws for anything else; `name` is what the message calls the value. */
+export function rawTokenTypeOf(value, name) {
     const type = bareHex(value);
     if (!HEX64_RE.test(type)) throw new Error(`${name} must be a raw token type (64 hex)`);
     return type;
@@ -33,52 +36,23 @@ function legOf(leg, name) {
     return { tokenType: rawTokenTypeOf(leg?.tokenType, `${name}.tokenType`), amount: amountOf(leg?.amount, `${name}.amount`) };
 }
 
-export const sizeOf = (v) => (Array.isArray(v) ? v.length : typeof v?.size === 'number' ? v.size : typeof v?.length === 'number' ? v.length : null);
+/** Throws `<what>: it <why>`, the form of every shape refusal here. */
+export const refusalOf = (what) => (why) => { throw new Error(`${what}: it ${why}`); };
 
-/** Reads what a swap half gives and wants from the transaction itself.
- *  Throws unless it is a plain half that gives one token type and wants another, as the sponsor requires. */
+/** Reads what a swap half gives and wants from the transaction itself, by the sponsor's rule.
+ *  A sponsor also limits the coins a half spends. That limit is its own setting, so the caller checks it. */
 export function readSwapTerms(tx) {
-    const refuse = (why) => { throw new Error(`not a swap half: ${why}`); };
-    if (tx?.intents !== undefined && tx?.intents !== null && sizeOf(tx.intents) !== 0) refuse('it carries an intent (a contract call, unshielded value or dust actions)');
-    if (tx?.fallibleOffer !== undefined && tx?.fallibleOffer !== null && sizeOf(tx.fallibleOffer) !== 0) refuse('it carries a fallible offer');
-    const offer = tx?.guaranteedOffer;
-    if (!offer || !Array.isArray(offer.inputs) || !Array.isArray(offer.outputs)) refuse('it carries no guaranteed offer');
-    if (sizeOf(offer.transients ?? []) !== 0) refuse('it carries a transient coin');
-    if ([...offer.inputs, ...offer.outputs].some((coin) => coin?.contractAddress !== undefined && coin?.contractAddress !== null)) {
-        refuse('it carries a contract-owned coin');
-    }
-    const deltas = typeof offer.deltas?.entries === 'function' ? Array.from(offer.deltas.entries()) : null;
-    if (!deltas) refuse('its offer exposes no deltas');
-    const gives = deltas.filter(([, v]) => typeof v === 'bigint' && v > 0n);
-    const wants = deltas.filter(([, v]) => typeof v === 'bigint' && v < 0n);
-    if (gives.length + wants.length !== deltas.length) refuse('its offer exposes a delta that is not a non-zero amount');
-    if (gives.length !== 1 || wants.length !== 1) refuse(`it gives ${gives.length} token type(s) and wants ${wants.length}; a half gives one and wants one`);
-    const terms = {
-        gives: { tokenType: rawTokenTypeOf(gives[0][0], 'the given type'), amount: gives[0][1] },
-        wants: { tokenType: rawTokenTypeOf(wants[0][0], 'the wanted type'), amount: -wants[0][1] }
-    };
-    if (terms.gives.tokenType === terms.wants.tokenType) refuse('it gives and wants the same token type');
-    return { ...terms, inputs: offer.inputs.length, outputs: offer.outputs.length };
+    const { give, want, inputs, outputs } = swapHalfShape(tx, refusalOf('not a swap half'));
+    return { gives: { tokenType: give[0], amount: give[1] }, wants: { tokenType: want[0], amount: want[1] }, inputs, outputs };
 }
 
 /** A plain transfer as the sponsor accepts it: an offer and nothing else that nets to zero. Throws otherwise; recipient and amount are commitments. */
 export function readTransferShape(tx) {
-    const refuse = (why) => { throw new Error(`not a transfer: ${why}`); };
-    if (tx?.intents !== undefined && tx?.intents !== null && sizeOf(tx.intents) !== 0) refuse('it carries an intent (a contract call, unshielded value or dust actions)');
-    if (tx?.fallibleOffer !== undefined && tx?.fallibleOffer !== null && sizeOf(tx.fallibleOffer) !== 0) refuse('it carries a fallible offer');
-    const offer = tx?.guaranteedOffer;
-    if (!offer || !Array.isArray(offer.inputs) || !Array.isArray(offer.outputs)) refuse('it carries no guaranteed offer');
-    if (sizeOf(offer.transients ?? []) !== 0) refuse('it carries a transient coin');
-    if ([...offer.inputs, ...offer.outputs].some((coin) => coin?.contractAddress !== undefined && coin?.contractAddress !== null)) refuse('it carries a contract-owned coin');
-    if (offer.inputs.length < 1) refuse('it spends no coin');
-    if (offer.outputs.length < 1 || offer.outputs.length > 2) refuse(`it creates ${offer.outputs.length} coins; a transfer creates the recipient's coin and at most its change`);
-    // The ledger drops zero entries from the deltas, so a transfer shows none.
-    if (sizeOf(offer.deltas) !== 0) refuse('it does not net to zero (a net change in a type makes it a swap half)');
-    return { inputs: offer.inputs.length, outputs: offer.outputs.length };
+    return shieldedTransferShape(tx, refusalOf('not a transfer'));
 }
 
-/** Default limit of coins one half may spend. Matches the sponsor's default. */
-export const SWAP_MAX_INPUTS = 4;
+/** Default limit of coins one half may spend: the sponsor's default of NIGHTGATE_SPONSOR_MAX_INPUTS. */
+export const SWAP_MAX_INPUTS = require('../../srv/utils/config-table.js').configSpec('NIGHTGATE_SPONSOR_MAX_INPUTS').default;
 
 const byValue = (a, b) => (a.value < b.value ? -1 : a.value > b.value ? 1 : 0);
 
@@ -121,16 +95,9 @@ export async function encodeOffer(txOrBytes) {
 /** Decodes an offer file, base64 or bytes into a transaction. `bound` tells whether it is sealed, and offer files always are. */
 export async function decodeOffer(input) {
     const bytes = input instanceof Uint8Array ? input : await offerFile().transactionBytesOf(String(input ?? ''));
-    const ledger = await loadLedger();
-    const errors = [];
-    for (const binding of ['binding', 'pre-binding']) {
-        try {
-            return { tx: ledger.Transaction.deserialize('signature', 'proof', binding, bytes), bound: binding === 'binding', bytes };
-        } catch (e) {
-            errors.push(`${binding}: ${String(e?.message ?? e).slice(0, 60)}`);
-        }
-    }
-    throw new Error(`not a proven transaction (${bytes.length} bytes; ${errors.join(' | ')})`);
+    const out = deserializeProven(await loadLedger(), bytes);
+    if ('tx' in out) return { ...out, bytes };
+    throw new Error(`not a proven transaction (${bytes.length} bytes; ${out.failures.map(([binding, error]) => `${binding}: ${error.slice(0, 60)}`).join(' | ')})`);
 }
 
 export const latest = (observable, what, timeoutMs = 10_000) => new Promise((resolve, reject) => {
@@ -147,29 +114,27 @@ export const latest = (observable, what, timeoutMs = 10_000) => new Promise((res
     timer = setTimeout(() => { if (!done) { done = true; try { sub.unsubscribe?.(); } catch { /* gone */ } reject(new Error(`no ${what} within ${timeoutMs} ms`)); } }, timeoutMs);
 });
 
-/** Returns the proving service. In `server` mode the proof server sees the coins you spend. */
-export async function swapProvingService({ provingMode = 'wasm', proofServerUrl, proverMaterialDir, onProgress } = {}) {
-    if (provingMode !== 'wasm' && provingMode !== 'server') throw new Error(`provingMode must be 'wasm' or 'server' (got ${String(provingMode)})`);
-    const proving = await import('@midnightntwrk/wallet-sdk-capabilities/proving');
-    if (provingMode === 'wasm') {
-        const { createProverMaterialProvider } = await import('./prover-material.mjs');
-        return proving.makeV9WasmProvingService({ keyMaterialProvider: createProverMaterialProvider({ dir: proverMaterialDir, onProgress }) });
-    }
-    if (!proofServerUrl) throw new Error("provingMode 'server' requires proofServerUrl (a proof server YOU run; it sees the coins you spend)");
-    return proving.makeV9ServerProvingService({ provingServerUrl: new URL(proofServerUrl) });
+/** Releases what a proven transaction reserved in a wallet or a facade. `bound` tells whether the transaction is sealed. */
+export async function revertProven(wallet, tx, bound, forks) {
+    await wallet.revertTransaction(await sealTx(bound ? 'Finalized' : 'Unbound', tx, forks));
+}
+
+/** A lane that runs its tasks one at a time, in the order given. A failed task does not hold up the next. */
+export function serialLane() {
+    let queue = Promise.resolve();
+    return (fn) => {
+        const run = queue.then(fn, fn);
+        queue = run.catch(() => { /* the caller has the error */ });
+        return run;
+    };
 }
 
 /** Creates a wallet for swapping that syncs only the seed's shielded coins. The seed never leaves this process.
- *  It needs `indexerHttpUrl`, or an `api` with a gateway key to sync through the gateway's indexer. */
+ *  It needs `indexerHttpUrl` and `indexerWsUrl`, or an `api` with a gateway key to sync through the gateway's indexer. */
 export async function createSwapWallet(opts) {
     const { seedHex, networkId = 'mainnet', accountIndex = 0, nodeUrl, walletState } = opts ?? {};
     assertSeedHex(seedHex, 'createSwapWallet');
-    let { indexerHttpUrl, indexerWsUrl } = opts ?? {};
-    if (!indexerHttpUrl || !indexerWsUrl) {
-        const lane = gatewayIndexerUrls(opts?.api);
-        if (!lane) throw new Error('createSwapWallet: indexerHttpUrl and indexerWsUrl are required, or api as the connect() options with a gateway key (token: oda_…), which syncs through the gateway');
-        ({ indexerHttpUrl, indexerWsUrl } = lane);
-    }
+    const { indexerHttpUrl, indexerWsUrl } = indexerUrlsFor(opts, 'createSwapWallet');
     const provingMode = opts.provingMode ?? 'wasm';
     if (provingMode !== 'wasm' && provingMode !== 'server') throw new Error(`createSwapWallet: provingMode must be 'wasm' or 'server' (got ${String(provingMode)})`);
     if (provingMode === 'server' && !opts.proofServerUrl) throw new Error("createSwapWallet: provingMode 'server' requires proofServerUrl (a proof server YOU run; it sees the coins you spend)");
@@ -177,30 +142,17 @@ export async function createSwapWallet(opts) {
     if (!Number.isInteger(maxInputs) || maxInputs < 1) throw new Error(`createSwapWallet: maxInputs must be a positive integer (got ${String(opts.maxInputs)})`);
     await assertIndexerAnswers(indexerHttpUrl, 'createSwapWallet');
 
-    const sdk = opts.sdk ?? {
-        ledger: await loadLedger(),
-        shielded: await import('@midnightntwrk/wallet-sdk-shielded'),
-        shieldedV1: await import('@midnightntwrk/wallet-sdk-shielded/v1'),
-        shieldedV2: await import('@midnightntwrk/wallet-sdk-shielded/v2'),
-        chainVersion: await import('@midnightntwrk/wallet-sdk-capabilities/chainVersion'),
-        shieldedKeysByEpoch,
-        abstractions: await import('@midnightntwrk/wallet-sdk-abstractions'),
-        facade: await import('@midnightntwrk/wallet-sdk-facade'),
-        addressFormat: await import('@midnightntwrk/wallet-sdk-address-format'),
-        provingService: await swapProvingService({ provingMode, proofServerUrl: opts.proofServerUrl, proverMaterialDir: opts.proverMaterialDir, onProgress: opts.onProgress }),
-        deriveRoleSeeds: require('../../srv/utils/wallet-hd.js').deriveRoleSeeds
-    };
+    const sdk = await loadSwapSdk({ provingMode, proofServerUrl: opts.proofServerUrl, proverMaterialDir: opts.proverMaterialDir, onProgress: opts.onProgress });
     const roleSeeds = await sdk.deriveRoleSeeds(new Uint8Array(Buffer.from(seedHex, 'hex')), accountIndex);
     const keys = sdk.ledger.ZswapSecretKeys.fromSeed(roleSeeds.zswap);
 
     const configuration = {
         networkId,
-        // Where ledger 9 starts on the chain. The SDK's default fits chains that began on it.
-        forks: opts.forks ?? sdk.facade.DefaultForkSchedule,
+        forks: sdk.facade.DefaultForkSchedule,
         ...(nodeUrl ? { relayURL: new URL(nodeUrl) } : {}),
         indexerClientConnection: { indexerHttpUrl, indexerWsUrl },
         txHistoryStorage: new sdk.abstractions.InMemoryTransactionHistoryStorage(sdk.facade.WalletEntrySchema, sdk.facade.mergeWalletEntries),
-        costParameters: { additionalFeeOverhead: 1n, feeBlocksMargin: 5 }
+        costParameters: WALLET_COST_PARAMETERS
     };
     // The wallet asks for coins one at a time, so only one half may be built at a time.
     let plan = null;
@@ -214,14 +166,9 @@ export async function createSwapWallet(opts) {
     const wallet = walletState ? Wallet.restore(walletState) : await Wallet.startWithSeed(roleSeeds.zswap);
     await wallet.start(await sdk.shieldedKeysByEpoch(roleSeeds.zswap));
     // The wallet hands out and takes back transactions as sealed handles.
-    const revertBuilt = async (tx, bound) => wallet.revertTransaction(await sealTx(bound ? 'Finalized' : 'Unbound', tx, configuration.forks));
+    const revertBuilt = (tx, bound) => revertProven(wallet, tx, bound, configuration.forks);
     const freeCoins = async () => ((await latest(wallet.state, 'wallet state'))?.availableCoins ?? []).map((c) => c.coin);
-    let queue = Promise.resolve();
-    const oneAtATime = (fn) => {
-        const run = queue.then(fn, fn);
-        queue = run.catch(() => { /* the caller has the error */ });
-        return run;
-    };
+    const oneAtATime = serialLane();
     // The instance for createTxBuilder({ shieldedWallet }). Its coin picks run in the halves' lane,
     // so a builder's balancing never uses a half's plan and a half never loses a slot to it.
     const shieldedWallet = new Proxy(wallet, {
@@ -236,15 +183,35 @@ export async function createSwapWallet(opts) {
     const ownAddress = await wallet.getAddress();
     const address = sdk.addressFormat.MidnightBech32m.encode(networkId, ownAddress).toString();
 
-    const handover = async (proven, bind) => {
-        const tx = bind ? proven.bind() : proven;
-        const bytes = new Uint8Array(tx.serialize());
-        return {
-            tx, bound: bind, serializedBytes: bytes.length,
-            halfB64: Buffer.from(bytes).toString('base64'),
-            // Only a sealed half has an offer file.
-            ...(bind ? { offer: await offerFile().encodeOfferFile(bytes) } : {})
-        };
+    // Builds and proves one offer that spends `give` and creates `outputs`. `check` reads the proven transaction, `shape` makes the answer.
+    // `says` carries the words of the two error messages: the caller's name, its verb and what it builds.
+    const buildOffer = async (says, give, outputs, bind, check, shape) => {
+        const spendable = spendableWithin(await freeCoins(), give.tokenType, maxInputs);
+        if (spendable < give.amount) {
+            throw new Error(`${says.who}: ${says.doing} ${give.amount} of ${give.tokenType.slice(0, 16)} needs more than ${maxInputs} coins; the ${maxInputs} largest free coins hold ${spendable}`);
+        }
+        plan = { remaining: give.amount, slots: maxInputs };
+        let handle;
+        try {
+            handle = await wallet.initSwap({ [give.tokenType]: give.amount }, outputs);
+        } finally {
+            plan = null;
+        }
+        try {
+            const unproven = await openTx(handle);
+            const inputs = unproven?.guaranteedOffer?.inputs?.length;
+            if (Number.isInteger(inputs) && inputs > maxInputs) throw new Error(`${says.who}: the ${says.what} spends ${inputs} coins, more than the ${maxInputs} a sponsor accepts`);
+            const proven = await sdk.provingService.prove(unproven);
+            const read = check(proven);
+            const tx = bind ? proven.bind() : proven;
+            const bytes = new Uint8Array(tx.serialize());
+            const built = { tx, bound: bind, serializedBytes: bytes.length };
+            // The wallet keeps the coins reserved until the transaction lands or `revert` is called.
+            return { ...(await shape(built, bytes, read)), revert: () => revertBuilt(tx, bind) };
+        } catch (e) {
+            await wallet.revertTransaction(handle).catch(() => { /* the build error is the one to report */ });
+            throw e;
+        }
     };
 
     // A transfer is a swap of a type against itself to another address: the same build, no offer file.
@@ -257,68 +224,31 @@ export async function createSwapWallet(opts) {
         } catch (e) {
             throw new Error(`buildTransfer: to is not a shielded address of ${networkId}: ${e?.message ?? String(e)}`, { cause: e });
         }
-        const spendable = spendableWithin(await freeCoins(), leg.tokenType, maxInputs);
-        if (spendable < leg.amount) {
-            throw new Error(`buildTransfer: sending ${leg.amount} of ${leg.tokenType.slice(0, 16)} needs more than ${maxInputs} coins; the ${maxInputs} largest free coins hold ${spendable}`);
-        }
-        plan = { remaining: leg.amount, slots: maxInputs };
-        let handle;
-        try {
-            handle = await wallet.initSwap({ [leg.tokenType]: leg.amount }, [{ type: leg.tokenType, receiverAddress: receiver, amount: leg.amount }]);
-        } finally {
-            plan = null;
-        }
-        try {
-            const unproven = await openTx(handle);
-            const inputs = unproven?.guaranteedOffer?.inputs?.length;
-            if (Number.isInteger(inputs) && inputs > maxInputs) throw new Error(`buildTransfer: the transfer spends ${inputs} coins, more than the ${maxInputs} a sponsor accepts`);
-            const proven = await sdk.provingService.prove(unproven);
-            const shape = readTransferShape(proven);
-            const tx = bind !== false ? proven.bind() : proven;
-            const bytes = new Uint8Array(tx.serialize());
-            return {
-                tx, bound: bind !== false, serializedBytes: bytes.length, txB64: Buffer.from(bytes).toString('base64'),
-                terms: { tokenType: leg.tokenType, amount: leg.amount, to: to.trim() }, inputs: shape.inputs,
-                // The wallet keeps the transfer's coins reserved until it lands or `revert` is called.
-                revert: () => revertBuilt(tx, bind !== false)
-            };
-        } catch (e) {
-            await wallet.revertTransaction(handle).catch(() => { /* the build error is the one to report */ });
-            throw e;
-        }
+        const says = { who: 'buildTransfer', doing: 'sending', what: 'transfer' };
+        return buildOffer(says, leg, [{ type: leg.tokenType, receiverAddress: receiver, amount: leg.amount }], bind !== false, readTransferShape, (built, bytes, shape) => ({
+            ...built, txB64: Buffer.from(bytes).toString('base64'),
+            terms: { tokenType: leg.tokenType, amount: leg.amount, to: to.trim() }, inputs: shape.inputs
+        }));
     });
 
     const buildHalf = ({ give, want, bind = true } = {}) => oneAtATime(async () => {
         const g = legOf(give, 'give');
         const w = legOf(want, 'want');
         if (g.tokenType === w.tokenType) throw new Error('buildHalf: give and want name the same token type');
-        const spendable = spendableWithin(await freeCoins(), g.tokenType, maxInputs);
-        if (spendable < g.amount) {
-            throw new Error(`buildHalf: giving ${g.amount} of ${g.tokenType.slice(0, 16)} needs more than ${maxInputs} coins; the ${maxInputs} largest free coins hold ${spendable}`);
-        }
-        plan = { remaining: g.amount, slots: maxInputs };
-        let handle;
-        try {
-            handle = await wallet.initSwap({ [g.tokenType]: g.amount }, [{ type: w.tokenType, receiverAddress: ownAddress, amount: w.amount }]);
-        } finally {
-            plan = null;
-        }
-        try {
-            const unproven = await openTx(handle);
-            const inputs = unproven?.guaranteedOffer?.inputs?.length;
-            if (Number.isInteger(inputs) && inputs > maxInputs) throw new Error(`buildHalf: the half spends ${inputs} coins, more than the ${maxInputs} a sponsor accepts`);
-            const proven = await sdk.provingService.prove(unproven);
+        const says = { who: 'buildHalf', doing: 'giving', what: 'half' };
+        const asAsked = (proven) => {
             const terms = readSwapTerms(proven);
             if (!sameSwapTerms(terms, { gives: g, wants: w })) {
                 throw new Error(`buildHalf: the wallet built a half that gives ${terms.gives.amount} of ${terms.gives.tokenType.slice(0, 16)} for ${terms.wants.amount} of ${terms.wants.tokenType.slice(0, 16)}, not what was asked`);
             }
-            const out = await handover(proven, bind !== false);
-            // The wallet keeps the half's coins reserved until the swap lands or `revert` is called.
-            return { ...out, terms, revert: () => revertBuilt(out.tx, out.bound) };
-        } catch (e) {
-            await wallet.revertTransaction(handle).catch(() => { /* the build error is the one to report */ });
-            throw e;
-        }
+            return terms;
+        };
+        return buildOffer(says, g, [{ type: w.tokenType, receiverAddress: ownAddress, amount: w.amount }], bind !== false, asAsked, async (built, bytes, terms) => ({
+            ...built, halfB64: Buffer.from(bytes).toString('base64'),
+            // Only a sealed half has an offer file.
+            ...(built.bound ? { offer: await offerFile().encodeOfferFile(bytes) } : {}),
+            terms
+        }));
     });
 
     return {
@@ -349,11 +279,11 @@ export async function createSwapWallet(opts) {
             return pending;
         },
 
-        /** The coins the halves and transfers built from this seed keep reserved, with the instant the SDK stops waiting for each. */
+        /** The coins the halves and transfers built from this seed keep reserved, with the instant the SDK releases each. Null until the sync saw the booking. */
         async pending() {
             const state = await latest(wallet.state, 'wallet state');
-            return (state?.pendingCoins ?? []).map(({ coin, ttl }) => ({
-                tokenType: String(coin.type).toLowerCase(), amount: BigInt(coin.value), ttl: ttl ? new Date(ttl).toISOString() : null
+            return (state?.reservedCoins ?? []).map(({ coin, releasableAfter }) => ({
+                tokenType: String(coin.type).toLowerCase(), amount: BigInt(coin.value), ttl: releasableAfter ? new Date(releasableAfter).toISOString() : null
             }));
         },
 
@@ -384,6 +314,7 @@ export async function createSwapWallet(opts) {
         async takeOffer({ offer, expect } = {}) {
             const maker = await decodeOffer(offer);
             const terms = readSwapTerms(maker.tx);
+            if (terms.inputs > maxInputs) throw new Error(`takeOffer: the offer spends ${terms.inputs} coins, more than the ${maxInputs} a sponsor accepts`);
             if (expect && !sameSwapTerms(terms, expect)) {
                 throw new Error(
                     `takeOffer: the offer gives ${terms.gives.amount} of ${terms.gives.tokenType.slice(0, 16)} for ${terms.wants.amount} of ${terms.wants.tokenType.slice(0, 16)}, ` +

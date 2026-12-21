@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 import { AgentGrants } from '#cds-models/midnight';
 

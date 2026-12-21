@@ -13,6 +13,13 @@ export interface RoleSeeds {
     night: Uint8Array;
 }
 
+/** Overwrites the role seeds with zeros once the keys derived from them are read. */
+export function wipeRoleSeeds(seeds: RoleSeeds | undefined): void {
+    seeds?.zswap.fill(0);
+    seeds?.dust.fill(0);
+    seeds?.night.fill(0);
+}
+
 let cachedHd: typeof WalletHd | undefined;
 async function loadWalletHd(): Promise<typeof WalletHd> {
     if (!cachedHd) cachedHd = await import('@midnightntwrk/wallet-sdk-hd');

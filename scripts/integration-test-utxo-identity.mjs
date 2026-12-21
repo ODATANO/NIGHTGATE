@@ -2,6 +2,7 @@
 // Run: node scripts/integration-test-utxo-identity.mjs
 
 import { createRequire } from 'node:module';
+import { finish, ok } from './lib/checks.mjs';
 const require = createRequire(import.meta.url);
 const { encodeUnshieldedOwner, computeInitialNonce } = require('../srv/crawler/utxo-identity.js');
 
@@ -53,24 +54,17 @@ const CASES = [
     }
 ];
 
-let failures = 0;
-function check(name, cond, detail) {
-    if (cond) console.log(`OK   ${name}${detail ? `: ${detail}` : ''}`);
-    else { console.error(`FAIL ${name}${detail ? `: ${detail}` : ''}`); failures++; }
-}
-
 for (const c of CASES) {
     const label = `${c.intentHash.slice(0, 8)}#${c.outputNo}`;
     const owner = await encodeUnshieldedOwner(c.rawOwner, 'preprod');
-    check(`${label} owner matches the indexer`, owner === c.owner, owner.slice(0, 32) + '...');
+    ok(`${label} owner matches the indexer`, owner === c.owner, owner.slice(0, 32) + '...');
     const nonce = await computeInitialNonce(c.outputNo, c.intentHash);
-    check(`${label} initialNonce matches the indexer`, nonce === c.initialNonce, nonce.slice(0, 16) + '...');
+    ok(`${label} initialNonce matches the indexer`, nonce === c.initialNonce, nonce.slice(0, 16) + '...');
 }
 
 // Same 32 bytes, different chain: the HRP has to follow the network.
 const preview = await encodeUnshieldedOwner(CASES[0].rawOwner, 'preview');
-check('the network drives the address HRP', preview.startsWith('mn_addr_preview1') && preview !== CASES[0].owner,
+ok('the network drives the address HRP', preview.startsWith('mn_addr_preview1') && preview !== CASES[0].owner,
     preview.slice(0, 24) + '...');
 
-console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed');
-process.exit(failures ? 1 : 0);
+finish('All checks passed');

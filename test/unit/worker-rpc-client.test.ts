@@ -1,61 +1,18 @@
-/**
- * srv/midnight/worker-rpc/client.ts: the parts the decode client test does not reach through its
- * wrappers: a timed-out call ends the thread when asked, unref, log forwarding, worker data per start.
- * The Worker is a fake; the real MessageChannel carries the replies.
- */
+/** srv/midnight/worker-rpc/client.ts beyond the decode client's tests: ending the thread after a timeout, unref, log forwarding,
+ *  worker data per start. The Worker is a fake, and a real MessageChannel carries the replies. */
 
-import { EventEmitter } from 'node:events';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-type Reply = { ok: true; result: unknown } | { ok: false; error: Record<string, unknown> };
-
-class FakeWorker extends EventEmitter {
-    sent: Array<{ method: string; args: unknown }> = [];
-    /** Ports of the calls this worker received, in order; a test starts and answers them by hand. */
-    ports: Array<{ postMessage: (m: unknown) => void }> = [];
-    terminated = false;
-    unrefed = false;
-    respond: (method: string, args: unknown) => Reply | undefined = () => undefined;
-
-    constructor(public readonly entry: string, public readonly opts: { workerData?: unknown }) {
-        super();
-        setImmediate(() => this.emit('message', { kind: 'ready' }));
-    }
-
-    postMessage(msg: { kind: string; method: string; args: unknown; port: { postMessage: (m: unknown) => void } }): void {
-        this.sent.push({ method: msg.method, args: msg.args });
-        this.ports.push(msg.port);
-        const reply = this.respond(msg.method, msg.args);
-        if (reply !== undefined) setImmediate(() => msg.port.postMessage(reply));
-    }
-
-    unref(): void { this.unrefed = true; }
-
-    async terminate(): Promise<void> {
-        this.terminated = true;
-        this.emit('exit', 0);
-    }
-}
-
-let workers: FakeWorker[] = [];
-
 vi.mock('node:worker_threads', async () => {
-    const actual = await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads');
-    return {
-        ...actual,
-        Worker: class {
-            constructor(entry: string, opts: { workerData?: unknown }) {
-                const w = new FakeWorker(entry, opts);
-                workers.push(w);
-                return w;
-            }
-        }
-    };
+    const { workerThreadsWithFakeWorker } = await vi.importActual<typeof import('../fixtures/fake-worker')>('../fixtures/fake-worker');
+    return workerThreadsWithFakeWorker(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
 
 import { WorkerRpcClient } from '../../srv/midnight/worker-rpc/client';
+import { fakeWorkers } from '../fixtures/fake-worker';
 
-beforeEach(() => { workers = []; });
+const workers = fakeWorkers.all;
+beforeEach(() => fakeWorkers.reset());
 
 /** Settles either way, so a rejection that lands before the assertion is not an unhandled one. */
 function outcome<T>(p: Promise<T>): Promise<{ value?: T; error?: Error }> {
@@ -128,7 +85,7 @@ describe('WorkerRpcClient', () => {
         expect(workers[0].sent.map(s => s.args)).toEqual([{ n: 1 }, { n: 2 }]);
         // Only the first call begins; the second waits in the helper's queue past the timeout unharmed.
         workers[0].ports[0].postMessage({ kind: 'started' });
-        await new Promise(r => setTimeout(r, 100));
+        // A timer counted from the send would have been armed before this one and fired first.
         expect(await first).toMatchObject({ error: expect.objectContaining({ message: expect.stringMatching(/timed out after 60ms/) }) });
         workers[0].ports[1].postMessage({ kind: 'started' });
         workers[0].ports[1].postMessage({ ok: true, result: 'second' });
@@ -171,6 +128,18 @@ describe('WorkerRpcClient', () => {
         expect((await blocker).error?.message).toMatch(/timed out/);
         expect((await second).error?.message).toMatch(/stopped/);
         expect(workers).toHaveLength(2);
+    });
+
+    it('a call whose worker is stopped while it starts fails as unanswered and is never sent', async () => {
+        const { client } = clientWith({ timeoutMs: () => 5000 });
+        const call = outcome(client.rpc('verify', {}));
+        // The thread ends later than the stop, so its ready message still arrives.
+        workers[0].terminate = async () => { workers[0].terminated = true; };
+        await client.stop();
+        await new Promise(r => setImmediate(r));
+        expect((await call).error).toMatchObject({ message: 'helper stopped', code: 'UNAVAILABLE' });
+        expect(workers[0].sent).toEqual([]);
+        expect(client.status().inFlightRpcs).toBe(0);
     });
 
     it('a crash rejects the calls in flight and counts as an exit; a stop does not', async () => {

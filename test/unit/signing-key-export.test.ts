@@ -1,9 +1,5 @@
-/**
- * Custody export of a contract's signing key through the deploying session
- * (srv/submission/signing-key-export.ts): the ring opens the session, the
- * account key opens the row, the export is sealed under the caller's
- * password in the format importSigningKeys reads back.
- */
+/** srv/submission/signing-key-export.ts exports a contract's signing key through the deploying session. The ring opens the session,
+ *  the account key opens the row, and the export is sealed under the caller's password in the format importSigningKeys reads. */
 
 import cds from '@sap/cds';
 import { KeyRing, encrypt } from '../../srv/utils/crypto';
@@ -14,6 +10,7 @@ import { deriveAccountId, deriveStoragePassword } from '../../srv/submission/wal
 import { resolveAccountDek, privateStatePasswordFromDek, clearAllAccountDeks, DEK_SCHEME } from '../../srv/submission/account-keys';
 import { exportContractSigningKeyForSession, SigningKeyExportError } from '../../srv/submission/signing-key-export';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
+import { AccountKeys, ContractSigningKeys, WalletSessions } from '#cds-models/midnight';
 
 cds.test(__dirname + '/../..');
 
@@ -27,18 +24,18 @@ const SIGNING_KEY = JSON.stringify(SIGNING_KEY_VALUE);
 const PASSWORD = 'custody-password-of-sixteen+';
 
 describe('contract signing key export', () => {
-    let db: any;
+    let db: cds.DatabaseService;
     let accountId: string;
     const { INSERT, DELETE, UPDATE } = cds.ql;
 
-    beforeAll(async () => { db = await cds.connect.to('db'); });
+    beforeAll(async () => { await cds.connect.to('db'); db = cds.db; });
 
     beforeEach(async () => {
         clearAllAccountDeks();
-        await db.run(DELETE.from('midnight.WalletSessions'));
-        await db.run(DELETE.from('midnight.ContractSigningKeys'));
-        await db.run(DELETE.from('midnight.AccountKeys'));
-        await db.run(INSERT.into('midnight.WalletSessions').entries({
+        await db.run(DELETE.from(WalletSessions));
+        await db.run(DELETE.from(ContractSigningKeys));
+        await db.run(DELETE.from(AccountKeys));
+        await db.run(INSERT.into(WalletSessions).entries({
             sessionId: SESSION, userId: 'operator', connectedAt: new Date().toISOString(), isActive: true,
             viewingKeyHash: 'hx', encryptedViewingKey: encrypt(VK, RING, walletSessionViewingKeyBinding(SESSION)), encryptedSeedKey: null
         }));
@@ -46,7 +43,7 @@ describe('contract signing key export', () => {
         const dek = await resolveAccountDek({ db, ring: RING, accountId, storagePassword: deriveStoragePassword(VK) });
         const password = privateStatePasswordFromDek(dek!, accountId);
         const enc = new StorageEncryption(password, privateStateStableSalt(accountId, password));
-        await db.run(INSERT.into('midnight.ContractSigningKeys').entries({
+        await db.run(INSERT.into(ContractSigningKeys).entries({
             accountId, contractAddress: CONTRACT, ciphertext: enc.encrypt(SIGNING_KEY), keyScheme: DEK_SCHEME,
             createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
         }));
@@ -75,7 +72,7 @@ describe('contract signing key export', () => {
     });
 
     test('refuses an inactive session', async () => {
-        await db.run(UPDATE.entity('midnight.WalletSessions').set({ isActive: false }).where({ sessionId: SESSION }));
+        await db.run(UPDATE.entity(WalletSessions).set({ isActive: false }).where({ sessionId: SESSION }));
         await expect(exportContractSigningKeyForSession(db, RING, SESSION, CONTRACT, PASSWORD)).rejects.toMatchObject({ status: 404 });
     });
 });

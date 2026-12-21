@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { profileCurrentThread, heapFigures, resolveProfileDir, PROFILE_ROOT } from '../../srv/midnight/cpu-profile';
+import { profileCurrentThread, profileSeconds, heapFigures, resolveProfileDir, PROFILE_ROOT } from '../../srv/midnight/cpu-profile';
 
 describe('profileCurrentThread', () => {
     it('samples the current thread, attributes busy time, reports heap and gc, writes the raw profile', async () => {
@@ -32,13 +32,34 @@ describe('profileCurrentThread', () => {
         }
     }, 20_000);
 
-    it('clamps the window to 1..120 s and survives an unwritable directory', async () => {
-        const p = await profileCurrentThread(0.2, { dir: path.join(os.tmpdir(), 'ng-prof-nope', 'x', 'y'), top: 3 });
-        expect(p.seconds).toBe(1);
-        expect(p.topFunctions.length).toBeLessThanOrEqual(3);
-        // dir is created on demand, so the file exists; an unusable root is reported as null, never thrown
-        expect(p.file === null || fs.existsSync(p.file)).toBe(true);
-        if (p.file) fs.rmSync(path.join(os.tmpdir(), 'ng-prof-nope'), { recursive: true, force: true });
+    it('clamps the window to 1..120 s, 20 when unset', () => {
+        expect([0.2, -5, 1, 60, 120, 121, 5000].map(profileSeconds)).toEqual([1, 1, 1, 60, 120, 120, 120]);
+        expect([undefined, null, 0, 'soon'].map(profileSeconds)).toEqual([20, 20, 20, 20]);
+    });
+
+    it('creates a missing directory for the profile', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-prof-'));
+        try {
+            const p = await profileCurrentThread(0.2, { dir: path.join(dir, 'x', 'y'), top: 3 });
+            expect(p.seconds).toBe(1);
+            expect(p.topFunctions.length).toBeLessThanOrEqual(3);
+            expect(p.file && fs.existsSync(p.file)).toBe(true);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }, 20_000);
+
+    it('answers without a file when the directory cannot be written', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-prof-'));
+        const notADirectory = path.join(dir, 'file');
+        fs.writeFileSync(notADirectory, '');
+        try {
+            const p = await profileCurrentThread(0.2, { dir: notADirectory });
+            expect(p.file).toBeNull();
+            expect(p.seconds).toBe(1);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     }, 20_000);
 
     it('heapFigures are whole megabytes', () => {

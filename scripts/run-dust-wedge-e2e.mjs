@@ -1,105 +1,31 @@
 // Checks that a dust spend rejected before the mempool, forced by a short TTL, leaves the wallet usable.
-// Run: node --env-file=.env scripts/run-dust-wedge-e2e.mjs against `npm run dev`
+// Run: node --env-file=.env scripts/run-dust-wedge-e2e.mjs against `npm run serve:sync`
 // Env: NIGHTGATE_URL, LACE_VIEWING_KEY, LACE_MNEMONIC, DUST_E2E_AMOUNT, DUST_E2E_TTL_OFFSET_MS (must expire before proving ends).
 
-import bip39 from 'bip39';
-import { Agent, setGlobalDispatcher } from 'undici';
+import { fail, step, pretty, sleep, post, get, pollJob, waitForServer, walletCredentials } from './lib/e2e-client.mjs';
 
-setGlobalDispatcher(new Agent({
-    headersTimeout: 0,
-    bodyTimeout: 0,
-    connectTimeout: 30_000
-}));
-
-const URL_BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const ENDPOINT = `${URL_BASE}/odata/v4/midnight`;
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 const AMOUNT = process.env.DUST_E2E_AMOUNT || '1000000';
 const TTL_OFFSET_MS = parseInt(process.env.DUST_E2E_TTL_OFFSET_MS || '30000', 10);
-const PREWARM_TIMEOUT_MS = parseInt(process.env.E2E_PREWARM_TIMEOUT_MIN || '240', 10) * 60_000;
-const JOB_POLL_MS = parseInt(process.env.E2E_JOB_POLL_INTERVAL_MS || '5000', 10);
 
-function fail(msg) { console.error(`\nFAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
-function pretty(o) { return JSON.stringify(o, null, 2); }
-
-if (!VK || !/^[0-9a-fA-F]{64}$/.test(VK)) fail('LACE_VIEWING_KEY (64 hex) is required');
-if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
-
-async function post(path, body, timeoutMs = 60 * 60 * 1000) {
-    const r = await fetch(`${ENDPOINT}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
-    });
-    const text = await r.text();
-    let parsed;
-    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
-async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Poll until the job reaches a terminal state; returns { status, result, errorCode, errorMessage }. */
-async function pollJobTerminal(sessionId, jobId, label, { timeoutMs = PREWARM_TIMEOUT_MS, intervalMs = JOB_POLL_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let lastStatus = null;
-    while (Date.now() < deadline) {
-        const r = await jobStatus(jobId, sessionId);
-        if (r.status !== 200) fail(`getJobStatus(${jobId}) → HTTP ${r.status}: ${pretty(r.body)}`);
-        const { status, result, errorCode, errorMessage } = r.body;
-        if (status !== lastStatus) {
-            process.stdout.write(`\n     [${label}] ${jobId.slice(0, 8)} status=${status}`);
-            lastStatus = status;
-        } else {
-            process.stdout.write('.');
-        }
-        if (status === 'succeeded' || status === 'failed') {
-            process.stdout.write('\n');
-            return { status, result: result ?? {}, errorCode, errorMessage };
-        }
-        await new Promise(res => setTimeout(res, intervalMs));
-    }
-    fail(`[${label}] job ${jobId} did not finish within ${timeoutMs / 1000}s`);
-}
+/** How a job ended, as `{ status, result, errorCode, errorMessage }`. The lane judges the status itself. */
+const pollJobTerminal = (sessionId, jobId, label) => pollJob(sessionId, jobId, label, { expect: 'any' });
 
 async function getBalance(sessionId, label) {
-    // The read action answers 503 WALLET_SYNCING while a (restored) facade
-    // catches up to tip; retry within a bounded window instead of failing.
+    // The read answers 503 WALLET_SYNCING while a restored facade catches up, so it is retried for two minutes.
     const deadline = Date.now() + 120_000;
-    let r = await fetch(`${ENDPOINT}/getWalletBalance(sessionId=${sessionId})`);
+    let r = await get(`/getWalletBalance(sessionId=${sessionId})`);
     while (r.status === 503 && Date.now() < deadline) {
         process.stdout.write('~');
-        await new Promise(res => setTimeout(res, 5000));
-        r = await fetch(`${ENDPOINT}/getWalletBalance(sessionId=${sessionId})`);
+        await sleep(5000);
+        r = await get(`/getWalletBalance(sessionId=${sessionId})`);
     }
-    if (!r.ok) fail(`getWalletBalance (${label}) → HTTP ${r.status}`);
-    const b = await r.json();
+    if (r.status !== 200) fail(`getWalletBalance (${label}) → HTTP ${r.status}`);
+    const b = r.body;
     console.log(`OK   [${label}] dust=${b.dustBalance} dustUtxos=${b.dustUtxoCount} ` +
         `dustPending=${b.dustPendingCount}/${b.dustPendingValue} restores=${b.dustRestoreCount} ` +
         `night=${b.unshieldedNight} registered=${b.registeredNightUtxoCount}/${b.totalNightUtxoCount}`);
     return b;
-}
-
-async function waitForServer() {
-    step('Waiting for NIGHTGATE to be reachable');
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-        try {
-            const r = await fetch(`${URL_BASE}/odata/v4/midnight-indexer/getHealth()`);
-            if (r.ok) { console.log('OK   server up'); return; }
-        } catch { /* retry */ }
-        await new Promise(res => setTimeout(res, 1000));
-    }
-    fail(`Server at ${URL_BASE} did not respond within 30s`);
 }
 
 (async () => {
@@ -128,7 +54,7 @@ async function waitForServer() {
     const before = await getBalance(sessionId, 'before');
     if (BigInt(before.dustBalance) === 0n) fail('dust balance is 0; register NIGHT for dust generation first');
     if (before.dustUtxoCount === 0) fail('no dust UTXO tracked; wallet not in the single-note shape this test needs');
-    if (typeof before.dustRestoreCount !== 'number') fail('server does not report dustRestoreCount; needs @odatano/nightgate >= 0.15.2');
+    if (typeof before.dustRestoreCount !== 'number') fail('server does not report dustRestoreCount');
 
     step(`4. sendToken with a ttl only ${TTL_OFFSET_MS}ms ahead → expires during proving → must die pre-mempool`);
     const expiresAt = new Date(Date.now() + TTL_OFFSET_MS).toISOString();

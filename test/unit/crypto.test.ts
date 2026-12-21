@@ -1,29 +1,19 @@
-/**
- * Tests for srv/utils/crypto.ts
- * - envelope round trip, tamper detection, key-id and row binding
- * - key ring parsing (ENCRYPTION_KEYS / ENCRYPTION_KEY_ACTIVE / ENCRYPTION_KEY)
- * - SHA-256 viewing key hashing
- */
+/** srv/utils/crypto.ts: the envelope with tamper checks and its key id and row binding, the key ring settings, the viewing key hash. */
 
 import crypto from 'crypto';
 import cds from '@sap/cds';
 import {
     encrypt, decrypt, hashViewingKey, getEncryptionKey, inspectCiphertext, parseKeyRingSpec, KeyRing,
-    UnknownEncryptionKeyError, deriveKek, deriveBoundSecret, setKeyRing, __resetKeyRingForTests, LEGACY_KEY_ID
+    UnknownEncryptionKeyError, deriveKek, setKeyRing, __resetKeyRingForTests, LEGACY_KEY_ID
 } from '../../srv/utils/crypto';
 
 const ENV_KEYS = ['ENCRYPTION_KEY', 'ENCRYPTION_KEYS', 'ENCRYPTION_KEY_ACTIVE', 'NODE_ENV'] as const;
-let savedEnv: Record<string, string | undefined> = {};
 beforeEach(() => {
-    void cds.env; // loads the project's .env into process.env once, before the snapshot below
-    savedEnv = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
-    for (const k of ENV_KEYS) delete process.env[k];
+    void cds.env; // loads the project's .env into process.env once, so the stubs below win over it
+    for (const k of ENV_KEYS) vi.stubEnv(k, undefined);
     __resetKeyRingForTests();
 });
 afterEach(() => {
-    for (const k of ENV_KEYS) {
-        if (savedEnv[k] === undefined) delete process.env[k]; else process.env[k] = savedEnv[k];
-    }
     __resetKeyRingForTests();
 });
 
@@ -139,16 +129,6 @@ describe('key ring parsing', () => {
         expect(deriveKek('2', 'secret').equals(kek)).toBe(false);
         expect(deriveKek('1', 'secret').equals(kek)).toBe(true);
     });
-
-    it('deriveBoundSecret mixes the ring key and caller material', () => {
-        const ring = new KeyRing({ activeId: 'a', keys: [{ id: 'a', secret: 'sa'.repeat(16) }, { id: 'b', secret: 'sb'.repeat(16) }] });
-        const s1 = deriveBoundSecret(ring, 'a', 'vk', 'nightgate/test');
-        expect(s1).toHaveLength(32);
-        expect(deriveBoundSecret(ring, 'a', 'vk', 'nightgate/test').equals(s1)).toBe(true);
-        expect(deriveBoundSecret(ring, 'b', 'vk', 'nightgate/test').equals(s1)).toBe(false);
-        expect(deriveBoundSecret(ring, 'a', 'vk2', 'nightgate/test').equals(s1)).toBe(false);
-        expect(deriveBoundSecret(ring, 'a', 'vk', 'nightgate/other').equals(s1)).toBe(false);
-    });
 });
 
 describe('getEncryptionKey', () => {
@@ -163,11 +143,11 @@ describe('getEncryptionKey', () => {
     });
 
     it('resolves the ring from ENCRYPTION_KEYS / ENCRYPTION_KEY_ACTIVE and re-reads a changed environment', () => {
-        process.env.ENCRYPTION_KEYS = 'k1=' + 'a'.repeat(32) + ',k2=' + 'b'.repeat(32);
-        process.env.ENCRYPTION_KEY_ACTIVE = 'k1';
+        vi.stubEnv('ENCRYPTION_KEYS', 'k1=' + 'a'.repeat(32) + ',k2=' + 'b'.repeat(32));
+        vi.stubEnv('ENCRYPTION_KEY_ACTIVE', 'k1');
         const ct = encrypt('seed', getEncryptionKey(), B);
         expect(inspectCiphertext(ct).keyId).toBe('k1');
-        process.env.ENCRYPTION_KEY_ACTIVE = 'k2';
+        vi.stubEnv('ENCRYPTION_KEY_ACTIVE', 'k2');
         const ring = getEncryptionKey();
         expect(ring.activeId).toBe('k2');
         expect(decrypt(ct, ring, B)).toBe('seed');
@@ -175,7 +155,7 @@ describe('getEncryptionKey', () => {
     });
 
     it('a pinned ring (worker transport) wins over the environment', () => {
-        process.env.ENCRYPTION_KEY = 'env-secret-of-at-least-32-chars!!';
+        vi.stubEnv('ENCRYPTION_KEY', 'env-secret-of-at-least-32-chars!!');
         setKeyRing({ activeId: 'w', keys: [{ id: 'w', secret: 'worker-secret-of-32-characters!!' }] });
         expect(getEncryptionKey().activeId).toBe('w');
         expect(getEncryptionKey().toSpec()).toEqual({ activeId: 'w', keys: [{ id: 'w', secret: 'worker-secret-of-32-characters!!' }] });
@@ -184,33 +164,33 @@ describe('getEncryptionKey', () => {
     });
 
     it('refuses the dev fallback when NODE_ENV=production', () => {
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('NODE_ENV', 'production');
         expect(() => getEncryptionKey()).toThrow(/ENCRYPTION_KEY must be set in production/);
     });
 
     it('refuses a secret shorter than 32 characters in production and only warns elsewhere', () => {
-        process.env.ENCRYPTION_KEY = 'x';
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('ENCRYPTION_KEY', 'x'.repeat(31));
+        vi.stubEnv('NODE_ENV', 'production');
         expect(() => getEncryptionKey()).toThrow(/shorter than 32 characters; production requires/);
         __resetKeyRingForTests();
-        process.env.NODE_ENV = 'test';
+        vi.stubEnv('NODE_ENV', 'test');
         const ring = getEncryptionKey();
         expect(decrypt(encrypt('seed', ring, B), ring, B)).toBe('seed');
         __resetKeyRingForTests();
-        process.env.ENCRYPTION_KEY = 'a-secret-that-is-exactly-32-chars';
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('ENCRYPTION_KEY', 'x'.repeat(32));
+        vi.stubEnv('NODE_ENV', 'production');
         expect(getEncryptionKey().activeId).toBe('1');
     });
 
     it('keeps whitespace around ENCRYPTION_KEY as part of the key and warns about it', () => {
-        const secret = 'a-secret-that-is-exactly-32-chars';
-        process.env.ENCRYPTION_KEY = secret;
+        const secret = 'a-secret-of-thirty-two-character';
+        vi.stubEnv('ENCRYPTION_KEY', secret);
         const plain = getEncryptionKey();
         const sealed = encrypt('seed', plain, B);
         const warn = vi.spyOn(cds.log('nightgate:crypto'), 'warn').mockImplementation(() => undefined);
         try {
             __resetKeyRingForTests();
-            process.env.ENCRYPTION_KEY = `${secret}\n`;
+            vi.stubEnv('ENCRYPTION_KEY', `${secret}\n`);
             const padded = getEncryptionKey();
             expect(() => decrypt(sealed, padded, B)).toThrow();
             expect(warn).toHaveBeenCalledTimes(1);

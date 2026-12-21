@@ -2,8 +2,7 @@
 // The wallet balances, pays and submits every transaction.
 
 import { createNightgateConnectorProviders } from './providers.mjs';
-
-const MAX_BATCH_CALLS = 8;
+import { MAX_BATCH_CALLS, batchCallsOf, runBatchInScope, tagBatchError } from '../shared/batch-call-scope.mjs';
 
 async function loadManifest(manifestUrl, fetchFn) {
     if (!manifestUrl) throw new Error('connectContract: manifest or manifestUrl is required');
@@ -106,10 +105,8 @@ export async function connectContract(opts = {}) {
             if (calls.length > MAX_BATCH_CALLS) throw new Error(`connectContract: batch() takes at most ${MAX_BATCH_CALLS} calls`);
             for (const c of calls) assertCall(c, 'batch()');
             const found = await find(batchWitnesses(calls, witnesses, connectedWitnesses));
-            const { runBatchInScope, tagBatchError } = await import('../shared/batch-call-scope.mjs');
-            const scopeCalls = calls.map(c => ({ circuit: c.circuitId, args: c.args ?? [], ...(typeof c.before === 'function' ? { before: c.before } : {}) }));
             try {
-                const out = await runBatchInScope(contracts, providers, found, scopeCalls, contractAddress,
+                const out = await runBatchInScope(contracts, providers, found, batchCallsOf(calls), contractAddress,
                     { independentCalls: independentCalls === true, orderedPrefix: Number(orderedPrefix) || 0 });
                 return landed(out);
             } catch (e) {

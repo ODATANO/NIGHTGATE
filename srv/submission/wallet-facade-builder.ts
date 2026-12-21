@@ -1,6 +1,8 @@
 // Main-thread side of the wallets in the wallet worker thread. The worker exists because a syncing SDK wallet would block the main thread.
 // This module hands saved wallet state to the worker and stores the state it sends back.
 
+import nodeCrypto from 'node:crypto';
+import cds from '@sap/cds';
 import type { NightgateNetwork } from '../utils/nightgate-config';
 import {
     walletInit,
@@ -8,25 +10,22 @@ import {
     setStateSaveSink,
     onWorkerGone,
     workerIdFor,
+    type StateSaveSink,
     type WalletInitArgs
 } from '../midnight/wallet-worker-client';
 import { errorMessage } from '../utils/errors';
 import {
     saveSyncState,
     loadSyncState,
-    getWalletSdkVersion,
-    evictEncryptionKey
+    evictEncryptionKey,
+    syncDebugLog
 } from './wallet-sync-state-store';
 import { evictAccountDek } from './account-keys';
-
+import { getWalletSdkVersion } from '../utils/package-version';
 import { withKeyedLock } from '../utils/keyed-lock';
-import cds from '@sap/cds';
-const log = cds.log('nightgate:facade');
-import nodeCrypto from 'node:crypto';
-import { configFlag } from '../utils/config';
 
-const DEBUG_SYNC = configFlag('NIGHTGATE_DEBUG_WALLET_SYNC');
-const dbgSync = (msg: string): void => { if (DEBUG_SYNC) log.debug(msg); };
+const log = cds.log('nightgate:facade');
+const dbgSync = syncDebugLog(log);
 
 export interface WalletFacadeBuildArgs {
     seedHex: string;
@@ -46,7 +45,7 @@ interface SessionRecord {
     passphrase: string;
     accountId: string;
     /** Saved with the state, so a restore on another network starts from scratch. */
-    networkId: string;
+    networkId: NightgateNetwork;
     /** Saved with the state, so a restore with another seed starts from scratch instead of mixing wallets. */
     seedFingerprint: string;
 }
@@ -119,6 +118,18 @@ async function buildWalletFacadeLocked(
     cacheKey: string,
     args: WalletFacadeBuildArgs
 ): Promise<void> {
+    const workerArgs: WalletInitArgs = {
+        sessionId:      cacheKey,
+        seedHex:        args.seedHex,
+        accountIndex:   args.accountIndex,
+        networkId:      args.networkId,
+        indexerHttpUrl: args.indexerHttpUrl,
+        indexerWsUrl:   args.indexerWsUrl,
+        proofServerUrl: args.proofServerUrl,
+        relayUrl:       args.relayUrl
+    };
+    // A wallet the worker holds needs no stored state. Without it the worker would build the wallet from zero, so it only answers.
+    if (residentAccounts.has(cacheKey) && (await walletInit({ ...workerArgs, onlyIfLoaded: true })).alreadyExisted) return;
     let restoreBlobs: { shielded?: string; unshielded?: string; dust?: string } | undefined;
     let pendingOrigin: FacadeOrigin | undefined;
     const seedFingerprint = seedFingerprintOf(args.seedHex);
@@ -167,17 +178,7 @@ async function buildWalletFacadeLocked(
         }
     }
 
-    const initArgs: WalletInitArgs = {
-        sessionId:      cacheKey,
-        seedHex:        args.seedHex,
-        accountIndex:   args.accountIndex,
-        networkId:      args.networkId,
-        indexerHttpUrl: args.indexerHttpUrl,
-        indexerWsUrl:   args.indexerWsUrl,
-        proofServerUrl: args.proofServerUrl,
-        relayUrl:       args.relayUrl,
-        restoreBlobs
-    };
+    const initArgs: WalletInitArgs = { ...workerArgs, restoreBlobs };
 
     let result: Awaited<ReturnType<typeof walletInit>>;
     try {
@@ -270,37 +271,35 @@ export function wireWorkerStateSaveSink(): void {
     });
 }
 
-async function handleStateSave(event: Parameters<Parameters<typeof setStateSaveSink>[0] & object>[0]): Promise<void> {
-    {
-        const session = sessionRegistry.get(event.sessionId);
-        if (!session) {
-            log.warn(
-                `DROPPED save for ${event.sessionId.slice(0, 16)}: ` +
-                `no session in registry (known: [${Array.from(sessionRegistry.keys()).map(k => k.slice(0, 16)).join(',')}])`
-            );
-            // Throwing tells the worker the save failed, so it keeps the state and retries.
-            throw new Error('state-save dropped: session not registered');
-        }
-        log.debug(`received save for ${event.sessionId.slice(0, 16)}, persisting...`);
-        try {
-            await saveSyncState({
-                accountId:       session.accountId,
-                passphrase:      session.passphrase,
-                sdkVersion:      event.sdkVersion,
-                states:          event.blobs,
-                networkId:       session.networkId,
-                seedFingerprint: session.seedFingerprint
-            });
-            const sizes = [
-                event.blobs.shielded   ? `sh=${event.blobs.shielded.length}`   : 'sh=-',
-                event.blobs.unshielded ? `un=${event.blobs.unshielded.length}` : 'un=-',
-                event.blobs.dust       ? `du=${event.blobs.dust.length}`       : 'du=-'
-            ].join(' ');
-            log.debug(`saved ${event.sessionId.slice(0, 16)} ${sizes}`);
-        } catch (err) {
-            log.warn(`save failed for ${event.sessionId.slice(0, 16)}:`, errorMessage(err));
-            // Throwing makes the worker send the state again later.
-            throw err;
-        }
+async function handleStateSave(event: Parameters<StateSaveSink>[0]): Promise<void> {
+    const session = sessionRegistry.get(event.sessionId);
+    if (!session) {
+        log.warn(
+            `DROPPED save for ${event.sessionId.slice(0, 16)}: ` +
+            `no session in registry (known: [${Array.from(sessionRegistry.keys()).map(k => k.slice(0, 16)).join(',')}])`
+        );
+        // Throwing tells the worker the save failed, so it keeps the state and retries.
+        throw new Error('state-save dropped: session not registered');
+    }
+    log.debug(`received save for ${event.sessionId.slice(0, 16)}, persisting...`);
+    try {
+        await saveSyncState({
+            accountId:       session.accountId,
+            passphrase:      session.passphrase,
+            sdkVersion:      event.sdkVersion,
+            states:          event.blobs,
+            networkId:       session.networkId,
+            seedFingerprint: session.seedFingerprint
+        });
+        const sizes = [
+            event.blobs.shielded   ? `sh=${event.blobs.shielded.length}`   : 'sh=-',
+            event.blobs.unshielded ? `un=${event.blobs.unshielded.length}` : 'un=-',
+            event.blobs.dust       ? `du=${event.blobs.dust.length}`       : 'du=-'
+        ].join(' ');
+        log.debug(`saved ${event.sessionId.slice(0, 16)} ${sizes}`);
+    } catch (err) {
+        log.warn(`save failed for ${event.sessionId.slice(0, 16)}:`, errorMessage(err));
+        // Throwing makes the worker send the state again later.
+        throw err;
     }
 }

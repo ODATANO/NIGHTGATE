@@ -1,12 +1,11 @@
 import cds from '@sap/cds';
 import { NightgateError } from './errors';
 import { isUniqueViolation } from './db-errors';
-const { SELECT, INSERT } = cds.ql;
-
 import { SyncState } from '#cds-models/midnight';
 import { getConfiguredNightgateNodeUrl, resolveNightgateRuntimeConfig, getNightgateConfig } from './nightgate-config';
 import { redactUrlCredentials } from './redact-url';
 
+const { SELECT, INSERT } = cds.ql;
 
 export class SyncStateNetworkMismatchError extends NightgateError {
     constructor(public readonly storedNetwork: string, public readonly configuredNetwork: string) {
@@ -37,36 +36,29 @@ export async function ensureSyncStateSingleton(db: cds.DatabaseService, nodeUrl?
         SELECT.one.from(SyncState).where({ ID: 'SINGLETON' })
     );
 
+    const nightgateConfig = getNightgateConfig();
+    const { network } = resolveNightgateRuntimeConfig(nightgateConfig);
     if (existing) {
-        const nightgateConfig = getNightgateConfig();
-        const { network } = resolveNightgateRuntimeConfig(nightgateConfig);
-        if (existing.network && existing.network !== network) {
-            throw new SyncStateNetworkMismatchError(existing.network, network);
-        }
         if (!existing.network) {
             throw new NightgateError('SYNC_STATE_NETWORK_MISMATCH', `This database records no network, so it cannot be bound to '${network}'. Index it again in an empty database.`);
         }
+        if (existing.network !== network) throw new SyncStateNetworkMismatchError(existing.network, network);
         return;
     }
 
-    {
-        try {
-            const nightgateConfig = getNightgateConfig();
-            const { network } = resolveNightgateRuntimeConfig(nightgateConfig);
-            const configuredNodeUrl = getConfiguredNightgateNodeUrl(nightgateConfig);
-            await db.run(INSERT.into(SyncState).entries({
-                ID: 'SINGLETON',
-                network,
-                lastIndexedHeight: 0,
-                syncStatus: 'stopped',
-                // Readable over OData, so never store URL credentials.
-                nodeUrl: redactUrlCredentials(nodeUrl || configuredNodeUrl || ''),
-                chainHeight: 0,
-                consecutiveErrors: 0
-            }));
-        } catch (err: unknown) {
-            // Another caller inserted the row first.
-            if (!isUniqueViolation(err)) throw err;
-        }
+    try {
+        await db.run(INSERT.into(SyncState).entries({
+            ID: 'SINGLETON',
+            network,
+            lastIndexedHeight: 0,
+            syncStatus: 'stopped',
+            // Readable over OData, so never store URL credentials.
+            nodeUrl: redactUrlCredentials(nodeUrl || getConfiguredNightgateNodeUrl(nightgateConfig) || ''),
+            chainHeight: 0,
+            consecutiveErrors: 0
+        }));
+    } catch (err: unknown) {
+        // Another caller inserted the row first.
+        if (!isUniqueViolation(err)) throw err;
     }
 }

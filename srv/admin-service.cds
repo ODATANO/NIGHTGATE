@@ -23,7 +23,9 @@ service NightgateAdminService {
         excluding {
             command,
             request,
-            result
+            result,
+            maxAttempts,
+            leaseExpiresAt
         };
 
     /** Shielded token types minted by sponsored calls on this server. */
@@ -43,10 +45,11 @@ service NightgateAdminService {
     /** One row per transaction this server sent. `finalized` once the server has indexed its block. Callers follow a send with getJobStatus. */
     @readonly
     entity PendingSubmissions as projection on midnight.PendingSubmissions excluding {
-        submitIntentData
+        submitIntentData,
+        finalizedTxData
     };
 
-    /** The crawler's state with the markers of its background passes. */
+    /** The crawler's state as stored. `nodeUrl` names the node the row was created with. No code writes the three backfill markers. */
     @readonly
     entity SyncState as projection on midnight.SyncState;
 
@@ -80,7 +83,7 @@ service NightgateAdminService {
         zkConfigPath   : String;
         privateStateId : String;
         slotWidth      : Integer;
-        artifactDigest : String;
+        artifactDigest : HexEncoded;
         hasProverKeys  : Boolean;
     };
 
@@ -99,7 +102,7 @@ service NightgateAdminService {
         zkConfigPath   : String;
         privateStateId : String;
         slotWidth      : Integer;
-        artifactDigest : String;
+        artifactDigest : HexEncoded;
         hasProverKeys  : Boolean;
     };
 

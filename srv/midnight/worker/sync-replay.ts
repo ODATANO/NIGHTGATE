@@ -10,7 +10,7 @@ const REJECTION_SIGNATURES: ReadonlyArray<readonly [ReplayKind, RegExp]> = [
     ['shielded', /inserted non-linearly into zswap commitment tree/]
 ];
 
-export interface ReplayRejection {
+interface ReplayRejection {
     at: number;
     message: string;
 }
@@ -48,9 +48,9 @@ export function noteConsoleErrorArgs(args: unknown[], now: number = Date.now()):
 
 const TAPPED = Symbol.for('nightgate.replayRejectionTap');
 
-/** Wraps `console.error` to record replay errors. The original still prints. */
 type ErrorPrinter = ((...args: unknown[]) => void) & { [TAPPED]?: true };
 
+/** Wraps `console.error` to record replay errors. The original still prints. */
 export function installReplayRejectionTap(target: { error: (...args: unknown[]) => void } = console): void {
     if ((target.error as ErrorPrinter)[TAPPED]) return;
     const original = target.error;
@@ -109,7 +109,7 @@ export function appliedIndexOf(state: unknown, kind: ReplayKind): bigint | null 
     }
 }
 
-export interface SyncStateDescription {
+interface SyncStateDescription {
     dustAppliedIndex: string | null;
     dustSyncTime: string | null;
     shieldedAppliedIndex: string | null;

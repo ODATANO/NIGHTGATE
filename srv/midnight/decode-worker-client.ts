@@ -32,10 +32,7 @@ export function stopDecodeWorker(): Promise<void> {
     return client.stop();
 }
 
-/** Functions are not cloneable, so the claim-key override stays on the in-thread reader. */
-export type ReadPredicateStateInWorkerArgs = Omit<ReadPredicateStateForContractArgs, 'computeFieldClaimKey'>;
-
-export function readPredicateStateInWorker(args: ReadPredicateStateInWorkerArgs): Promise<boolean | null> {
+export function readPredicateStateInWorker(args: ReadPredicateStateForContractArgs): Promise<boolean | null> {
     return client.rpc('readPredicateState', args);
 }
 

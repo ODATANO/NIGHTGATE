@@ -1,7 +1,4 @@
-/**
- * Proof inputs that reach the server as JSON text carry their hashes in the
- * same spellings as a typed parameter: with or without `0x`, in either case.
- */
+/** Proof inputs that arrive as JSON text take their hashes in the same spellings as a typed parameter: with or without `0x`, any case. */
 import { describe, expect, it } from 'vitest';
 import { readHash32, readInclusionPath, validateOpening, validateSchemaSlots } from '../../srv/submission/actions/common';
 
@@ -42,5 +39,18 @@ describe('proof inputs with 0x and capitals', () => {
         expect(opening).toEqual({ saltSeed: bare('e5'), slots: [{ present: true, valueDigest: bare('f6') }, { present: false }] });
         expect(() => validateOpening({ saltSeed: 'nope', slots: [] }, 'openingA', 0)).toThrow(/openingA\.saltSeed must be 64 hex/);
         expect(() => validateOpening({ saltSeed: bare('e5'), slots: [{ present: true, valueDigest: '0x12' }] }, 'openingA', 1)).toThrow(/slots\[0\]\.valueDigest must be 64 hex/);
+    });
+
+    it('an opening slot may name the value it does not have as null', () => {
+        const slots = [
+            { present: true, value: '7', valueDigest: null },
+            { present: true, value: null, valueDigest: bare('f6') },
+            { present: false, value: null, valueDigest: null }
+        ];
+        expect(validateOpening({ saltSeed: bare('e5'), slots }, 'openingA', 3)).toEqual({
+            saltSeed: bare('e5'),
+            slots: [{ present: true, value: '7' }, { present: true, valueDigest: bare('f6') }, { present: false }]
+        });
+        expect(() => validateOpening({ saltSeed: bare('e5'), slots: [{ present: true, value: null, valueDigest: null }] }, 'openingA', 1)).toThrow(/a present slot needs value or valueDigest/);
     });
 });

@@ -1,13 +1,12 @@
-// Retries a short database write that lost a lock.
-// Use it only for status updates, never for job work, which could then submit twice.
-// SPDX-License-Identifier: Apache-2.0
+// Helpers for short database writes: a retry after a lost lock, and one transaction for writes that belong together.
+// Use the retry only for status updates, never for job work, which could then submit twice.
 import { errorMessage } from '../utils/errors';
+import type { DbRunner, TxCapableDb } from '../utils/db-types';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export const LOCK_CONTENTION_ATTEMPTS = 5;
 const DEFAULT_BACKOFF_MS: readonly number[] = [0, 500, 1500, 4000, 8000];
 let backoffMs: readonly number[] = DEFAULT_BACKOFF_MS;
-
 
 /** Serialization failure, deadlock, lock not available, statement/lock timeout cancel. */
 const PG_RETRY_SQLSTATES = new Set(['40001', '40P01', '55P03', '57014']);
@@ -16,7 +15,7 @@ export function isLockContention(err: unknown): boolean {
     const code = String((err as { code?: unknown } | null | undefined)?.code ?? '');
     if (PG_RETRY_SQLSTATES.has(code) || code === 'SQLITE_BUSY') return true;
     const msg = errorMessage(err);
-    return /database is locked|SQLITE_BUSY|could not serialize access|deadlock detected|lock timeout|canceling statement due to lock timeout|ResourceRequest timed out/i.test(msg);
+    return /database is locked|SQLITE_BUSY|could not serialize access|deadlock detected|lock timeout|canceling statement due to lock timeout|Pool resource could not be acquired/i.test(msg);
 }
 
 export function lockContentionBackoffMs(): readonly number[] {
@@ -37,6 +36,16 @@ export async function withLockContentionRetry<T>(label: string, write: () => Pro
         }
     }
     throw lastErr;
+}
+
+/** For the log line of a write that failed for good. Names the attempts only after a lost lock, since any other error ends the retry at once. */
+export function afterLockAttempts(err: unknown): string {
+    return isLockContention(err) ? ` after ${LOCK_CONTENTION_ATTEMPTS} attempts` : '';
+}
+
+/** Runs `fn` in one transaction of `db`, commit on return and rollback on throw. A test double without `tx` runs it directly. */
+export function runInOneTransaction<T>(db: TxCapableDb, fn: (tx: DbRunner) => Promise<T>): Promise<T> {
+    return typeof db.tx === 'function' ? db.tx(fn) : fn(db);
 }
 
 function defaultWarn(msg: string): void {

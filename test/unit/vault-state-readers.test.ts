@@ -1,8 +1,6 @@
-/**
- * The vault state readers against real contract state of both vault widths: the disclosure level, and how the
- * three readers answer for a contract that is not a vault. The indexer is a fake public data provider.
- */
-const providerState = vi.hoisted(() => ({ read: null as any, at: [] as unknown[] }));
+/** The vault readers on real contract state of both vault widths: the disclosure level, and the answer of all three readers for a
+ *  contract that is not a vault. The indexer is a fake public data provider. */
+const providerState = vi.hoisted(() => ({ read: null as StateRead, at: [] as unknown[] }));
 vi.mock('../../srv/midnight/public-data-provider', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../srv/midnight/public-data-provider')>()),
     buildPublicDataProvider: vi.fn(async () => ({ queryContractState: async (_address: string, at?: unknown) => { providerState.at.push(at); return providerState.read; } }))
@@ -12,7 +10,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildAttestationVaultWitnesses } from '@odatano/contract-kit';
 import { resolveContractPackage } from '@odatano/contract-kit/node';
+import type { CircuitContext, CircuitResults, ContractState } from '@midnight-ntwrk/compact-runtime';
+import { OFFLINE_PROVIDERS_CONFIG as CONFIG, stateReads, type StateRead } from '../fixtures/contract-state-reads';
 import { grantOf, readDisclosureLevelForContract, type DisclosureLedger } from '../../srv/submission/disclosure-grants';
 import { readAttestationStateForContract } from '../../srv/submission/attestation-state';
 import { readPredicateStateForContract } from '../../srv/submission/predicate-state';
@@ -20,6 +21,9 @@ import { readPredicateStateForContract } from '../../srv/submission/predicate-st
 const RECORD = 'aa'.repeat(32);
 const GRANTEE = 'bb'.repeat(32);
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+
+type VaultModule = typeof import('@odatano/contract-attestation-vault') | typeof import('@odatano/contract-attestation-vault-32');
+type VaultCircuits = import('@odatano/contract-attestation-vault').ImpureCircuits<object> | import('@odatano/contract-attestation-vault-32').ImpureCircuits<object>;
 
 /** A ledger with the given grants, as { recordKey: { grantee: level } }. */
 function ledger(grants: Record<string, Record<string, bigint>>): Pick<DisclosureLedger, 'disclosures'> {
@@ -61,19 +65,18 @@ describe.each(['@odatano/contract-attestation-vault', '@odatano/contract-attesta
     const SECRET = bytes32(0x11);
     const PAYLOAD = bytes32(0xaa);
     const HOLDER = bytes32(0xcc);
-    const CONFIG = {} as any;
     const ADDRESS = 'cc'.repeat(32);
-    let rt: any, contract: any, ctx: any, template: any, attesterId: string, counterState: Uint8Array;
-    let serializedContractState: (bytes: Uint8Array) => unknown;
+    let circuits: VaultCircuits, ctx: CircuitContext<object>, template: ContractState, attesterId: string, counterState: Uint8Array;
+    let reads: Awaited<ReturnType<typeof stateReads>>;
 
     /** What the indexer answers: the serialized state, as the SDK hands it to a reader. */
-    const serve = (bytes: Uint8Array | null) => { providerState.read = bytes && { contractState: serializedContractState(bytes) }; };
+    const serve = (bytes: Uint8Array | null) => { providerState.read = bytes && reads.ledger9(bytes); };
     const vaultState = (): Uint8Array => {
         template.data = ctx.callContext.currentQueryContext.state;
         return template.serialize();
     };
-    const run = async (circuit: string, ...args: unknown[]) => {
-        ctx = (await contract.impureCircuits[circuit](ctx, ...args)).context;
+    const run = async (call: (c: VaultCircuits, at: CircuitContext<object>) => Promise<CircuitResults<object, []>>) => {
+        ctx = (await call(circuits, ctx)).context;
         serve(vaultState());
     };
 
@@ -90,35 +93,34 @@ describe.each(['@odatano/contract-attestation-vault', '@odatano/contract-attesta
     });
 
     beforeAll(async () => {
-        rt = await import('@midnight-ntwrk/compact-runtime');
-        const kit: any = await import('@odatano/contract-kit');
-        const { SerializedContractState } = await import('@midnightntwrk/midnight-js-types');
-        serializedContractState = (bytes) => SerializedContractState.fromBytes('v9', bytes);
-        const mod = await import(pathToFileURL(pkg.artifactPath).href);
+        const rt = await import('@midnight-ntwrk/compact-runtime');
+        reads = await stateReads();
+        const mod: VaultModule = await import(pathToFileURL(pkg.artifactPath).href);
         const id = rt.persistentHash(new rt.CompactTypeBytes(32), SECRET);
         attesterId = hex(id);
-        contract = new mod.Contract(kit.buildAttestationVaultWitnesses({
+        const contract = new mod.Contract<object>(buildAttestationVaultWitnesses<object>({
             attestationSecret: SECRET, merkleProofHolder: {}, ...(pkg.manifest.slotWidth ? { slotWidth: pkg.manifest.slotWidth } : {})
         }));
-        const ctor = rt.createConstructorContext({}, '00'.repeat(32));
+        circuits = contract.impureCircuits;
+        const ctor = rt.createConstructorContext<object>({}, '00'.repeat(32));
         const init = await contract.initialState(ctor, id, new Uint8Array(32));
         template = init.currentContractState;
         ctx = rt.createCircuitContext({
             circuitId: 'test', contractAddress: rt.dummyContractAddress(), coinPublicKeyOrZswapState: ctor.initialZswapLocalState.coinPublicKey,
             contractState: init.currentContractState.data, privateState: init.currentPrivateState
         });
-        const other = await import(pathToFileURL(counter.artifactPath).href);
-        counterState = (await new other.Contract({}).initialState(rt.createConstructorContext({}, '00'.repeat(32)))).currentContractState.serialize();
-        await run('attest', PAYLOAD, bytes32(0xbb));
+        const other: typeof import('@odatano/contract-counter') = await import(pathToFileURL(counter.artifactPath).href);
+        counterState = (await new other.Contract({}).initialState(rt.createConstructorContext<object>({}, '00'.repeat(32)))).currentContractState.serialize();
+        await run((c, at) => c.attest(at, PAYLOAD, bytes32(0xbb)));
     });
 
     test('the disclosure level follows a grant through grant, another attester, another grantee and revoke', async () => {
         expect(await level()).toBeNull();
-        await run('grantDisclosure', PAYLOAD, HOLDER, 2n);
+        await run((c, at) => c.grantDisclosure(at, PAYLOAD, HOLDER, 2n));
         expect(await level()).toBe(2);
         expect(await level({ grantee: 'dd'.repeat(32) })).toBeNull();
         expect(await level({ attesterId: 'ee'.repeat(32) })).toBeNull();
-        await run('revokeDisclosure', PAYLOAD, HOLDER);
+        await run((c, at) => c.revokeDisclosure(at, PAYLOAD, HOLDER));
         expect(await level()).toBeNull();
     });
 

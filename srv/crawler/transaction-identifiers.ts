@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 /** The lookup table behind `Transactions/byTxId`: one row per identifier of the JSON list in `Transactions.identifiers`. */
 import cds from '@sap/cds';
 import { TransactionIdentifiers } from '#cds-models/midnight';

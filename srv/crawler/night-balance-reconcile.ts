@@ -1,18 +1,17 @@
 // Checks stored NightBalances rows against `computeNightBalance` over the indexed UTXOs. Writes nothing.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
-import { NightBalances, UnshieldedUtxos } from '#cds-models/midnight';
+import { NightBalances, UnshieldedUtxos, type NightBalance, type UnshieldedUtxo } from '#cds-models/midnight';
 import { NIGHT_RAW_TOKEN_TYPE } from './block-events';
 import { computeNightBalance, type NightBalanceFigures } from './rollback';
 import type { DbRunner } from '../utils/db-types';
 
 const { SELECT } = cds.ql;
 
-export const RECONCILE_MAX_PAGE = 500;
+const RECONCILE_MAX_PAGE = 500;
 
 export interface NightBalanceDrift {
     address: string;
-    /** A column name, or `row` when the whole row is missing or should not exist. */
+    /** A column name, or `row` when the row is missing. */
     field: string;
     stored: string | null;
     computed: string | null;
@@ -37,7 +36,7 @@ export async function reconcileNightBalance(db: DbRunner, address: string): Prom
     const row = await db.run(SELECT.one.from(NightBalances).columns(...FIELDS).where({ address }));
     if (!figures) {
         if (!row) return [];
-        // A rollback keeps a zeroed row for an address registered for dust. Only non-zero values are wrong.
+        // Nothing is indexed for the address. A row of zeros says the same, so only non-zero values are reported.
         const nonZero = FIELDS.filter(f => row[f] !== null && row[f] !== undefined && String(row[f]) !== '0');
         return nonZero.map(f => ({ address, field: f, stored: text(row[f]), computed: null }));
     }
@@ -59,10 +58,10 @@ export async function reconcileNightBalances(
     }
     const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? RECONCILE_MAX_PAGE)), RECONCILE_MAX_PAGE);
     const after = opts.after ?? '';
-    const rows: Array<{ address: string }> = await db.run(
+    const rows: Array<Pick<NightBalance, 'address'>> = await db.run(
         SELECT.from(NightBalances).columns('address').where({ address: { '>': after } }).orderBy('address asc').limit(limit)
     ) || [];
-    const owners: Array<{ owner: string }> = await db.run(
+    const owners: Array<Pick<UnshieldedUtxo, 'owner'>> = await db.run(
         SELECT.distinct.from(UnshieldedUtxos).columns('owner')
             .where({ tokenType: NIGHT_RAW_TOKEN_TYPE }).and({ owner: { '>': after } })
             .orderBy('owner asc').limit(limit)

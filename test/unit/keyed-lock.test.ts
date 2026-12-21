@@ -1,7 +1,4 @@
-/**
- * Tests for srv/utils/keyed-lock.ts: per-key serialization, error
- * propagation without poisoning the chain, key independence.
- */
+/** srv/utils/keyed-lock.ts: one key at a time, errors reach the caller without breaking the chain, keys are independent. */
 
 import { withKeyedLock } from '../../srv/utils/keyed-lock';
 

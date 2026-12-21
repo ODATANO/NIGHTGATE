@@ -22,9 +22,9 @@ const ENV_KEYS = [
     'NIGHTGATE_INDEXER_HTTP_URL',
     'NIGHTGATE_INDEXER_WS_URL'
 ] as const;
-const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]])) as Record<(typeof ENV_KEYS)[number], string | undefined>;
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
         env: {
             requires: {
@@ -72,12 +72,7 @@ vi.mock('@sap/cds', () => {
             }
         },
         deploy: mockCdsDeploy,
-        log: (() => {
-            const channels: Record<string, any> = {};
-            return (name: string) => (channels[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })()
+        log: mockedCdsLog()
     };
     cds.default = cds;
     return cds;
@@ -107,12 +102,8 @@ vi.mock('../../srv/submission/wallet-facade-builder', () => ({
     __clearAllFacadesForTests:         vi.fn()
 }));
 
-// The submission bootstrap (job recovery, processor, chain confirmer) is its
-// own concern with its own suites. This harness mocks cds.ql minimally on
-// purpose, so without these stubs the bootstrap throws and initialize()
-// correctly reports the process as offline, which is not what these tests are
-// about. mockRecoverJobs is flipped to throwing in one test below to pin
-// exactly that path.
+// The submission start has its own suites. The mocked cds.ql here is too small for it, so it is stubbed,
+// and one test below lets mockRecoverJobs throw to check that initialize() then reports offline.
 const mockRecoverJobs = vi.hoisted(() => (vi.fn(async () => undefined)));
 const mockStartJobProcessor = vi.hoisted(() => (vi.fn(async () => undefined)));
 const mockStopJobProcessor = vi.hoisted(() => (vi.fn(async () => undefined)));
@@ -133,10 +124,8 @@ vi.mock('../../srv/submission/wallet-sync-state-store', () => ({
     clearAllEncryptionKeys: mockClearAllEncryptionKeys
 }));
 
-// The network/database binding guard has its own behavioral tests
-// (sync-state-network-guard.test.ts, against a fake db). Here it is mocked so
-// the fully-mocked cds.ql of this suite does not need the .where chain; one
-// test below flips it to throwing to pin initialize()'s fail-closed path.
+// sync-state-network-guard.test.ts covers the network guard. It is mocked here because this cds.ql has no .where chain,
+// and one test below lets it throw to check that initialize() then refuses to start.
 const mockEnsureSyncStateSingleton = vi.hoisted(() => (vi.fn(async () => undefined)));
 vi.mock('../../srv/utils/sync-state', () => ({
     ensureSyncStateSingleton: mockEnsureSyncStateSingleton,
@@ -165,9 +154,11 @@ vi.mock('../../srv/submission/job-store', () => ({
 const mockAcquireLease = vi.hoisted(() => (vi.fn(async (..._args: unknown[]) => undefined)));
 const mockReleaseLease = vi.hoisted(() => (vi.fn(async () => undefined)));
 const mockFence = vi.hoisted(() => (vi.fn()));
+const mockStopHeartbeat = vi.hoisted(() => (vi.fn()));
 const leaseLost = vi.hoisted(() => ({ fire: undefined as undefined | (() => void) }));
 vi.mock('../../srv/utils/instance-lease', () => ({
     BACKGROUND_LEASE_ROLE: 'background',
+    newLeaseHolder: (instanceId: string) => `${instanceId}/${process.pid}/0000000000000000`,
     acquireInstanceLease: mockAcquireLease,
     releaseInstanceLease: mockReleaseLease,
     setActiveLease: vi.fn(),
@@ -176,29 +167,28 @@ vi.mock('../../srv/utils/instance-lease', () => ({
     isBackgroundFenced: vi.fn(() => false),
     startInstanceLeaseHeartbeat: vi.fn((_db: unknown, _role: unknown, _holder: unknown, _ms: unknown, onLost: () => void) => {
         leaseLost.fire = onLost;
-        return () => undefined;
+        return mockStopHeartbeat;
     })
 }));
 
 import cds from '@sap/cds';
 import { getStatus, initialize, shutdown } from '../../src/index';
 import { stopWalletWorker } from '../../srv/midnight/wallet-worker-client';
+import { setRequires, type TestRequires } from '../fixtures/cds-env';
+import type { NightgateConfig } from '../../srv/utils/nightgate-config';
 
 describe('runtime initialize', () => {
+    let nightgate: NightgateConfig = {};
+    let requires: TestRequires = {};
     beforeEach(async () => {
         vi.clearAllMocks();
 
         for (const key of ENV_KEYS) {
-            delete process.env[key];
+            vi.stubEnv(key, undefined);
         }
 
-        (cds.env as any).requires = {
-            nightgate: {
-                kind: 'nightgate',
-                network: 'undeployed',
-                nodeUrl: 'ws://localhost:9944'
-            }
-        };
+        nightgate = { kind: 'nightgate', network: 'undeployed', nodeUrl: 'ws://localhost:9944' };
+        requires = setRequires({ nightgate });
 
         Object.assign(TABLE_COLUMNS, { midnight_Blocks: ['ID', 'height'], midnight_WalletSessions: ['sessionId', 'label'] });
         mockDbRun.mockImplementation(async (query: unknown) => catalog(query) ?? {});
@@ -213,17 +203,6 @@ describe('runtime initialize', () => {
 
         await shutdown();
         vi.clearAllMocks();
-    });
-
-    afterAll(() => {
-        for (const key of ENV_KEYS) {
-            const value = originalEnv[key];
-            if (value === undefined) {
-                delete process.env[key];
-            } else {
-                process.env[key] = value;
-            }
-        }
     });
 
     it('finishes an interrupted reindex before the crawler starts', async () => {
@@ -268,7 +247,13 @@ describe('runtime initialize', () => {
         const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
         try {
             await initialize();
-            await shutdown();
+            let finishWorker: () => void = () => {};
+            vi.mocked(stopWalletWorker).mockReturnValueOnce(new Promise<void>(resolve => { finishWorker = resolve; }));
+            const stopping = shutdown();
+            await new Promise(r => setImmediate(r));
+            expect(mockClearAllEncryptionKeys).not.toHaveBeenCalled();
+            finishWorker();
+            await stopping;
             expect(mockClearAllEncryptionKeys).toHaveBeenCalledTimes(1);
             expect(mockAcquireLease).toHaveBeenCalledTimes(1);
             expect(mockReleaseLease).toHaveBeenCalledWith(expect.anything(), 'background', mockAcquireLease.mock.calls[0]?.[2]);
@@ -295,6 +280,24 @@ describe('runtime initialize', () => {
         }
     });
 
+    it('shutdown keeps the lease refreshed until the wallet worker has stopped', async () => {
+        const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
+        try {
+            await initialize();
+            let finishWorker: () => void = () => {};
+            vi.mocked(stopWalletWorker).mockReturnValueOnce(new Promise<void>(resolve => { finishWorker = resolve; }));
+            const stopping = shutdown();
+            await new Promise(r => setImmediate(r));
+            expect(mockStopHeartbeat).not.toHaveBeenCalled();
+            finishWorker();
+            await stopping;
+            expect(mockStopHeartbeat).toHaveBeenCalledTimes(1);
+            expect(mockStopHeartbeat.mock.invocationCallOrder[0]).toBeLessThan(mockReleaseLease.mock.invocationCallOrder[0]);
+        } finally {
+            logSpy.mockRestore();
+        }
+    });
+
     it('logs a failed stop of a part as an error, not as stopped', async () => {
         const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
         const warnSpy = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
@@ -314,7 +317,7 @@ describe('runtime initialize', () => {
 
     it('returns idle mode when the crawler is disabled', async () => {
         const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
-        (cds.env as any).requires.nightgate.crawler = { enabled: false };
+        nightgate.crawler = { enabled: false };
 
         try {
             const status = await initialize();
@@ -417,7 +420,7 @@ describe('runtime initialize', () => {
     });
 
     it('fails closed before schema or worker startup when multiple replicas are declared', async () => {
-        process.env.NIGHTGATE_REPLICA_COUNT = '2';
+        vi.stubEnv('NIGHTGATE_REPLICA_COUNT', '2');
 
         const err = await initialize().catch(e => e);
 
@@ -434,8 +437,17 @@ describe('runtime initialize', () => {
         }));
     });
 
+    it('names the PostgreSQL steps when the database is PostgreSQL', async () => {
+        requires.db = { kind: 'postgres', credentials: { database: 'nightgate' } };
+        mockDbRun.mockImplementation(async () => []);
+
+        const err = await initialize().catch(e => e);
+        expect(err.message).toMatch(/apply-schema-delta\.mjs --postgres`, then `node scripts\/deploy-schema\.mjs/);
+        expect(err.message).not.toMatch(/npm run deploy|NIGHTGATE_DB_PATH/);
+    });
+
     it('includes the resolved DB path in the error message', async () => {
-        (cds.env as any).requires.db = { credentials: { database: 'db/midnight.db' } };
+        requires.db = { credentials: { database: 'db/midnight.db' } };
         mockDbRun.mockImplementation(async (query: unknown) => catalog(query, {}) ?? {});
 
         await expect(initialize()).rejects.toMatchObject({
@@ -445,11 +457,11 @@ describe('runtime initialize', () => {
 
     it('uses env overrides for preprod startup even when package config has no network', async () => {
         const logSpy = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
-        delete (cds.env as any).requires.nightgate.network;
-        process.env.NIGHTGATE_NETWORK = 'preprod';
-        process.env.NIGHTGATE_NODE_URL = 'wss://node.example.test';
-        process.env.NIGHTGATE_INDEXER_HTTP_URL = 'https://indexer.example.test/api/v4/graphql';
-        process.env.NIGHTGATE_CRAWLER_NODE_URL = 'wss://crawler.example.test';
+        delete nightgate.network;
+        vi.stubEnv('NIGHTGATE_NETWORK', 'preprod');
+        vi.stubEnv('NIGHTGATE_NODE_URL', 'wss://node.example.test');
+        vi.stubEnv('NIGHTGATE_INDEXER_HTTP_URL', 'https://indexer.example.test/api/v4/graphql');
+        vi.stubEnv('NIGHTGATE_CRAWLER_NODE_URL', 'wss://crawler.example.test');
 
         try {
             const status = await initialize();
@@ -531,6 +543,13 @@ describe('runtime initialize', () => {
         const firstIndex = mockDbRun.mock.calls.findIndex(([q]) => typeof q === 'string' && /^\s*CREATE (UNIQUE )?INDEX/i.test(q));
         expect(firstIndex).toBeGreaterThanOrEqual(0);
         expect(mockAcquireLease.mock.invocationCallOrder[0]).toBeLessThan(mockDbRun.mock.invocationCallOrder[firstIndex]);
+    });
+
+    it('stays offline when the receipt signing key is set but is no seed', async () => {
+        vi.stubEnv('NIGHTGATE_RECEIPT_SIGNING_KEY', 'not-a-seed');
+        await expect(initialize()).rejects.toThrow(/NIGHTGATE_RECEIPT_SIGNING_KEY must be 64 hex characters/);
+        expect(mockStartCrawler).not.toHaveBeenCalled();
+        expect(getStatus()).toEqual(expect.objectContaining({ initialized: false, mode: 'offline' }));
     });
 
     it('stays offline when the database cannot be prepared', async () => {

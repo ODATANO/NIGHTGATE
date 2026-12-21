@@ -21,7 +21,7 @@ let activeNodeProvider: MidnightNodeProvider | null = null;
 /**
  * Starts the crawler. Calling it while the crawler runs does nothing.
  */
-export async function startCrawler(config: CrawlerConfig & { nodeUrl: string; requestTimeout?: number }): Promise<void> {
+export async function startCrawler(config: CrawlerConfig & { nodeUrl: string }): Promise<void> {
     if (activeCrawler) {
         if (activeCrawler.isActive()) {
             log.warn('Already running');

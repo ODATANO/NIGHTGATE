@@ -17,7 +17,7 @@ vi.mock('node:timers/promises', () => ({
     setTimeout: (ms: number, value?: unknown) => new Promise(resolve => setTimeout(() => resolve(value), ms))
 }));
 const indexerQuery = vi.hoisted(() => vi.fn());
-vi.mock('../../srv/utils/indexer-graphql', () => ({ indexerQuery }));
+vi.mock('../../srv/utils/indexer-graphql', async (actual) => ({ ...(await actual<typeof import('../../srv/utils/indexer-graphql')>()), indexerQuery }));
 
 import { indexerBlockOfIdentifier, nextPollDelay, waitLandedOnIndexer } from '../../srv/midnight/worker/submit';
 
@@ -37,8 +37,8 @@ describe('indexer lookups of a sent transaction', () => {
         const second = indexerBlockOfIdentifier(URL_A, 'id-1');
         expect(indexerQuery).toHaveBeenCalledTimes(1);
         answer(inBlock);
-        expect(await first).toMatchObject({ height: '42' });
-        expect(await second).toMatchObject({ height: '42' });
+        expect(await first).toMatchObject({ height: 42 });
+        expect(await second).toMatchObject({ height: 42 });
         indexerQuery.mockResolvedValueOnce(inBlock);
         await indexerBlockOfIdentifier(URL_A, 'id-1');
         expect(indexerQuery).toHaveBeenCalledTimes(2);

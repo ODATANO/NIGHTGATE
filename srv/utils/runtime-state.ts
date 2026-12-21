@@ -3,7 +3,7 @@
 
 export interface RuntimeState {
     initialized: boolean;
-    /** 'idle': not started yet. 'active': running. 'offline': startup failed. */
+    /** 'idle': not started, or running without the crawler. 'active': running. 'offline': startup failed. */
     mode: 'idle' | 'active' | 'offline';
     lastError?: string;
     /** True when the crawler's start was the only thing that failed. Starting the crawler later then ends the offline state. */

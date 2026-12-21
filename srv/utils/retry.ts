@@ -1,11 +1,9 @@
 import { errorMessage } from './errors';
 import { isLockContention } from '../submission/db-write-retry';
+import { NODE_TRANSPORT_RE } from './node-rejects';
 
-// The connection to the node failed or closed.
-const NODE_TRANSPORT_PATTERNS = [
-  'econnreset', 'econnrefused', 'enotfound', 'etimedout', 'ehostunreach', 'epipe', 'socket hang up',
-  'connection closed', 'connection lost', 'closed before', 'disconnect', 'not connected', 'websocket', 'rpc timeout'
-];
+// The node provider's own timeout of a request.
+const PROVIDER_TIMEOUT_RE = /\bRPC timeout\b/i;
 
 const TRANSIENT_PATTERNS = [
   'timeout', 'network',
@@ -20,17 +18,17 @@ const TRANSIENT_PATTERNS = [
   'no system.events for'
 ];
 
-/** The connection to the node failed or closed. */
+/** The connection to the node failed, closed, or a request on it timed out. */
 export function isNodeTransportError(err: unknown): boolean {
-  const message = errorMessage(err).toLowerCase();
-  return NODE_TRANSPORT_PATTERNS.some(pattern => message.includes(pattern));
+  const message = errorMessage(err);
+  return NODE_TRANSPORT_RE.test(message) || PROVIDER_TIMEOUT_RE.test(message);
 }
 
 // The database dropped the connection or is not accepting one right now.
 const DATABASE_CONNECTION_PATTERNS = ['connection terminated', 'terminating connection', 'the database system is', 'too many clients'];
 
 /** A database error that says nothing about the data being written: a lost lock, an exhausted pool, a lost connection. */
-export function isDatabaseTransientError(err: unknown): boolean {
+function isDatabaseTransientError(err: unknown): boolean {
   const message = errorMessage(err).toLowerCase();
   return isLockContention(err) || DATABASE_CONNECTION_PATTERNS.some(pattern => message.includes(pattern));
 }

@@ -2,16 +2,15 @@
 // A valid token runs the request as the user who issued the grant, so all per-user checks still apply.
 
 import { parseJsonStringList } from '../utils/json-list';
-import cds from '@sap/cds';
+import cds, { type Request } from '@sap/cds';
 import crypto from 'crypto';
 import {
     AgentGrants, WalletSessions, BackgroundJobs, Transactions, TransactionFees, TransactionIdentifiers,
-    type WalletSession, type AgentGrant, type BackgroundJob
+    type WalletSession, type AgentGrant, type BackgroundJob, type TransactionFee
 } from '#cds-models/midnight';
 import { PLATFORM_POOL_SENTINEL } from '../submission/sponsor-pool';
-import { getConfiguredFeeSponsorSessions } from '../submission/fee-sponsor';
 import {
-    GrantPolicyInput, validatePolicyList, validateTokenTypeList, grantPolicyConflict, getGlobalSponsorPolicy, MAX_POLICY_ENTRIES,
+    type GrantPolicy, validatePolicyList, validateTokenTypeList, grantPolicyConflict, getGlobalSponsorPolicy, MAX_POLICY_ENTRIES,
     effectiveSponsorPolicy, describeGlobalSponsorPolicy, SponsorPolicyEmptyError, SponsorPolicyUnavailableError, type SponsorPolicy
 } from '../submission/sponsor-policy';
 import { withKeyedLock } from '../utils/keyed-lock';
@@ -20,25 +19,21 @@ import { resolveFeeSponsor, FeeSponsorError } from '../submission/fee-sponsor';
 import { getNightgateConfig, resolveNightgateRuntimeConfig } from '../utils/nightgate-config';
 import { configInt } from '../utils/config';
 import { checkRateClass, peekRateClassForGrant, rejectRateLimited, noteRateLimitHeaders, RATE_CLASSES, RATE_CLASS_NAMES, type RateLimitState } from '../utils/rate-classes';
-import { isSessionExpired, isConfiguredPlatformSponsor } from '../utils/session-expiry';
+import { getConfiguredFeeSponsorSessions, isSessionExpired, isConfiguredPlatformSponsor } from '../utils/session-expiry';
 import { AGENT_TOKEN_HEADER, AGENT_TOKEN_TRANSPORT_USER, PUBLIC_VERIFY_TRANSPORT_USER } from '../utils/agent-token-transport';
-import type { DbRunner } from '../utils/db-types';
-import type { RequestAgentGrant } from '../utils/request-types';
-import { ERROR_CODES, SessionNotFoundError, errorMessage, type ErrorCodeSpec } from '../utils/errors';
+import { affectedRows, type DbRunner } from '../utils/db-types';
+import { requireUserId, narrowRead } from '../utils/request-types';
+import { ERROR_CODES, NightgateError, SessionNotFoundError, errorMessage, type ErrorCodeSpec } from '../utils/errors';
 import { isRuntimeWriteEvent, runtimeUnavailableReason } from '../utils/runtime-gate';
 import { HEX64_RE, bareHex } from '../utils/hex-patterns';
 import { createAgentGrant, createAgentGrants, getGrantUsage, revokeAgentGrant, rotateAgentGrantToken, updateAgentGrant } from '#cds-models/NightgateService';
 import type { getSponsorPolicy } from '#cds-models/NightgateAdminService';
-import type { Request } from '@sap/cds';
 import { futureTimeProblem } from '../utils/validation';
-import { requireUserId, narrowRead } from '../utils/request-types';
-import { deployRefund } from './deploy-refund';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
 
 const log = cds.log('nightgate:agent-grants');
 
-export { AGENT_TOKEN_HEADER };
 const TOKEN_PREFIX = 'ngat_';
 const TOKEN_BYTES = 32;
 const MAX_GRANTS_PER_CALL = 50;
@@ -79,15 +74,29 @@ const SPONSOR_TRANSACTION_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** A grant may have swaps sponsored if `allowedActions` contains this action. */
-export const SPONSOR_SWAP_ACTION = 'sponsorSwap';
+const SPONSOR_SWAP_ACTION = 'sponsorSwap';
 /** A grant may have plain transfers sponsored if `allowedActions` contains this action. */
-export const SPONSOR_TRANSFER_ACTION = 'sponsorTransfer';
+const SPONSOR_TRANSFER_ACTION = 'sponsorTransfer';
 
 /** Actions where a sponsor pays for a caller's transaction. Their jobs run under the sponsor session, which may be the platform pool. */
-export const SPONSOR_PHASE2_ACTIONS: ReadonlySet<string> = new Set([...SPONSOR_TRANSACTION_ACTIONS, SPONSOR_SWAP_ACTION, SPONSOR_TRANSFER_ACTION]);
+const SPONSOR_PHASE2_ACTIONS: ReadonlySet<string> = new Set([...SPONSOR_TRANSACTION_ACTIONS, SPONSOR_SWAP_ACTION, SPONSOR_TRANSFER_ACTION]);
+
+/** Why a grant with these bindings may not hold `actions`, or null. A fee sponsor wallet and the platform pool only pay fees. */
+function bindingRefusal(actions: readonly string[], sessionId: string | null | undefined, sponsorSessionId: string | null | undefined): string | null {
+    const acting = actions.filter(a => !SPONSOR_PHASE2_ACTIONS.has(a) && !POOL_NEUTRAL_ACTIONS.has(a));
+    if (acting.length === 0) return null;
+    if (isConfiguredPlatformSponsor(sessionId)) {
+        return `sessionId is a fee sponsor wallet, which only pays fees; a grant bound to it cannot allow: ${acting.join(', ')}`;
+    }
+    if (sponsorSessionId === PLATFORM_POOL_SENTINEL) {
+        return `a platform-pool grant may only allow 'sponsorFinalized' / 'sponsorUnbound' / 'sponsorSwap' / 'sponsorTransfer' / 'postSwapOffer' / 'retireSwapOffer'; `
+            + `these actions resolve the sponsor directly and cannot use the pool: ${acting.join(', ')}`;
+    }
+    return null;
+}
 
 /** Entities a token may read. enforceAgentGrant filters session ones to the grant's session. Other per-user lists would leak the issuer's sessions. */
-export const AGENT_READABLE_ENTITIES: ReadonlySet<string> = new Set([
+const AGENT_READABLE_ENTITIES: ReadonlySet<string> = new Set([
     'Blocks', 'Transactions', 'TransactionResults', 'TransactionSegments', 'TransactionFees',
     'ContractActions', 'ContractBalances', 'ContractStates', 'UnshieldedUtxos', 'ZswapLedgerEvents',
     'DustLedgerEvents', 'NightBalances', 'PredicateAttestations', 'DisclosureGrants',
@@ -98,7 +107,7 @@ export const AGENT_READABLE_ENTITIES: ReadonlySet<string> = new Set([
 const SESSION_ROW_ENTITIES: ReadonlySet<string> = new Set(['WalletSessions', 'Documents', 'PredicateAttestations', 'DisclosureGrants']);
 
 /** Events any valid token may use without listing them in the grant and without using its budget. */
-export const AGENT_ALWAYS_ALLOWED_EVENTS: ReadonlySet<string> = new Set([
+const AGENT_ALWAYS_ALLOWED_EVENTS: ReadonlySet<string> = new Set([
     'READ',
     'verifyDocument',
     'verifyAttestation',
@@ -121,8 +130,6 @@ export const AGENT_ALWAYS_ALLOWED_EVENTS: ReadonlySet<string> = new Set([
     // getSponsorPoolStatus is excluded. Running as the issuer, a token would see
     // all sponsor sessions of that user.
 ]);
-
-
 
 /** Records contracts deployed under a grant. The sponsor policy also allows calls to them. */
 export async function recordDeployedContracts(db: DbRunner, grantId: string, addresses: string[]): Promise<void> {
@@ -188,22 +195,11 @@ export async function reserveDeployBudget(runner: DbRunner, grantId: string, cou
             .set({ deploysUsed: { '+=': count } })
             .where({ ID: grantId, isActive: true, allowDeploy: true, deploysUsed: { '<=': max - count } })
     );
-    return Number(updated) > 0;
-}
-
-/** Gives back a reservation whose transaction was rejected. Keep it if the transaction may still land. */
-export async function releaseDeployBudget(db: DbRunner, grantId: string, count: number): Promise<void> {
-    if (!grantId || !Number.isInteger(count) || count < 1) return;
-    try {
-        await runWithoutAmbientTx(() => db.run(deployRefund(grantId, count)));
-    } catch (err) {
-        log.error(`could not release ${count} reserved deploy(s) on grant ${grantId.slice(0, 8)}…; deploysUsed is now one too high, correct it by hand: ${errorMessage(err)}`);
-        throw err;
-    }
+    return affectedRows(updated) > 0;
 }
 
 /** The maintenance budget of a grant that allows maintenance and names none. */
-export const DEFAULT_MAINTENANCE_UPDATES = 8;
+const DEFAULT_MAINTENANCE_UPDATES = 8;
 
 /** Reserves maintenance updates from the grant's budget before sending, all or nothing. Run it in the transaction that inserts the attempt row. */
 export async function reserveMaintenanceBudget(runner: DbRunner, grantId: string, count: number): Promise<boolean> {
@@ -216,20 +212,17 @@ export async function reserveMaintenanceBudget(runner: DbRunner, grantId: string
             .set({ maintenanceUpdatesUsed: { '+=': count } })
             .where({ ID: grantId, isActive: true, allowMaintenance: true, maintenanceUpdatesUsed: { '<=': max - count } })
     );
-    return Number(updated) > 0;
+    return affectedRows(updated) > 0;
 }
 
 /** Reads the grant's policy now, so a revoke or narrowing also hits queued jobs. Null if revoked, expired or deleted. */
-export async function currentGrantPolicy(runner: DbRunner, grantId: string): Promise<GrantPolicyInput | null> {
+export async function currentGrantPolicy(runner: DbRunner, grantId: string): Promise<GrantPolicy | null> {
     const grant = await currentGrantRow(runner, grantId);
     return grant ? grantRowPolicy(grant) : null;
 }
 
-/** The policy part of a grant row. */
-export type GrantRowPolicy = Omit<RequestAgentGrant, 'ID' | 'sessionId' | 'userId' | 'sponsorSessionId'>;
-
 /** The one mapping of a grant row to its policy, shared by the request check, the job executor and the admin view. */
-export function grantRowPolicy(row: AgentGrant): GrantRowPolicy {
+export function grantRowPolicy(row: AgentGrant): GrantPolicy {
     const actions = parseJsonStringList(row.allowedActions);
     return {
         allowedContracts: parseJsonStringList(row.allowedContracts),
@@ -257,19 +250,14 @@ function actionsOfJob(kind: string): string[] {
     return [kind];
 }
 
-/** Circuits a stored command runs when the command does not list them itself. */
-const OP_CIRCUITS: Readonly<Record<string, readonly string[]>> = {
-    fieldPredicateWorkflow: ['anchorContentRoot', 'proveFieldPredicate'],
-    fieldEqualityWorkflow: ['anchorContentRoot', 'proveFieldEquality'],
-    fieldMembershipWorkflow: ['anchorContentRoot', 'proveFieldMembership'],
-    fieldPredicateBatchWorkflow: ['anchorContentRoot', 'proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison'],
-    documentIntegrityWorkflow: ['anchorContentRoot', 'proveDocumentComparison'],
-    documentDiffWorkflow: ['anchorContentRoot', 'proveDocumentComparison'],
-    anchorDocument: ['attest'],
-    grantDisclosure: ['grantDisclosure'],
-    revokeDisclosure: ['revokeDisclosure'],
-    registerDocument: ['registerDocument'],
-    retract: ['retract']
+/** The action whose circuits a stored command runs, for a command `op` that is not the action's name. */
+const OP_ACTION: Readonly<Record<string, string>> = {
+    fieldPredicateWorkflow: 'proveFieldPredicate',
+    fieldEqualityWorkflow: 'proveFieldEquality',
+    fieldMembershipWorkflow: 'proveFieldMembership',
+    fieldPredicateBatchWorkflow: 'proveClaims',
+    documentIntegrityWorkflow: 'proveDocumentIntegrity',
+    documentDiffWorkflow: 'proveDocumentDiff'
 };
 
 /** Checks a queued job against the grant as it is now. A child job is checked by its parent's kind. Null if allowed, else the reason. */
@@ -289,10 +277,8 @@ export function grantJobScopeViolation(
     const data: Record<string, unknown> = { contractAddress: command.contractAddress };
     if (typeof command.circuit === 'string') data.circuit = command.circuit;
     if (Array.isArray(command.calls)) data.calls = command.calls;
-    if (OP_CIRCUITS[op]) data.circuits = [...OP_CIRCUITS[op]];
-    return grantScopeViolation(grant, data, op);
+    return grantScopeViolation(grant, data, OP_ACTION[op] ?? op);
 }
-
 
 function grantExpired(grant: Pick<AgentGrant, 'validUntil'>, now: Date = new Date()): boolean {
     return !!grant.validUntil && new Date(grant.validUntil) < now;
@@ -325,6 +311,8 @@ export function grantScopeViolation(
 
 /** Circuits each action may run. A grant with a circuit list must allow all of them, and refuses a request whose circuits are unknown. */
 const ACTION_CIRCUITS: Readonly<Record<string, readonly string[]>> = {
+    anchorDocument: ['attest'],
+    attestAgentOutput: ['attest'],
     proveFieldPredicate: ['anchorContentRoot', 'proveFieldPredicate'],
     proveFieldEquality: ['anchorContentRoot', 'proveFieldEquality'],
     proveFieldMembership: ['anchorContentRoot', 'proveFieldMembership'],
@@ -345,10 +333,7 @@ const ACTION_CIRCUITS: Readonly<Record<string, readonly string[]>> = {
 export function circuitsOfRequest(event: string, d: Record<string, unknown>): string[] | null {
     const out = new Set<string>();
     let known = false;
-    if (event === 'anchorDocument' || event === 'attestAgentOutput') {
-        known = true;
-        out.add('attest');
-    } else if (Object.prototype.hasOwnProperty.call(ACTION_CIRCUITS, event)) {
+    if (Object.prototype.hasOwnProperty.call(ACTION_CIRCUITS, event)) {
         known = true;
         for (const c of ACTION_CIRCUITS[event]) out.add(c);
     }
@@ -418,8 +403,7 @@ function budgetView(grant: AgentGrant, budget: GrantBudget): { max: number | nul
 }
 
 /** The budget after this request took one unit, from the row read before the take. */
-function budgetHeaderState(grant: AgentGrant, budget: GrantBudget): RateLimitState {
-    const max = grant[budget.maxField] as number;
+function budgetHeaderState(grant: AgentGrant, budget: GrantBudget, max: number): RateLimitState {
     return {
         name: budget.limitName, limit: max, remaining: Math.max(max - usedInWindow(grant, budget) - 1, 0),
         windowSeconds: budget.windowMs / 1000, resetSeconds: Math.ceil((budget.resetsAt().getTime() - Date.now()) / 1000)
@@ -429,7 +413,7 @@ function budgetHeaderState(grant: AgentGrant, budget: GrantBudget): RateLimitSta
 /** One entry of `maxValuePerDay` as the API takes it. */
 interface ValueBudgetInput { tokenType?: string | null; amount?: string | null }
 /** `maxValuePerDay` as stored: token type to atoms, both as text. */
-export type ValueBudgetMap = Record<string, string>;
+type ValueBudgetMap = Record<string, string>;
 const MAX_VALUE_BUDGET_ENTRIES = 64;
 
 /** The grant settings both create and update take, as the generated action parameters type them. */
@@ -456,7 +440,7 @@ interface GrantShapeValues {
 }
 
 /** Parses a stored `maxValuePerDay` or `valueUsedToday`. Malformed data reads as empty. */
-export function parseValueBudgetMap(raw: string | null | undefined): ValueBudgetMap {
+function parseValueBudgetMap(raw: string | null | undefined): ValueBudgetMap {
     if (!raw) return {};
     try {
         const parsed: unknown = JSON.parse(raw);
@@ -478,7 +462,7 @@ function validateValueBudget(raw: unknown): ValueBudgetMap {
     if (raw.length > MAX_VALUE_BUDGET_ENTRIES) throw new Error(`maxValuePerDay has ${raw.length} entries; at most ${MAX_VALUE_BUDGET_ENTRIES} are allowed`);
     const out: ValueBudgetMap = {};
     for (const entry of raw as ValueBudgetInput[]) {
-        const type = String(entry?.tokenType ?? '').trim().toLowerCase().replace(/^0x/, '');
+        const type = bareHex(String(entry?.tokenType ?? '').trim());
         if (!HEX64_RE.test(type)) throw new Error(`maxValuePerDay: tokenType '${String(entry?.tokenType ?? '').slice(0, 32)}' is not a raw token type (64 hex)`);
         const amount = String(entry?.amount ?? '').trim();
         if (!/^[1-9]\d*$/.test(amount)) throw new Error(`maxValuePerDay: amount for ${type.slice(0, 16)}… must be a positive integer in atoms`);
@@ -489,23 +473,23 @@ function validateValueBudget(raw: unknown): ValueBudgetMap {
 }
 
 /** `maxValuePerDay` in the API's array form. */
-export function valueBudgetList(map: ValueBudgetMap): Array<{ tokenType: string; amount: string }> {
+function valueBudgetList(map: ValueBudgetMap): Array<{ tokenType: string; amount: string }> {
     return Object.entries(map).map(([tokenType, amount]) => ({ tokenType, amount }));
 }
 
 /** Validates the editable fields. On update a missing field keeps its value from `existing`, and an explicit null clears it. */
-export function validateGrantShape(
+function validateGrantShape(
     input: GrantShapeInput,
     existing?: AgentGrant
-): { ok: true; values: GrantShapeValues } | { ok: false; message: string } {
+): { ok: true; values: GrantShapeValues; actions: string[] } | { ok: false; message: string } {
     const has = (k: keyof GrantShapeInput) => Object.prototype.hasOwnProperty.call(input, k);
     const fail = (message: string) => ({ ok: false as const, message });
 
     let actions: string[] | undefined;
     if (has('allowedActions') || !existing) {
-        const given: unknown = input.allowedActions;
+        const given = input.allowedActions;
         if (!Array.isArray(given) || given.length === 0) return fail('allowedActions must be a non-empty array');
-        const current = [...new Set(given as string[])];
+        const current = [...new Set(given)];
         actions = current;
         const unknown = current.filter(a => !AGENT_ALLOWLISTABLE_ACTIONS.includes(a));
         if (unknown.length > 0) {
@@ -583,7 +567,7 @@ export function validateGrantShape(
             ? validateValueBudget(input.maxValuePerDay)
             : parseValueBudgetMap(existing.maxValuePerDay);
     } catch (e) {
-        return fail((e as Error).message);
+        return fail(errorMessage(e));
     }
     if (allowedUnshieldedTokenTypes.length && !allowUnshieldedOffers) return fail('allowedUnshieldedTokenTypes needs allowUnshieldedOffers: true');
 
@@ -606,14 +590,10 @@ export function validateGrantShape(
         values.validUntil = input.validUntil ?? null;
     }
     if (has('label') || !existing) {
-        if (input.label && input.label.length > 100) return fail('label must be at most 100 characters');
         values.label = input.label ?? null;
     }
-    return { ok: true, values };
+    return { ok: true, values, actions: effectiveActions };
 }
-
-/** Fields an update may not change. Changing them needs a new grant. */
-const GRANT_IMMUTABLE_FIELDS = ['sessionId', 'sponsorSessionId', 'userId', 'tokenHash'] as const;
 
 /** Returns an ISO timestamp, undefined for an empty value, or null if it does not parse. */
 function parseTimestamp(raw: unknown): string | null | undefined {
@@ -643,7 +623,7 @@ function policyReject(values: GrantShapeValues, deployedContracts: string[] = []
     }
 }
 
-export interface GrantSponsorPolicyView extends GrantRowPolicy {
+interface GrantSponsorPolicyView extends GrantPolicy {
     grantId: string;
     isActive: boolean;
     maxDeploys: number | null;
@@ -733,7 +713,7 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         applyBudgetDefaults(data);
         const shape = validateGrantShape(data);
         if (!shape.ok) { req.reject(400, shape.message); return undefined; }
-        const actions = shape.values.allowedActions as string[];
+        const { actions } = shape;
         const refused = policyReject(shape.values);
         if (refused) { rejectRefusal(req, refused); return undefined; }
 
@@ -742,32 +722,17 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         ));
         if (!session) { req.reject(new SessionNotFoundError(data.sessionId)); return undefined; }
         if (isSessionExpired(data.sessionId, session.expiresAt)) { req.reject(410, 'Session expired'); return undefined; }
-        // A fee sponsor pays fees and does nothing else, so a grant bound to one holds no action that acts as that wallet.
-        if (isConfiguredPlatformSponsor(data.sessionId)) {
-            const acting = actions.filter(a => !SPONSOR_PHASE2_ACTIONS.has(a) && !POOL_NEUTRAL_ACTIONS.has(a));
-            if (acting.length > 0) {
-                req.reject(400, `sessionId is a fee sponsor wallet, which only pays fees; a grant bound to it cannot allow: ${acting.join(', ')}`);
-                return undefined;
-            }
+        const pooled = data.sponsorSessionId === PLATFORM_POOL_SENTINEL;
+        if (pooled && getConfiguredFeeSponsorSessions(getNightgateConfig()).length === 0) {
+            req.reject(412, `sponsorSessionId: '${PLATFORM_POOL_SENTINEL}' requires a configured NIGHTGATE_FEE_SPONSOR_SESSIONS pool`);
+            return undefined;
         }
+        const unbindable = bindingRefusal(actions, data.sessionId, data.sponsorSessionId);
+        if (unbindable) { req.reject(400, unbindable); return undefined; }
 
         // Check the sponsor now. It is used on every write of the grant, and a broken one
         // would only fail after budget was spent. It is checked again on each use.
-        // Only the sponsoring actions can use the platform pool.
-        if (data.sponsorSessionId === PLATFORM_POOL_SENTINEL) {
-            const pool = getConfiguredFeeSponsorSessions(getNightgateConfig());
-            if (pool.length === 0) {
-                req.reject(412, `sponsorSessionId: '${PLATFORM_POOL_SENTINEL}' requires a configured NIGHTGATE_FEE_SPONSOR_SESSIONS pool`);
-                return undefined;
-            }
-            const incompatible = actions.filter(a => !SPONSOR_PHASE2_ACTIONS.has(a) && !POOL_NEUTRAL_ACTIONS.has(a));
-            if (incompatible.length > 0) {
-                req.reject(400,
-                    `a platform-pool grant may only allow 'sponsorFinalized' / 'sponsorUnbound' / 'sponsorSwap' / 'sponsorTransfer' / 'postSwapOffer' / 'retireSwapOffer'; `
-                    + `these actions resolve the sponsor directly and cannot use the pool: ${incompatible.join(', ')}`);
-                return undefined;
-            }
-        } else if (data.sponsorSessionId) {
+        if (data.sponsorSessionId && !pooled) {
             try {
                 await runWithoutAmbientTx(() => resolveFeeSponsor({
                     db,
@@ -886,10 +851,9 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
                 return req.reject(400, 'labels must be an array of count non-empty strings');
             }
             labels = data.labels.map(l => l.trim());
-            if (labels.some(l => l.length > 100)) return req.reject(400, 'labels: each at most 100 characters');
         } else {
             const stem = (data.label ?? 'agent').trim() || 'agent';
-            labels = Array.from({ length: count }, (_, i) => `${stem}-${i + 1}`.slice(0, 100));
+            labels = Array.from({ length: count }, (_, i) => `${stem}-${i + 1}`);
         }
         const prepared = await prepareGrantCreation(req, data, userId);
         if (!prepared) return;
@@ -917,7 +881,11 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
                 .set({ isActive: false, revokedAt: new Date().toISOString() })
                 .where({ ID: grantId, userId, isActive: true })
         );
-        if (!Number(affected)) return req.reject(404, 'Grant not found');
+        if (affectedRows(affected) === 0) {
+            // A repeated revoke answers like the first, so a retry after a lost answer does not fail.
+            if (await loadOwnGrant(db, grantId, userId)) return { revoked: true };
+            return req.reject(404, 'Grant not found');
+        }
         log.info(`agent grant ${grantId} revoked`);
         return { revoked: true };
     });
@@ -928,20 +896,18 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         if (!userId) return;
         const data = req.data;
         if (!data.grantId) return req.reject(400, 'grantId is required');
-        const immutable = GRANT_IMMUTABLE_FIELDS.filter(f => Object.prototype.hasOwnProperty.call(data, f));
-        if (immutable.length > 0) {
-            return req.reject(400, `${immutable.join(', ')} cannot be changed; issue a new grant for a different binding`);
-        }
 
         const existing = await loadOwnGrant(db, data.grantId, userId);
         if (!existing) return req.reject(404, 'Grant not found');
-        if (!existing.isActive) return req.reject({ status: 409, code: 'GRANT_REVOKED', message: 'Grant is revoked' });
+        if (!existing.isActive) return req.reject(new NightgateError('GRANT_REVOKED', 'Grant is revoked'));
 
         const shape = validateGrantShape(data, existing);
         if (!shape.ok) return req.reject(400, shape.message);
         const v = shape.values;
         const refused = policyReject(v, parseJsonStringList(existing.deployedContracts));
         if (refused) return rejectRefusal(req, refused);
+        const unbindable = v.allowedActions ? bindingRefusal(v.allowedActions, existing.sessionId, existing.sponsorSessionId) : null;
+        if (unbindable) return req.reject(400, unbindable);
         const patch: Record<string, unknown> = {
             allowedContracts: v.allowedContracts.length ? JSON.stringify(v.allowedContracts) : null,
             allowedCircuits: v.allowedCircuits.length ? JSON.stringify(v.allowedCircuits) : null,
@@ -965,7 +931,7 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         const affected = await db.run(
             UPDATE.entity(AgentGrants).set(patch).where({ ID: data.grantId, userId, isActive: true })
         );
-        if (!Number(affected)) return req.reject({ status: 409, code: 'GRANT_REVOKED', message: 'Grant is revoked' });
+        if (affectedRows(affected) === 0) return req.reject(new NightgateError('GRANT_REVOKED', 'Grant is revoked'));
         log.info(`agent grant ${data.grantId} updated (${updated.join(', ')})`);
         return { grantId: data.grantId, updated };
     });
@@ -983,7 +949,10 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
                 .set({ tokenHash: hashAgentToken(token) })
                 .where({ ID: grantId, userId, isActive: true })
         );
-        if (!Number(affected)) return req.reject(404, 'Grant not found');
+        if (affectedRows(affected) === 0) {
+            if (await loadOwnGrant(db, grantId, userId)) return req.reject(new NightgateError('GRANT_REVOKED', 'Grant is revoked'));
+            return req.reject(404, 'Grant not found');
+        }
         log.info(`agent grant ${grantId} token rotated`);
         return { grantId, token };
     });
@@ -1009,12 +978,12 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         const grant = await loadOwnGrant(db, data.grantId, userId);
         if (!grant) return req.reject(404, 'Grant not found');
 
-        const rows = (await runWithoutAmbientTx(() => db.run(
+        const rows: Array<Pick<BackgroundJob, 'kind' | 'status' | 'chainStatus' | 'txId' | 'txHash'>> = await runWithoutAmbientTx(() => db.run(
             SELECT.from(BackgroundJobs)
                 .columns('kind', 'status', 'chainStatus', 'txId', 'txHash')
                 .where({ grantId: grant.ID, queuedAt: { '>=': fromIso } })
                 .and({ queuedAt: { '<=': toIso } })
-        )) ?? []) as Array<Partial<Pick<BackgroundJob, 'kind' | 'status' | 'chainStatus' | 'txId' | 'txHash'>>>;
+        )) ?? [];
 
         const counts = new Map<string, { kind: string; status: NonNullable<BackgroundJob['status']>; count: number }>();
         let landed = 0;
@@ -1053,8 +1022,6 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
             maxDeploys: grant.maxDeploys ?? null,
             maintenanceUpdatesUsed: grant.maintenanceUpdatesUsed ?? 0,
             maxMaintenanceUpdates: grant.maxMaintenanceUpdates ?? null,
-            jobsUsedToday: usedInWindow(grant, DAY_BUDGET),
-            maxJobsPerDay: grant.maxJobsPerDay ?? null,
             dustPaid,
             limits: {
                 jobsPerHour: budgetView(grant, HOUR_BUDGET),
@@ -1100,9 +1067,9 @@ export async function sumIndexedFees(db: DbRunner, txHashes: string[], txIds: st
     }
     let total = 0n;
     for (const chunk of chunksOf([...ids])) {
-        const fees = (await runWithoutAmbientTx(() => db.run(
+        const fees: Array<Pick<TransactionFee, 'paidFees'>> = await runWithoutAmbientTx(() => db.run(
             SELECT.from(TransactionFees).columns('paidFees').where({ transaction_ID: { in: chunk } })
-        )) ?? []) as Array<{ paidFees?: string | number | bigint | null }>;
+        )) ?? [];
         for (const f of fees) {
             if (f.paidFees === undefined || f.paidFees === null) continue;
             try { total += BigInt(f.paidFees); } catch { /* not a number: skip */ }
@@ -1117,7 +1084,7 @@ export function attachAgentGrantEnforcement(srv: cds.Service, db: DbRunner): voi
         // CAP runs before-handlers in parallel. Other hooks that check the user
         // must wait for this one to set it, so the promise is stored on the request.
         // The runtime gate refuses in parallel and before this hook reaches the budgets. A call it refuses must not cost a unit.
-        const refusedByRuntime = (): boolean => isRuntimeWriteEvent(srv as cds.ApplicationService, String(req.event ?? '')) && runtimeUnavailableReason() !== null;
+        const refusedByRuntime = (): boolean => isRuntimeWriteEvent(srv, String(req.event ?? '')) && runtimeUnavailableReason() !== null;
         const resolution = enforceAgentGrant(req, db, refusedByRuntime);
         req.agentPrincipalReady = resolution.then(() => undefined, () => undefined);
         return resolution;
@@ -1231,23 +1198,23 @@ export async function enforceAgentGrant(req: BatchPartRequest, db: DbRunner, ref
         }
     }
 
-    // Runs outside the request transaction, so the count stays even if the request fails later.
-    // Counting a failure is better than missing abuse.
+    // The take runs outside the request transaction, so a rollback of the request does not undo it.
+    // A request refused before it started a job gets its unit back.
     if (allowlisted && !refusedByRuntime?.()) {
-        const taken: GrantBudget[] = [];
+        const taken: Array<{ budget: GrantBudget; max: number }> = [];
         for (const budget of GRANT_BUDGETS) {
             const max = grant[budget.maxField];
             if (max === undefined || max === null) continue;
-            if (await consumeBudget(db, grant, budget)) { taken.push(budget); continue; }
-            for (const t of taken) await refundBudget(db, grant, t);
+            if (await consumeBudget(db, grant, budget, max)) { taken.push({ budget, max }); continue; }
+            for (const t of taken) await refundBudget(db, grant, t.budget);
             return rejectRateLimited(req, {
                 name: budget.limitName, limit: max, windowSeconds: budget.windowMs / 1000,
                 retryAfterMs: budget.resetsAt().getTime() - Date.now()
             });
         }
-        for (const budget of taken) noteRateLimitHeaders(req, budgetHeaderState(grant, budget));
+        for (const { budget, max } of taken) noteRateLimitHeaders(req, budgetHeaderState(grant, budget, max));
         // A 429 here means a rate class refused after the take.
-        for (const budget of taken) refundOnClientError(req, () => refundBudget(db, grant, budget), `${budget.limitName} refund for grant ${grant.ID}`);
+        for (const { budget } of taken) refundOnClientError(req, () => refundBudget(db, grant, budget), `${budget.limitName} refund for grant ${grant.ID}`);
     }
 
     req.user = new cds.User(grant.userId);
@@ -1302,13 +1269,8 @@ export async function consumeValueBudget(db: DbRunner, req: Request, grantId: st
     return true;
 }
 
-/** The request's `failed` event, which CAP's Request emits and its types leave out. */
-interface FailureEvents {
-    on?(event: 'failed', fn: (err: { status?: unknown; statusCode?: unknown; code?: unknown } | undefined) => void): void;
-}
-
 /** True for a refusal that started no job: any 4xx, and a 503 whose code says "retry later". Any other 5xx may follow a started job. */
-function startedNoJob(err: { status?: unknown; statusCode?: unknown; code?: unknown } | undefined): boolean {
+function startedNoJob(err: (Error & { status?: unknown; statusCode?: unknown; code?: unknown }) | undefined): boolean {
     const status = Number(err?.status ?? err?.statusCode ?? err?.code);
     if (Number.isInteger(status) && status >= 400 && status < 500) return true;
     const known: ErrorCodeSpec | undefined = (ERROR_CODES as Record<string, ErrorCodeSpec>)[String(err?.code ?? '')];
@@ -1317,7 +1279,7 @@ function startedNoJob(err: { status?: unknown; statusCode?: unknown; code?: unkn
 
 /** Gives a taken budget back when the request ends with a refusal that started no job. */
 function refundOnClientError(req: Request, refund: () => Promise<void>, what: string): void {
-    (req as unknown as FailureEvents).on?.('failed', (err) => {
+    req.on('failed', (err) => {
         if (!startedNoJob(err)) return;
         void refund().catch((e: unknown) => log.warn(`${what} failed: ${errorMessage(e)}`));
     });
@@ -1343,9 +1305,8 @@ async function refundBudget(db: DbRunner, grant: AgentGrant, budget: GrantBudget
 }
 
 /** Uses one unit of the budget, safe under parallel requests. A new window resets the counter only if no other request reset it first. */
-async function consumeBudget(db: DbRunner, grant: AgentGrant, budget: GrantBudget): Promise<boolean> {
+async function consumeBudget(db: DbRunner, grant: AgentGrant, budget: GrantBudget, max: number): Promise<boolean> {
     const window = budget.current();
-    const max = grant[budget.maxField] as number;
 
     if (grant[budget.windowField] !== window) {
         const reset = await runWithoutAmbientTx(() => db.run(
@@ -1353,12 +1314,12 @@ async function consumeBudget(db: DbRunner, grant: AgentGrant, budget: GrantBudge
                 .set({ [budget.windowField]: window, [budget.usedField]: 1 })
                 .where({ ID: grant.ID, [budget.windowField]: grant[budget.windowField] ?? null })
         ));
-        if (Number(reset)) return true;
+        if (affectedRows(reset) > 0) return true;
     }
     const incremented = await runWithoutAmbientTx(() => db.run(
         UPDATE.entity(AgentGrants)
             .set({ [budget.usedField]: { '+=': 1 } })
             .where({ ID: grant.ID, [budget.windowField]: window, [budget.usedField]: { '<': max } })
     ));
-    return Number(incremented) > 0;
+    return affectedRows(incremented) > 0;
 }

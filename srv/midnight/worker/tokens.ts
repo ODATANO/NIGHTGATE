@@ -5,12 +5,11 @@ import { configMs } from '../../utils/config';
 import { errorMessage } from '../../utils/errors';
 
 import type * as AddressFormat from '@midnightntwrk/wallet-sdk-address-format';
-import { type MessagePort } from 'node:worker_threads';
-import { encodeAddressString, facades, loadAddressFormat, loadSdk, log, parseReceiverAddress, type ReceiverParsed, type WalletSdk } from './context';
+import { encodeAddressString, loadAddressFormat, loadSdk, log, parseReceiverAddress, requireFacade, type ReceiverParsed, type WalletSdk } from './context';
 import type { CombinedTokenTransfer, UnprovenTransactionRecipe } from '@midnightntwrk/wallet-sdk-facade';
 import { parseMidnightAddress } from '../../utils/midnight-address';
 import { BALANCE_SYNC_TIMEOUT_MS, SYNC_POLL_MS, countAllNightUtxos, countRegisteredNightUtxos, peekFacadeState, waitForGenuineSync, waitForSyncedStateBounded, withSessionLocks } from './facades';
-import { captureDustSnapshot, feeOfDiscardedRecipe, revertRecipeBestEffort, submitWithDustGuard } from './submit';
+import { type SubmitArgs, captureDustSnapshot, feeOfDiscardedRecipe, provesNotIncluded, revertRecipeBestEffort, submitWithDustGuard } from './submit';
 import { openTx, type FinalizedLedgerTx } from './wallet-tx';
 import { resolveSponsorEntry } from './sponsor';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -32,16 +31,36 @@ async function transferOutputs(
     return { receiver, outputs, ttl };
 }
 
+export interface RegisterDustGenerationOutcome {
+    /** Null when nothing was registered. */
+    txId: string | null;
+    txHash: string | null;
+    changed: boolean;
+    reason: 'already-registered' | 'no-night-utxos' | null;
+    registeredCount: number;
+    /** All NIGHT UTXOs of the wallet, registered or not, at the time of the call. */
+    totalNightUtxos: number;
+    /** The receiver that was applied. Null when nothing was registered. */
+    dustReceiverAddress: string | null;
+    /** The receiver the call asked for, applied or not. */
+    requestedReceiver: string;
+    registeredUtxosBefore: number;
+    /** Registered NIGHT UTXOs after the tx applied locally. Null when not seen in time. */
+    registeredUtxosAfter: number | null;
+    /** Whether the new count was seen within NIGHTGATE_DUST_REGISTER_SETTLE_MS. */
+    settled: boolean;
+    /** Whether the registration merged the UTXOs into fewer ones. Null when not seen. */
+    consolidated: boolean | null;
+    message: string;
+}
+
 /** Registers the wallet's NIGHT UTXOs for dust generation. */
-export async function registerDustGeneration({ sessionId, dustReceiverAddress, syncTimeoutMs, __replyPort }: {
+async function registerDustGeneration({ sessionId, dustReceiverAddress, syncTimeoutMs, __replyPort }: {
     sessionId: string;
     dustReceiverAddress?: string;
     syncTimeoutMs?: number;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
-}) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+} & SubmitArgs): Promise<RegisterDustGenerationOutcome> {
+    const entry = requireFacade(sessionId);
 
     log('info', `dust-register: waiting for synced state...`);
     await waitForGenuineSync(entry, strictSyncMs(syncTimeoutMs), 'dust-register');
@@ -67,8 +86,8 @@ export async function registerDustGeneration({ sessionId, dustReceiverAddress, s
         // So a requested receiver is reported as not applied.
         const reason = registeredUtxosBefore > 0 ? 'already-registered' : 'no-night-utxos';
         const message = reason === 'no-night-utxos'
-            ? 'no unshielded NIGHT UTXOs visible to this wallet (all NIGHT is held shielded, or the wallet is ' +
-            'unfunded); nothing was registered and no receiver was applied'
+            ? 'no unshielded NIGHT UTXOs visible to this wallet (the wallet is unfunded); ' +
+            'nothing was registered and no receiver was applied'
             : `all ${totalNightUtxos} NIGHT UTXO(s) are already registered to their standing receiver; ` +
             'nothing was registered and the requested receiver was NOT applied. To move generation to a ' +
             'different receiver, deregisterFromDustGeneration first, then register again naming it';
@@ -158,15 +177,13 @@ export async function registerDustGeneration({ sessionId, dustReceiverAddress, s
     };
 }
 
-export async function deregisterDustGeneration({ sessionId, syncTimeoutMs, sponsorSessionId, __replyPort }: {
+async function deregisterDustGeneration({ sessionId, syncTimeoutMs, sponsorSessionId, __replyPort }: {
     sessionId: string;
     syncTimeoutMs?: number;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
+    /** Fee sponsor session, for a wallet that has no dust of its own. */
     sponsorSessionId?: string;
-}) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+} & SubmitArgs) {
+    const entry = requireFacade(sessionId);
     const sponsorEntry = resolveSponsorEntry(sponsorSessionId);
 
     log('info', `dust-deregister: waiting for synced state...`);
@@ -216,7 +233,14 @@ export async function deregisterDustGeneration({ sessionId, syncTimeoutMs, spons
         if (balanced) await revertRecipeBestEffort(payer, balanced, 'dust-deregister payer');
         throw e;
     }
-    const txId = await submitWithDustGuard(payer, finalized, 'dust-deregister', { replyPort: __replyPort, note: 'dust-deregister' });
+    let txId: string;
+    try {
+        txId = await submitWithDustGuard(payer, finalized, 'dust-deregister', { replyPort: __replyPort, note: 'dust-deregister' });
+    } catch (e) {
+        // The guard frees only the payer's coins. A sponsored caller's NIGHT sits in its own wallet.
+        if (payer !== entry && provesNotIncluded(e)) await revertRecipeBestEffort(entry, recipe, 'dust-deregister caller');
+        throw e;
+    }
 
     log('info', `dust-deregister: submitted ${registered.length} UTXO(s), txId=${String(txId).slice(0, 16)}...`);
 
@@ -228,7 +252,7 @@ export async function deregisterDustGeneration({ sessionId, syncTimeoutMs, spons
     };
 }
 
-export async function transferToken({ sessionId, receiverAddress, amount, ttlIso, syncTimeoutMs, tokenType, __replyPort }: {
+async function transferToken({ sessionId, receiverAddress, amount, ttlIso, syncTimeoutMs, tokenType, __replyPort }: {
     sessionId: string;
     receiverAddress: string;
     amount: string;          // atoms as a decimal string
@@ -236,11 +260,8 @@ export async function transferToken({ sessionId, receiverAddress, amount, ttlIso
     syncTimeoutMs?: number;
     /** Raw token type (64 hex) to send instead of NIGHT. */
     tokenType?: string;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
-}) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+} & SubmitArgs) {
+    const entry = requireFacade(sessionId);
     const sdk = await loadSdk();
 
     log('info', `transfer: waiting for synced state...`);
@@ -281,12 +302,29 @@ export async function transferToken({ sessionId, receiverAddress, amount, ttlIso
 }
 
 /** Waits while the wallet is still catching up with the chain. */
-export async function getBalance({ sessionId, syncTimeoutMs }: {
+/** A wallet's balances as the worker reports them. Amounts are decimal strings in atoms. */
+export interface WalletBalanceSnapshot {
+    shieldedNight: string;
+    unshieldedNight: string;
+    /** All other shielded tokens with a balance. Raw 64-hex type and amount in atoms. */
+    shieldedTokens: Array<{ tokenType: string; amount: string }>;
+    dustBalance: string;
+    registeredNightUtxoCount: number;
+    totalNightUtxoCount: number;
+    dustUtxoCount: number;
+    /** Dust notes free to pay a fee now. */
+    dustAvailableCount: number;
+    dustPendingCount: number;
+    dustPendingValue: string;
+    /** How often this process restored the dust wallet from a snapshot taken before a build. */
+    dustRestoreCount: number;
+}
+
+async function getBalance({ sessionId, syncTimeoutMs }: {
     sessionId: string;
     syncTimeoutMs?: number;
-}) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+}): Promise<WalletBalanceSnapshot> {
+    const entry = requireFacade(sessionId);
     const sdk = await loadSdk();
 
     const synced = await waitForSyncedStateBounded(entry, 'getBalance', syncTimeoutMs);
@@ -336,7 +374,7 @@ export async function getBalance({ sessionId, syncTimeoutMs }: {
 }
 
 /** Estimates a transfer's fee without sending. The built tx is discarded, so its reserved coins become spendable again. */
-export async function estimateTransferFee({ sessionId, receiverAddress, amount, ttlIso, syncTimeoutMs, tokenType }: {
+async function estimateTransferFee({ sessionId, receiverAddress, amount, ttlIso, syncTimeoutMs, tokenType }: {
     sessionId: string;
     receiverAddress: string;
     amount: string;
@@ -344,8 +382,7 @@ export async function estimateTransferFee({ sessionId, receiverAddress, amount, 
     syncTimeoutMs?: number;
     tokenType?: string;
 }) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+    const entry = requireFacade(sessionId);
     const sdk = await loadSdk();
 
     await waitForSyncedStateBounded(entry, 'estimateTransferFee', syncTimeoutMs);

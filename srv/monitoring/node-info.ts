@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 import { errorMessage } from '../utils/errors';
 import { withTimeout } from '../utils/timeout';
 import type { MidnightNodeProvider, RuntimeVersion } from '../providers/MidnightNodeProvider';

@@ -52,21 +52,25 @@ export interface SponsorPolicy {
     rateLimits?: Partial<Record<RateClass, number>>;
 }
 
-export interface GrantPolicyInput {
-    allowedContracts?: string[] | null;
-    allowedCircuits?: string[] | null;
-    allowDeploy?: boolean | null;
-    allowMaintenance?: boolean | null;
+/** The policy of a stored grant, with its JSON lists parsed. */
+export interface GrantPolicy {
+    allowedContracts: string[];
+    allowedCircuits: string[];
+    allowDeploy: boolean;
+    allowMaintenance: boolean;
     /** Contracts deployed under this grant. They are sponsored in addition to the narrowed lists. */
-    deployedContracts?: string[] | null;
-    allowedTokenTypes?: string[] | null;
+    deployedContracts: string[];
+    allowedTokenTypes: string[];
     /** Token types minted under this grant. Sponsored in addition to the narrowed list while the platform sponsors contract mints. */
-    mintedTokenTypes?: string[] | null;
-    allowSwaps?: boolean | null;
-    allowTransfers?: boolean | null;
-    allowUnshieldedOffers?: boolean | null;
-    allowedUnshieldedTokenTypes?: string[] | null;
+    mintedTokenTypes: string[];
+    allowSwaps: boolean;
+    allowTransfers: boolean;
+    allowUnshieldedOffers: boolean;
+    allowedUnshieldedTokenTypes: string[];
 }
+
+/** A grant policy whose fields may be missing, as a grant request gives it. */
+export type GrantPolicyInput = { [K in keyof GrantPolicy]?: GrantPolicy[K] | null };
 
 /** Maximum entries per list. A grant serves one consumer and does not need more. */
 export const MAX_POLICY_ENTRIES = 256;
@@ -89,12 +93,10 @@ export function validatePolicyList(name: string, raw: unknown): string[] {
     return out;
 }
 
-const ADDRESS_IN_ANY_SPELLING = /^(0[xX])?[0-9a-fA-F]{64}$/;
-
 /** Brings each contract address into the spelling of the ledger and the grants: lowercase hex without `0x`, each once.
  *  An operator who lists `0xAB…` would otherwise match no call. An entry that is no address stays as it is. */
 function contractAddresses(list: readonly string[]): string[] {
-    return [...new Set(list.map(entry => (ADDRESS_IN_ANY_SPELLING.test(entry.trim()) ? bareHex(entry) : entry)))];
+    return [...new Set(list.map(entry => (HEX64_RE.test(bareHex(entry)) ? bareHex(entry) : entry)))];
 }
 
 /** Validates raw token types as they appear in offer `deltas`. Lowercase, no 0x, no duplicates. */
@@ -105,7 +107,7 @@ export function validateTokenTypeList(name: string, raw: unknown): string[] {
     const out: string[] = [];
     for (const entry of raw) {
         if (typeof entry !== 'string') throw new Error(`${name} entries must be strings`);
-        const v = entry.trim().toLowerCase().replace(/^0x/, '');
+        const v = bareHex(entry);
         if (!HEX64_RE.test(v)) throw new Error(`${name} entry '${entry.trim().slice(0, 32)}' is not a raw token type (64 hex; use deriveTokenType)`);
         if (!out.includes(v)) out.push(v);
     }
@@ -143,7 +145,7 @@ function envPolicy(): SponsorPolicy {
         allowedUnshieldedTokenTypes = validateTokenTypeList('NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES', configList('NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES'));
     } catch (e) {
         // Refuse to sponsor rather than use a list that silently lost an entry.
-        throw new SponsorPolicyUnavailableError(`${(e as Error).message}; refusing to sponsor`);
+        throw new SponsorPolicyUnavailableError(`${errorMessage(e)}; refusing to sponsor`);
     }
     return {
         allowedContracts: contractAddresses(configList('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS')),
@@ -224,7 +226,7 @@ function readRateLimits(raw: unknown): Partial<Record<RateClass, number>> | unde
     return out;
 }
 
-// `allowDeploy` is still accepted and ignored, so a file from before the change does not stop sponsoring.
+// `allowDeploy` has no effect. A file that names it is read with a warning, not refused.
 const POLICY_FILE_KEYS = [
     'allowedContracts', 'allowedCircuits', 'contractCircuits', 'allowDeploy', 'allowedTokenTypes', 'allowContractMints', 'allowSwaps',
     'allowTransfers', 'shareMintedTokenTypes', 'allowUnshieldedOffers', 'allowedUnshieldedTokenTypes', 'rateLimits'
@@ -258,12 +260,11 @@ export function getGlobalSponsorPolicy(): SponsorPolicy {
     let statError: unknown = null;
     try { stat = fs.statSync(filePath); } catch (e) { statError = e; }
 
-    const unchanged = fileCache && fileCache.path === filePath && stat
-        && fileCache.mtimeMs === stat.mtimeMs && fileCache.size === stat.size;
-    if (unchanged) {
-        if (fileCache!.policy) return fileCache!.policy;
+    const cached = fileCache;
+    if (cached && cached.path === filePath && stat && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        if (cached.policy) return cached.policy;
         // This file version was already logged as bad. Keep the same answer.
-        if (fileCache!.lastGood) return fileCache!.lastGood;
+        if (cached.lastGood) return cached.lastGood;
         throw new SponsorPolicyUnavailableError(`sponsor policy file ${filePath} is unusable and no policy was loaded before; refusing to sponsor`);
     }
 
@@ -468,6 +469,5 @@ export function describeGlobalSponsorPolicy(): SponsorPolicyDescription {
 }
 
 export function resolveSponsorPolicyForRequest(req: { agentGrant?: GrantPolicyInput | null }): SponsorPolicy {
-    const grant = req?.agentGrant as GrantPolicyInput | undefined;
-    return effectiveSponsorPolicy(getGlobalSponsorPolicy(), grant, sharedLearnedTokenTypes());
+    return effectiveSponsorPolicy(getGlobalSponsorPolicy(), req.agentGrant, sharedLearnedTokenTypes());
 }

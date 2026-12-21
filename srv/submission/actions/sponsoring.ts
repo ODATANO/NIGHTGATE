@@ -1,19 +1,17 @@
 // Fee sponsoring of caller-built transactions.
-// SPDX-License-Identifier: Apache-2.0
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { resolveFeeSponsor } from '../fee-sponsor';
+import { getConfiguredFeeSponsorSessions } from '../../utils/session-expiry';
 import { getNightgateConfig } from '../../utils/nightgate-config';
-import { startJob } from '../background-jobs';
+import { startJob, type StartJobResult } from '../background-jobs';
 import { PLATFORM_POOL_SENTINEL } from '../sponsor-pool';
 import { resolveSponsorPolicyForRequest } from '../sponsor-policy';
-import { getConfiguredFeeSponsorSessions } from '../fee-sponsor';
 import { rejectIfMainnetBlocked, runSubmission, takeValueBudget, type SponsorJobCommand } from './common';
-import { NightgateError, isNightgateError } from '../../utils/errors';
+import { NightgateError, isNightgateError, errorMessage } from '../../utils/errors';
 import { walletDescribeSwapHalf, walletDescribeTransaction, walletDescribeTransfer } from '../../midnight/wallet-worker-client';
 import { transactionBytesOf } from '../../utils/offer-file';
-import { expireSwapOffers, isSwapOfferOpen, loadSwapOffer } from '../swap-offers';
-
+import { expireSwapOffers, isSwapOfferOpen, loadSwapOffer, effectiveSwapOfferStatus } from '../swap-offers';
 import { HEX64_RE } from '../../utils/hex';
 import type { SubmissionContext } from './context';
 import cds, { type Request } from '@sap/cds';
@@ -27,15 +25,8 @@ const { SELECT } = cds.ql;
 /** True when the worker refused the bytes themselves, not the call. */
 function isRefusal(e: unknown): boolean {
     return (isNightgateError(e) && e.code === 'SPONSOR_REFUSED')
-        || /not a proven transaction|not a swap half|not a transfer|is empty/.test((e as Error)?.message ?? String(e));
+        || /not a proven transaction|not a swap half|not a transfer|is empty/.test(errorMessage(e));
 }
-
-/** The policy fields a sponsor job carries to the worker. */
-function policyFieldsFor(req: Request) {
-    const { allowedContracts, allowedCircuits, allowDeploy, ownContracts, allowedTokenTypes, allowUnshieldedOffers, allowedUnshieldedTokenTypes } = resolveSponsorPolicyForRequest(req);
-    return { allowedContracts, allowedCircuits, allowDeploy, ownContracts, allowedTokenTypes, allowUnshieldedOffers, allowedUnshieldedTokenTypes };
-}
-
 
 /**
  * Deserializes the caller's bytes before a job exists, so junk gets a 400 without taking a heavy slot or a budget unit. Returns false after rejecting.
@@ -43,8 +34,8 @@ function policyFieldsFor(req: Request) {
 async function rejectUnlessProven(req: Request, describe: () => Promise<unknown>): Promise<boolean> {
     try { await describe(); return true; }
     catch (e) {
-        if (isRefusal(e)) { req.reject(400, (e as Error).message); return false; }
-        req.reject(503, `could not check the transaction (${(e as Error)?.message ?? String(e)})`);
+        if (isRefusal(e)) { req.reject(400, errorMessage(e)); return false; }
+        req.reject(503, `could not check the transaction (${errorMessage(e)})`);
         return false;
     }
 }
@@ -60,9 +51,10 @@ function sponsorSessionFor(req: Request): string | undefined {
     return PLATFORM_POOL_SENTINEL;
 }
 
-/** Hash of the submitted bytes, so two different transactions of equal size are not treated as one. */
-function contentHash(...partsB64: string[]): string {
-    return bytesToHex(sha256(Buffer.concat(partsB64.map(b64 => Buffer.from(b64, 'base64')))));
+/** The size and hash of the transaction bytes behind base64 parts. The hash tells two transactions of equal size apart. */
+function contentOf(...partsB64: string[]): { bytes: number; contentHash: string } {
+    const bytes = Buffer.concat(partsB64.map(b64 => Buffer.from(b64, 'base64')));
+    return { bytes: bytes.length, contentHash: bytesToHex(sha256(bytes)) };
 }
 
 export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | 'db'>): void {
@@ -80,13 +72,15 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
         return earlier ? perUser : hashed('grant', caller, grantId, key);
     }
 
-    /** What every sponsor job starts from: a checked pinned sponsor, the grant, the caller and its scoped idempotency key. */
-    async function sponsorJobBase(req: Request, effectiveSponsor: string, kind: string, idempotencyKey: string | null | undefined) {
-        // A pinned sponsor is checked here only against its database row. Loading its wallet is slow
-        // and happens when the job runs. Pool jobs skip this, so one broken pool wallet cannot block requests.
-        if (effectiveSponsor !== PLATFORM_POOL_SENTINEL) {
-            await resolveFeeSponsor({ db, sponsorSessionId: effectiveSponsor, requestingUserId: req.user?.id, config: getNightgateConfig() });
-        }
+    // A pinned sponsor is checked only against its database row. Loading its wallet is slow
+    // and happens when the job runs. Pool jobs skip this, so one broken pool wallet cannot block requests.
+    async function checkPinnedSponsor(req: Request, effectiveSponsor: string): Promise<void> {
+        if (effectiveSponsor === PLATFORM_POOL_SENTINEL) return;
+        await resolveFeeSponsor({ db, sponsorSessionId: effectiveSponsor, requestingUserId: req.user?.id, config: getNightgateConfig() });
+    }
+
+    /** Who starts a sponsor job: the caller, its grant and its scoped idempotency key. */
+    async function sponsorJobCaller(req: Request, effectiveSponsor: string, kind: string, idempotencyKey: string | null | undefined) {
         const caller = String(req.user?.id ?? 'anonymous');
         // A deploy stores the new contract address on this grant.
         const grantId = req.agentGrant?.ID ? String(req.agentGrant.ID) : undefined;
@@ -95,6 +89,27 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
             grantId,
             idempotencyKey: idempotencyKey ? await scopedKey(caller, grantId, effectiveSponsor, kind, idempotencyKey) : undefined
         };
+    }
+
+    /** What every sponsor job starts from: a checked pinned sponsor and the caller of the job. */
+    async function sponsorJobBase(req: Request, effectiveSponsor: string, kind: string, idempotencyKey: string | null | undefined) {
+        await checkPinnedSponsor(req, effectiveSponsor);
+        return sponsorJobCaller(req, effectiveSponsor, kind, idempotencyKey);
+    }
+
+    /** True when the key names a job that did not fail. `startJob` answers such a call with that job and starts none. */
+    async function keyNamesJob(sponsor: string, kind: string, scopedIdempotencyKey: string | undefined): Promise<boolean> {
+        if (!scopedIdempotencyKey) return false;
+        const job = await db.run(SELECT.one.from(BackgroundJobs).columns('status')
+            .where({ sessionId: sponsor, kind, idempotencyKey: scopedIdempotencyKey }).orderBy('createdAt desc'));
+        return !!job && job.status !== 'failed';
+    }
+
+    // A repeated call skipped the checks of a new job. If its earlier job failed meanwhile and
+    // released the key, `startJob` began a new one, and the refusal here takes that job back.
+    function refuseUncheckedJob(kind: string, repeated: boolean, job: StartJobResult): void {
+        if (!repeated || job.deduplicated === true) return;
+        throw new NightgateError('JOB_ADMISSION_BUSY', `the earlier ${kind} job under this idempotencyKey failed just now; nothing was submitted, retry in a moment`, { exposeMessage: true });
     }
 
     srv.on(sponsorFinalized, async (req) => {
@@ -110,13 +125,13 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
         return runSubmission(req, async () => {
             const { caller, grantId, idempotencyKey: scopedIdempotencyKey } = await sponsorJobBase(req, effectiveSponsor, 'sponsorFinalized', idempotencyKey);
             // The server policy, narrowed by the agent grant. Refuses here, before a job exists.
-            const policy = policyFieldsFor(req);
+            resolveSponsorPolicyForRequest(req);
             const job = await startJob({
                 kind: 'sponsorFinalized', sessionId: effectiveSponsor, idempotencyKey: scopedIdempotencyKey,
-                request: { feeSponsor: effectiveSponsor, caller, bytes: finalizedTxB64.length, contentHash: contentHash(finalizedTxB64) },
+                request: { feeSponsor: effectiveSponsor, caller, ...contentOf(finalizedTxB64) },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
-                command: { op: 'sponsorFinalized', finalizedTxB64, sponsorSessionId: effectiveSponsor, ...policy, grantId } satisfies SponsorJobCommand
+                command: { op: 'sponsorFinalized', finalizedTxB64, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
             // The job belongs to the sponsor session. The caller needs it to poll the job.
             return { ...job, sessionId: effectiveSponsor };
@@ -134,13 +149,13 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
 
         return runSubmission(req, async () => {
             const { caller, grantId, idempotencyKey: scopedIdempotencyKey } = await sponsorJobBase(req, effectiveSponsor, 'sponsorUnbound', idempotencyKey);
-            const policy = policyFieldsFor(req);
+            resolveSponsorPolicyForRequest(req);
             const job = await startJob({
                 kind: 'sponsorUnbound', sessionId: effectiveSponsor, idempotencyKey: scopedIdempotencyKey,
-                request: { feeSponsor: effectiveSponsor, caller, bytes: unboundTxB64.length, contentHash: contentHash(unboundTxB64) },
+                request: { feeSponsor: effectiveSponsor, caller, ...contentOf(unboundTxB64) },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
-                command: { op: 'sponsorUnbound', unboundTxB64, sponsorSessionId: effectiveSponsor, ...policy, grantId } satisfies SponsorJobCommand
+                command: { op: 'sponsorUnbound', unboundTxB64, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
             return { ...job, sessionId: effectiveSponsor };
         });
@@ -156,7 +171,7 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
         if (BigInt(amount) > UINT128_MAX) return req.reject(400, 'amount exceeds Uint<128>, the largest amount a token can have');
         let txB64: string;
         try { txB64 = Buffer.from(await transactionBytesOf(transferTxB64)).toString('base64'); }
-        catch (e) { return req.reject(400, `transferTxB64: ${(e as Error).message}`); }
+        catch (e) { return req.reject(400, `transferTxB64: ${errorMessage(e)}`); }
         const effectiveSponsor = sponsorSessionFor(req);
         if (!effectiveSponsor) return;
         if (rejectIfMainnetBlocked(req)) return;
@@ -168,10 +183,13 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
         if (unshielded && (unshielded.tokenType !== tokenType || unshielded.amount !== amount)) {
             return req.reject(400, `the transfer pays ${unshielded.amount} of token type ${unshielded.tokenType}, declared were ${amount} of ${tokenType}`);
         }
-        if (!await takeValueBudget(req, db, tokenType, BigInt(amount))) return;
+        const { caller, grantId, idempotencyKey: scopedIdempotencyKey } = await sponsorJobCaller(req, effectiveSponsor, 'sponsorTransfer', idempotencyKey);
+        // A call that repeats its key is answered with the job it started, which took the budget already.
+        const repeated = await keyNamesJob(effectiveSponsor, 'sponsorTransfer', scopedIdempotencyKey);
+        if (!repeated && !await takeValueBudget(req, db, tokenType, BigInt(amount))) return;
 
         return runSubmission(req, async () => {
-            const { caller, grantId, idempotencyKey: scopedIdempotencyKey } = await sponsorJobBase(req, effectiveSponsor, 'sponsorTransfer', idempotencyKey);
+            await checkPinnedSponsor(req, effectiveSponsor);
             const policy = resolveSponsorPolicyForRequest(req);
             if (policy.allowTransfers !== true) {
                 throw new NightgateError('SPONSOR_POLICY_EMPTY', 'transfers are not sponsored here (NIGHTGATE_SPONSOR_ALLOW_TRANSFERS or policy file allowTransfers, and sponsorTransfer in the grant)');
@@ -188,50 +206,57 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
             }
             const job = await startJob({
                 kind: 'sponsorTransfer', sessionId: effectiveSponsor, idempotencyKey: scopedIdempotencyKey,
-                request: { feeSponsor: effectiveSponsor, caller, tokenType, amount, bytes: txB64.length, contentHash: contentHash(txB64) },
+                request: { feeSponsor: effectiveSponsor, caller, tokenType, amount, ...contentOf(txB64) },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
-                command: { op: 'sponsorUnbound', transfer: { txB64, tokenType, amount }, sponsorSessionId: effectiveSponsor, allowedTokenTypes: policy.allowedTokenTypes, grantId } satisfies SponsorJobCommand
+                command: { op: 'sponsorUnbound', transfer: { txB64, tokenType, amount }, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
+            refuseUncheckedJob('sponsorTransfer', repeated, job);
             return { ...job, sessionId: effectiveSponsor };
         });
     });
 
     srv.on(sponsorSwap, async (req) => {
-        const { takerHalfB64, idempotencyKey, offerId } = req.data;
-        let makerHalfB64 = req.data.makerHalfB64 as string | undefined;
+        const { makerHalfB64, takerHalfB64, idempotencyKey, offerId } = req.data;
         if (offerId && makerHalfB64) return req.reject(400, 'makerHalfB64 and offerId: one or the other');
-        // The value the caller moves out: what the maker wants, since the caller takes the offer.
-        let callerGives: { tokenType: string; amount: string } | undefined;
-        if (offerId) {
-            await expireSwapOffers(db);
-            const row = await loadSwapOffer(db, String(offerId));
-            if (!row) return req.reject(404, 'swap offer not found');
-            if (!isSwapOfferOpen(row)) return req.reject(409, `swap offer is ${row.status === 'open' ? 'expired' : row.status}`);
-            makerHalfB64 = row.offer;
-            callerGives = { tokenType: row.wantsType, amount: row.wantsAmount };
-        }
-        if (!makerHalfB64) return req.reject(400, 'makerHalfB64 is required');
+        if (!offerId && !makerHalfB64) return req.reject(400, 'makerHalfB64 is required');
         if (!takerHalfB64) return req.reject(400, 'takerHalfB64 is required');
         // Each half may be an offer file or plain base64. The job always stores base64.
         const halves: Record<'makerHalfB64' | 'takerHalfB64', string> = { makerHalfB64: '', takerHalfB64: '' };
-        for (const [name, value] of [['makerHalfB64', makerHalfB64], ['takerHalfB64', takerHalfB64]] as const) {
-            try { halves[name] = Buffer.from(await transactionBytesOf(value)).toString('base64'); }
-            catch (e) { return req.reject(400, `${name}: ${(e as Error).message}`); }
-        }
+        const decoded = async (name: keyof typeof halves, value: string): Promise<boolean> => {
+            try { halves[name] = Buffer.from(await transactionBytesOf(value)).toString('base64'); return true; }
+            catch (e) { req.reject(400, `${name}: ${errorMessage(e)}`); return false; }
+        };
+        if (makerHalfB64 && !await decoded('makerHalfB64', makerHalfB64)) return;
+        if (!await decoded('takerHalfB64', takerHalfB64)) return;
         const effectiveSponsor = sponsorSessionFor(req);
         if (!effectiveSponsor) return;
         if (rejectIfMainnetBlocked(req)) return;
         if (!checkRateClass('sponsor', 'sponsor', req)) return;
-        for (const name of offerId ? ['takerHalfB64' as const] : ['makerHalfB64' as const, 'takerHalfB64' as const]) {
-            let half: Awaited<ReturnType<typeof walletDescribeSwapHalf>> | undefined;
-            if (!await rejectUnlessProven(req, async () => { half = await walletDescribeSwapHalf({ halfB64: halves[name] }); })) return;
-            if (name === 'takerHalfB64' && half && !callerGives) callerGives = half.gives;
+        const { caller, grantId, idempotencyKey: scopedIdempotencyKey } = await sponsorJobCaller(req, effectiveSponsor, 'sponsorSwap', idempotencyKey);
+        // A call that repeats its key gets the job it started, also after that job filled the offer. No new take is checked or budgeted.
+        const repeated = await keyNamesJob(effectiveSponsor, 'sponsorSwap', scopedIdempotencyKey);
+        // The value the caller moves out: what the maker wants, since the caller takes the offer.
+        let callerGives: { tokenType: string; amount: string } | undefined;
+        if (offerId) {
+            if (!repeated) await expireSwapOffers(db);
+            const row = await loadSwapOffer(db, offerId);
+            if (!row) return req.reject(404, 'swap offer not found');
+            if (!repeated && !isSwapOfferOpen(row)) return req.reject(409, `swap offer is ${effectiveSwapOfferStatus(row)}`);
+            if (!await decoded('makerHalfB64', row.offer)) return;
+            callerGives = { tokenType: row.wantsType, amount: row.wantsAmount };
         }
-        if (callerGives && !await takeValueBudget(req, db, callerGives.tokenType, toBigInt(callerGives.amount))) return;
+        if (!repeated) {
+            for (const name of offerId ? ['takerHalfB64' as const] : ['makerHalfB64' as const, 'takerHalfB64' as const]) {
+                let half: Awaited<ReturnType<typeof walletDescribeSwapHalf>> | undefined;
+                if (!await rejectUnlessProven(req, async () => { half = await walletDescribeSwapHalf({ halfB64: halves[name] }); })) return;
+                if (name === 'takerHalfB64' && half && !callerGives) callerGives = half.gives;
+            }
+            if (callerGives && !await takeValueBudget(req, db, callerGives.tokenType, toBigInt(callerGives.amount))) return;
+        }
 
         return runSubmission(req, async () => {
-            const { caller, grantId, idempotencyKey: scopedIdempotencyKey } = await sponsorJobBase(req, effectiveSponsor, 'sponsorSwap', idempotencyKey);
+            await checkPinnedSponsor(req, effectiveSponsor);
             const policy = resolveSponsorPolicyForRequest(req);
             if (policy.allowSwaps !== true) {
                 throw new NightgateError('SPONSOR_POLICY_EMPTY', 'swaps are not sponsored here (NIGHTGATE_SPONSOR_ALLOW_SWAPS or policy file allowSwaps)');
@@ -241,15 +266,12 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
             }
             const job = await startJob({
                 kind: 'sponsorSwap', sessionId: effectiveSponsor, idempotencyKey: scopedIdempotencyKey,
-                request: {
-                    feeSponsor: effectiveSponsor, caller,
-                    bytes: halves.makerHalfB64.length + halves.takerHalfB64.length,
-                    contentHash: contentHash(halves.makerHalfB64, halves.takerHalfB64)
-                },
+                request: { feeSponsor: effectiveSponsor, caller, ...contentOf(halves.makerHalfB64, halves.takerHalfB64) },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
-                command: { op: 'sponsorUnbound', swap: { ...halves, ...(offerId ? { offerId: String(offerId) } : {}) }, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
+                command: { op: 'sponsorUnbound', swap: { ...halves, ...(offerId ? { offerId } : {}) }, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
+            refuseUncheckedJob('sponsorSwap', repeated, job);
             return { ...job, sessionId: effectiveSponsor };
         });
     });

@@ -1,22 +1,20 @@
 import cds from '@sap/cds';
 import { deriveIndexerWsUrl } from './indexer-url';
-import { DEFAULT_PROOF_TIMEOUT_MS } from './proof-timeout';
 import { configBool, configEnum, configInt, configList, configString, setConfigOverrideSource, setConfigWarnSink } from './config';
-import { camelConfigKey, capConfigValue, configSpec, formerCapKeys, formerEnvKeys, parseConfigValue } from './config-table';
+import { VALID_GRANTEE_BINDINGS, VALID_NIGHTGATE_NETWORKS, camelConfigKey, capConfigValue, formerCapKeys, formerEnvKeys, type EnumConfigValue } from './config-table';
 import type { CrawlerConfig } from '../crawler/Crawler';
 
 // Lets the getters in `./config` also read `cds.requires.nightgate`, and log through cds.
 setConfigOverrideSource(() => getNightgateConfig() as Record<string, unknown>);
 setConfigWarnSink((message) => cds.log('nightgate:config').warn(message));
 
-export { deriveIndexerWsUrl };
-
-export const VALID_NIGHTGATE_NETWORKS = ['preview', 'preprod', 'mainnet', 'stagenet', 'undeployed'] as const;
+export { deriveIndexerWsUrl, VALID_GRANTEE_BINDINGS, VALID_NIGHTGATE_NETWORKS };
 
 export type NightgateNetwork = (typeof VALID_NIGHTGATE_NETWORKS)[number];
 
 export function isNightgateNetwork(value: unknown): value is NightgateNetwork {
-    return (VALID_NIGHTGATE_NETWORKS as readonly unknown[]).includes(value);
+    const networks: readonly unknown[] = VALID_NIGHTGATE_NETWORKS;
+    return networks.includes(value);
 }
 
 /** Configuration under `cds.requires.nightgate`. */
@@ -104,31 +102,22 @@ export function missingEndpointsMessage(network: NightgateNetwork, nodeUrl: stri
 
 export const DEFAULT_PROOF_SERVER_URL = 'http://localhost:6300';
 
-export const VALID_GRANTEE_BINDINGS = ['wallet', 'did', 'custom'] as const;
-export type GranteeBinding = (typeof VALID_GRANTEE_BINDINGS)[number];
-export const DEFAULT_GRANTEE_BINDING: GranteeBinding = 'wallet';
+export type GranteeBinding = EnumConfigValue<'NIGHTGATE_GRANTEE_BINDING'>;
+export type ProvingMode = EnumConfigValue<'NIGHTGATE_PROVING_MODE'>;
+const DEFAULT_GRANTEE_BINDING: GranteeBinding = 'wallet';
 
 export function getConfiguredGranteeBinding(config?: NightgateConfig): GranteeBinding {
-    const raw = configEnum('NIGHTGATE_GRANTEE_BINDING') || config?.granteeBinding;
-    if (raw && (VALID_GRANTEE_BINDINGS as readonly string[]).includes(raw)) {
-        return raw as GranteeBinding;
-    }
-    return DEFAULT_GRANTEE_BINDING;
+    return configEnum('NIGHTGATE_GRANTEE_BINDING', config) ?? DEFAULT_GRANTEE_BINDING;
 }
 
 export function isSelfServiceGranteeRegistrationAllowed(config?: NightgateConfig): boolean {
-    const raw = configBool('NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION');
-    if (raw !== undefined) return raw;
-    return config?.allowSelfServiceGranteeRegistration === true;
+    return configBool('NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION', config) === true;
 }
 
 /** Whether startup closes the wallet sessions of the previous process. Default on.
  *  Otherwise old sessions keep the encrypted seed in the database until they expire. */
 export function isCloseSessionsOnRestartEnabled(config?: NightgateConfig): boolean {
-    const env = configBool('NIGHTGATE_CLOSE_SESSIONS_ON_RESTART');
-    if (env !== undefined) return env;
-    if (typeof config?.closeSessionsOnRestart === 'boolean') return config.closeSessionsOnRestart;
-    return true;
+    return configBool('NIGHTGATE_CLOSE_SESSIONS_ON_RESTART', config) ?? true;
 }
 
 export function getConfiguredNightgateNetwork(config?: NightgateConfig): string | undefined {
@@ -137,11 +126,11 @@ export function getConfiguredNightgateNetwork(config?: NightgateConfig): string 
 }
 
 export function getConfiguredNightgateNodeUrl(config?: NightgateConfig): string | undefined {
-    return configString('NIGHTGATE_NODE_URL') || config?.nodeUrl;
+    return configString('NIGHTGATE_NODE_URL', config);
 }
 
 export function getConfiguredNightgateCrawlerNodeUrl(config?: NightgateConfig): string | undefined {
-    return configString('NIGHTGATE_CRAWLER_NODE_URL') || config?.crawler?.nodeUrl;
+    return configString('NIGHTGATE_CRAWLER_NODE_URL', config);
 }
 
 /** Without a network, initialize() does nothing. */
@@ -153,8 +142,8 @@ export function normalizeNightgateNetwork(network?: string): {
     network: NightgateNetwork;
     invalidNetwork?: string;
 } {
-    if (network && VALID_NIGHTGATE_NETWORKS.includes(network as NightgateNetwork)) {
-        return { network: network as NightgateNetwork };
+    if (isNightgateNetwork(network)) {
+        return { network };
     }
 
     if (network) {
@@ -174,22 +163,10 @@ export interface SubmissionEndpointsConfig {
 }
 
 /** NIGHTGATE_PROVING_MODE if set. Otherwise `server` when a proof server URL is configured, else `wasm`. */
-export function resolveEffectiveProvingMode(config?: NightgateConfig | null): 'server' | 'wasm' {
-    const explicit = configEnum<'server' | 'wasm'>('NIGHTGATE_PROVING_MODE');
+export function resolveEffectiveProvingMode(config?: NightgateConfig): ProvingMode {
+    const explicit = configEnum('NIGHTGATE_PROVING_MODE', config);
     if (explicit) return explicit;
-    return (configString('NIGHTGATE_PROOF_SERVER_URL') || config?.proofServerUrl) ? 'server' : 'wasm';
-}
-
-export function resolveProofTimeoutMs(config?: NightgateConfig | null): number {
-    const raw = process.env.NIGHTGATE_PROOF_TIMEOUT_MS?.trim();
-    if (raw) {
-        const parsed = parseConfigValue(configSpec('NIGHTGATE_PROOF_TIMEOUT_MS'), raw);
-        if (!parsed.warning && typeof parsed.value === 'number') return parsed.value;
-        cds.log('nightgate:config').warn(parsed.warning ?? `NIGHTGATE_PROOF_TIMEOUT_MS: '${raw}' ignored`);
-    }
-    const cfg = Number(config?.proofTimeoutMs);
-    if (Number.isFinite(cfg) && cfg > 0) return Math.floor(cfg);
-    return DEFAULT_PROOF_TIMEOUT_MS;
+    return configString('NIGHTGATE_PROOF_SERVER_URL', config) ? 'server' : 'wasm';
 }
 
 export function resolveSubmissionEndpoints(
@@ -197,12 +174,12 @@ export function resolveSubmissionEndpoints(
     config?: NightgateConfig
 ): SubmissionEndpointsConfig {
     const defaults = DEFAULT_INDEXER_URLS[network];
-    const httpOverride = configString('NIGHTGATE_INDEXER_HTTP_URL') || config?.indexerHttpUrl;
-    const wsOverride = configString('NIGHTGATE_INDEXER_WS_URL') || config?.indexerWsUrl;
+    const httpOverride = configString('NIGHTGATE_INDEXER_HTTP_URL', config);
+    const wsOverride = configString('NIGHTGATE_INDEXER_WS_URL', config);
     return {
         indexerHttpUrl: httpOverride || defaults?.http || '',
         indexerWsUrl: wsOverride || (httpOverride ? deriveIndexerWsUrl(httpOverride) : defaults?.ws || ''),
-        proofServerUrl: configString('NIGHTGATE_PROOF_SERVER_URL') || config?.proofServerUrl || DEFAULT_PROOF_SERVER_URL
+        proofServerUrl: configString('NIGHTGATE_PROOF_SERVER_URL', config) || DEFAULT_PROOF_SERVER_URL
     };
 }
 
@@ -269,29 +246,20 @@ export function resolveNightgateRuntimeConfig(config: NightgateConfig = {}): {
     submissionEndpoints: SubmissionEndpointsConfig;
     invalidNetwork?: string;
 } {
-    const rawCrawlerConfig = config.crawler || {};
-    const fetchConcurrencyEnv = configInt('NIGHTGATE_CRAWLER_FETCH_CONCURRENCY');
-    const rpcBatchSizeEnv = configInt('NIGHTGATE_CRAWLER_RPC_BATCH_SIZE');
-    const startHeightEnv = configInt('NIGHTGATE_CRAWLER_START_HEIGHT');
-    const maxBlocksPerSecondEnv = configInt('NIGHTGATE_CRAWLER_MAX_BPS');
-    const crawlerEnabledOverride = configBool('NIGHTGATE_CRAWLER_ENABLED');
-    const decodePayloadsEnv = configBool('NIGHTGATE_CRAWLER_DECODE_PAYLOADS');
-    const indexerSupplementEnv = configBool('NIGHTGATE_CRAWLER_INDEXER_SUPPLEMENT');
-    const supplementBlocksPerSecondEnv = configInt('NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS');
-    const contractStateHistoryEnv = configEnum<string>('NIGHTGATE_CRAWLER_CONTRACT_STATE_HISTORY');
-    const contractStateWatchEnv = configList('NIGHTGATE_CRAWLER_CONTRACT_STATE_WATCH');
+    const contractStateWatch = configList('NIGHTGATE_CRAWLER_CONTRACT_STATE_WATCH', config);
+    // A key of the settings table takes its checked value, also when that is none: a refused value must not stay.
     const crawlerConfig: Partial<CrawlerConfig> = {
-        ...rawCrawlerConfig,
-        ...(fetchConcurrencyEnv != null && { fetchConcurrency: fetchConcurrencyEnv }),
-        ...(rpcBatchSizeEnv != null && { rpcBatchSize: rpcBatchSizeEnv }),
-        ...(startHeightEnv != null && { startHeight: startHeightEnv }),
-        ...(maxBlocksPerSecondEnv != null && { maxBlocksPerSecond: maxBlocksPerSecondEnv }),
-        ...(decodePayloadsEnv != null && { decodePayloads: decodePayloadsEnv }),
-        ...(indexerSupplementEnv != null && { indexerSupplement: indexerSupplementEnv }),
-        ...(supplementBlocksPerSecondEnv != null && { supplementBlocksPerSecond: supplementBlocksPerSecondEnv }),
-        ...(contractStateHistoryEnv != null && { contractStateHistory: contractStateHistoryEnv }),
-        ...(contractStateWatchEnv.length > 0 && { contractStateWatch: contractStateWatchEnv }),
-        ...(crawlerEnabledOverride != null && { enabled: crawlerEnabledOverride })
+        ...config.crawler,
+        fetchConcurrency: configInt('NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', config),
+        rpcBatchSize: configInt('NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', config),
+        startHeight: configInt('NIGHTGATE_CRAWLER_START_HEIGHT', config),
+        maxBlocksPerSecond: configInt('NIGHTGATE_CRAWLER_MAX_BPS', config),
+        decodePayloads: configBool('NIGHTGATE_CRAWLER_DECODE_PAYLOADS', config),
+        indexerSupplement: configBool('NIGHTGATE_CRAWLER_INDEXER_SUPPLEMENT', config),
+        supplementBlocksPerSecond: configInt('NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS', config),
+        contractStateHistory: configEnum('NIGHTGATE_CRAWLER_CONTRACT_STATE_HISTORY', config),
+        contractStateWatch: contractStateWatch.length > 0 ? contractStateWatch : undefined,
+        enabled: configBool('NIGHTGATE_CRAWLER_ENABLED', config)
     };
     const configuredNetwork = getConfiguredNightgateNetwork(config);
     const { network, invalidNetwork } = normalizeNightgateNetwork(configuredNetwork);
@@ -300,8 +268,7 @@ export function resolveNightgateRuntimeConfig(config: NightgateConfig = {}): {
     const submissionEndpoints = resolveSubmissionEndpoints(network, config);
     // A separate private indexer for the crawler is useful because the public one
     // blocks the host's IP when it gets too many requests, which also breaks transaction sending.
-    crawlerConfig.indexerUrl = configString('NIGHTGATE_CRAWLER_INDEXER_URL')
-        || crawlerConfig.indexerUrl || submissionEndpoints.indexerHttpUrl;
+    crawlerConfig.indexerUrl = configString('NIGHTGATE_CRAWLER_INDEXER_URL', config) || submissionEndpoints.indexerHttpUrl;
 
     return {
         network,
@@ -320,8 +287,7 @@ export function crawlerStartConfig(resolved: Pick<ReturnType<typeof resolveNight
 
 export function mainnetSubmissionBlockReason(config: NightgateConfig): string | null {
     const { network } = resolveNightgateRuntimeConfig(config);
-    const allowed = configBool('NIGHTGATE_ALLOW_MAINNET_SUBMISSION') ?? config.allowMainnetSubmission === true;
-    if (network === 'mainnet' && !allowed) {
+    if (network === 'mainnet' && configBool('NIGHTGATE_ALLOW_MAINNET_SUBMISSION', config) !== true) {
         return 'Mainnet submission is off: a transaction on mainnet spends real NIGHT and DUST. ' +
             'Set NIGHTGATE_ALLOW_MAINNET_SUBMISSION=true to turn it on. Indexing and reads work either way.';
     }

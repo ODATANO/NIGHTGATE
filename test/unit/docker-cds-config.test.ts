@@ -1,13 +1,9 @@
-// The standalone image builds its CDS_CONFIG from the environment in
-// docker/cds-config.mjs (PostgreSQL via NIGHTGATE_DB_URL, SQLite
-// otherwise). The mapping is what a container boots with, so it is pinned.
+/** The standalone image: the CDS_CONFIG docker/cds-config.mjs builds from the environment, how docker/entrypoint.sh starts node, and the proof server in the compose file. */
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-// @ts-expect-error plain ESM script without a declaration file
-import { convertValue, convertRow } from '../../scripts/migrate-values.mjs';
 
 const SCRIPT = path.resolve(__dirname, '../../docker/cds-config.mjs');
 
@@ -41,7 +37,7 @@ describe('docker/cds-config.mjs', () => {
         const cfg = JSON.parse(run({ NIGHTGATE_HTTP_PASSWORD: 'pw', NIGHTGATE_DB_URL: 'postgres://u:p%40ss@db:5433/nightgate', NIGHTGATE_DB_PATH: '/ignored.db' }).out);
         expect(cfg.requires.db).toMatchObject({ kind: 'postgres', credentials: { host: 'db', port: 5433, user: 'u', password: 'p@ss', database: 'nightgate' } });
         expect(cfg.requires.db.credentials.ssl).toBeUndefined();
-        // the plugin's kind definition rides along: under NODE_ENV=production CAP does not load devDependency plugins
+        // the plugin's kind definition rides along, so the binding does not depend on CAP's plugin loading
         expect(cfg.requires.kinds.postgres).toMatchObject({ impl: '@cap-js/postgres', dialect: 'postgres', schema_evolution: 'auto' });
         expect(cfg.requires.db.pool).toEqual({ min: 0, max: 20, testOnBorrow: true, acquireTimeoutMillis: 30000, destroyTimeoutMillis: 5000, idleTimeoutMillis: 60000, evictionRunIntervalMillis: 60000 });
         expect(cfg.requires.db.client).toEqual({ connectionTimeoutMillis: 10000 });
@@ -147,45 +143,5 @@ describe('docker/docker-compose.yml', () => {
         expect(service).toMatch(/image: midnightntwrk\/proof-server:/);
         expect(service).not.toMatch(/^\s*(command|entrypoint):/m);
         expect(yml).not.toMatch(/NIGHTGATE_PROOF_NETWORK/);
-    });
-});
-
-describe('scripts/migrate-values.mjs (row conversion of the SQLite to PostgreSQL move)', () => {
-    const el = (type: string) => ({ type });
-
-    it('keeps every digit of Integer64 and Decimal read as BigInt; refuses a Number that already lost precision', () => {
-        const big = 9223372036854775807n; // > 2^53
-        expect(convertValue(el('cds.Integer64'), big, 'c')).toBe('9223372036854775807');
-        expect(convertValue(el('cds.Int64'), -12n, 'c')).toBe('-12');
-        expect(convertValue(el('cds.Integer64'), '123', 'c')).toBe('123');
-        expect(convertValue(el('cds.Decimal'), big, 'c')).toBe('9223372036854775807');
-        expect(convertValue(el('cds.Decimal'), '12345678901234567890.123456789', 'c')).toBe('12345678901234567890.123456789');
-        expect(convertValue(el('cds.Decimal'), 1.5, 'c')).toBe(1.5);
-        expect(() => convertValue(el('cds.Integer64'), 2 ** 60, 'c')).toThrow(/lost precision/);
-        // a Decimal SQLite stored as REAL beyond 2^53 was rounded at write time: refuse, never copy a wrong number
-        expect(convertValue(el('cds.Decimal'), 2 ** 53 - 1, 'c')).toBe(2 ** 53 - 1);
-        expect(() => convertValue(el('cds.Decimal'), 2 ** 53, 'c')).toThrow(/REAL beyond 2\^53/);
-        expect(() => convertValue(el('cds.Decimal'), Number('-5975896448806980778'), 'c')).toThrow(/REAL beyond 2\^53/);
-        expect(() => convertValue(el('cds.Decimal'), Infinity, 'c')).toThrow(/REAL beyond 2\^53/);
-    });
-
-    it('small integers, booleans and doubles come back as JS numbers/booleans; unknown types pass through', () => {
-        expect(convertValue(el('cds.Integer'), 42n, 'c')).toBe(42);
-        expect(convertValue(el('cds.Int16'), '7', 'c')).toBe(7);
-        expect(() => convertValue(el('cds.Integer'), 2n ** 60n, 'c')).toThrow(/not a safe integer/);
-        expect(convertValue(el('cds.Boolean'), 1n, 'c')).toBe(true);
-        expect(convertValue(el('cds.Boolean'), 0n, 'c')).toBe(false);
-        expect(convertValue(el('cds.Double'), 3n, 'c')).toBe(3);
-        expect(convertValue(el('cds.Double'), 2.5, 'c')).toBe(2.5);
-        expect(convertValue(el('cds.String'), 'x', 'c')).toBe('x');
-        expect(convertValue(el('cds.Timestamp'), '2026-08-27T00:00:00.000Z', 'c')).toBe('2026-08-27T00:00:00.000Z');
-        expect(convertValue(el('cds.String'), 5n, 'c')).toBe('5');
-        expect(convertValue(el('cds.String'), null, 'c')).toBeNull();
-    });
-
-    it('convertRow drops columns the model no longer has and names the column in errors', () => {
-        const def = { name: 'midnight.X', elements: { a: el('cds.Integer64'), b: el('cds.Boolean') } };
-        expect(convertRow(def, { a: 1n, b: 1n, gone: 'x' })).toEqual({ a: '1', b: true });
-        expect(() => convertRow(def, { a: 2 ** 60 })).toThrow(/midnight\.X\.a/);
     });
 });

@@ -1,37 +1,39 @@
 // Receipts: the instance signs what a landed sponsored swap or transfer did, for third parties that read neither the board nor this server.
-// SPDX-License-Identifier: Apache-2.0
 import crypto from 'node:crypto';
 import { getEncryptionKey } from '../utils/crypto';
 import { configString } from '../utils/config';
 import type { BackgroundJob } from '#cds-models/midnight';
+import type { Receipt } from '#cds-models/NightgateService';
 import { HEX64_RE } from '../utils/hex-patterns';
+import { RECEIPT_ALGORITHM } from '../utils/receipt-signature';
 import { jobResultObject } from './job-json';
 
-export const RECEIPT_ALGORITHM = 'ed25519';
 const RECEIPT_VERSION = 2;
 const DERIVE_INFO = 'nightgate/receipt-signing/v1';
 const RECEIPT_KINDS: ReadonlySet<string> = new Set(['sponsorSwap', 'sponsorTransfer']);
 // PKCS#8 header of a raw Ed25519 seed, so Node's key API takes it.
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 
-export interface Receipt {
-    payload: string;
-    signature: string;
-    publicKey: string;
-    algorithm: string;
-}
-
 interface ReceiptKey { privateKey: crypto.KeyObject; publicKeyHex: string }
 
 let cached: { seedHex: string; key: ReceiptKey } | undefined;
 
+function configuredSeed(): string | undefined {
+    const raw = String(configString('NIGHTGATE_RECEIPT_SIGNING_KEY') ?? '').trim().toLowerCase();
+    if (!raw) return undefined;
+    if (!HEX64_RE.test(raw)) throw new Error('NIGHTGATE_RECEIPT_SIGNING_KEY must be 64 hex characters (a 32-byte Ed25519 seed)');
+    return raw;
+}
+
+/** Throws when NIGHTGATE_RECEIPT_SIGNING_KEY is set but is not a seed. The start calls it. */
+export function checkReceiptSigningKey(): void {
+    configuredSeed();
+}
+
 /** The seed from the environment, else one derived from the active encryption key. */
 function seedHex(): string {
-    const raw = String(configString('NIGHTGATE_RECEIPT_SIGNING_KEY') ?? '').trim().toLowerCase();
-    if (raw) {
-        if (!HEX64_RE.test(raw)) throw new Error('NIGHTGATE_RECEIPT_SIGNING_KEY must be 64 hex characters (a 32-byte Ed25519 seed)');
-        return raw;
-    }
+    const configured = configuredSeed();
+    if (configured) return configured;
     const ring = getEncryptionKey();
     return Buffer.from(crypto.hkdfSync('sha256', ring.kek(ring.activeId), 'receipt', DERIVE_INFO, 32)).toString('hex');
 }
@@ -67,18 +69,6 @@ export function signReceipt(payload: Record<string, unknown>): Receipt {
     const canonical = canonicalJson(payload);
     const signature = crypto.sign(null, Buffer.from(canonical, 'utf8'), key.privateKey).toString('hex');
     return { payload: canonical, signature, publicKey: key.publicKeyHex, algorithm: RECEIPT_ALGORITHM };
-}
-
-/** Checks a receipt against a public key. Exported for the tests and the SDK's mirror. */
-export function verifyReceipt(receipt: Receipt, publicKeyHex = receipt.publicKey): boolean {
-    if (receipt.algorithm !== RECEIPT_ALGORITHM || !HEX64_RE.test(publicKeyHex)) return false;
-    try {
-        const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(publicKeyHex, 'hex')]);
-        const key = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
-        return crypto.verify(null, Buffer.from(receipt.payload, 'utf8'), key, Buffer.from(receipt.signature, 'hex'));
-    } catch {
-        return false;
-    }
 }
 
 /** The receipt of a job, or null: only a sponsored swap or transfer that succeeded on chain gets one. */

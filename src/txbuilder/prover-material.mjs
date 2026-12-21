@@ -1,14 +1,15 @@
 // Proving material of the standard circuits (zswap, dust) and the BLS parameters, kept on disk.
 // The wallet SDK's provider downloads each file and checks it against the hash its ledger release declares.
 // This keeps the checked bytes, so a later process reads them from disk instead of downloading again.
-import { mkdir, writeFile, readFile, rename, rm } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { writeFileAtomically } = require('../../srv/utils/atomic-write.js');
 
 // One directory per ledger release: another release's files can have the same names and other bytes.
 // The package exports no package.json, so it is read next to the module.
@@ -31,19 +32,8 @@ export function sha256Hex(body) {
     return createHash('sha256').update(body).digest('hex');
 }
 
-const partFileFor = (dest) => `${dest}.${process.pid}.${randomUUID()}.part`;
-
-/** Writes to a temporary file, then renames it. A file in the cache counts as complete, so a half-written one must never appear there. */
-export async function writeAtomically(dest, body) {
-    const tmp = partFileFor(dest);
-    try {
-        await writeFile(tmp, body);
-        await rename(tmp, dest);
-    } catch (e) {
-        await rm(tmp, { force: true }).catch(() => { /* best effort */ });
-        throw e;
-    }
-}
+/** A file in the cache counts as complete, so a half-written one must never appear there. */
+export const writeAtomically = writeFileAtomically;
 
 /** The cached file's bytes when they match the recorded sha256, else nothing. A damaged pair is removed.
  *  The hash is written before the body, so a hash without a body is a download in progress and stays. */

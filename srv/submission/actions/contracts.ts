@@ -1,13 +1,13 @@
 // Contract deploy, call, batch and build-only actions.
-// SPDX-License-Identifier: Apache-2.0
 import { coerceCircuitArgs } from '../arg-coercion';
 import { startJob } from '../background-jobs';
-import { UINT64_MAX, vaultDims } from '../verify-state';
+import { UINT64_MAX, VALUE_EXCEEDS, readUnsignedArg, vaultDims } from '../verify-state';
 import { SET_DEPTH } from '../set-root';
-import { MerkleProofBundle, inclusionPathOrThrow, readArgsJson, type InclusionPath, validateSchemaSlots, validateOpening, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, readUnsignedArg, VALUE_EXCEEDS, readHash32 } from './common';
+import { MerkleProofBundle, inclusionPathOrThrow, readArgsJson, type InclusionPath, validateSchemaSlots, validateOpening, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, readHash32, invalidArgument, readRequestInput, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import { buildSponsorable, deployContract, submitContractCall, submitContractCallBatch } from '#cds-models/NightgateService';
 import { checkRateClass } from '../../utils/rate-classes';
+import { MAX_BATCH_CALLS } from '../../../src/shared/batch-call-scope.mjs';
 
 // One entry of the `calls` JSON before validation.
 type CallEntryInput = {
@@ -59,7 +59,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 grantId: req.agentGrant?.ID,
                 commandVersion: 1,
                 encryptCommand: true,
-                command: { op: 'deploy', contractName, initialPrivateState: parsedInitialState, sponsorSessionId: sponsor?.sponsorSessionId, ...(recoveryId ? { recoveryId } : {}) }
+                command: { op: 'deploy', contractName, initialPrivateState: parsedInitialState, sponsorSessionId: sponsor?.sponsorSessionId, ...(recoveryId ? { recoveryId } : {}) } satisfies ContractCommandV1
             });
         });
     });
@@ -106,7 +106,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 grantId: req.agentGrant?.ID,
                 commandVersion: 1,
                 encryptCommand: true,
-                command: { op: 'call', contractAddress, circuit, contractName, args: parsedArgs, initialPrivateState: parsedInitialPrivateState, sponsorSessionId: sponsor?.sponsorSessionId }
+                command: { op: 'call', contractAddress, circuit, contractName, args: parsedArgs, initialPrivateState: parsedInitialPrivateState, sponsorSessionId: sponsor?.sponsorSessionId } satisfies ContractCommandV1
             });
         });
     });
@@ -135,7 +135,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 request: { contractAddress, circuit, contractName, sessionId },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
-                command: { op: 'buildSponsorable', contractAddress, circuit, contractName, args: parsedArgs }
+                command: { op: 'buildSponsorable', contractAddress, circuit, contractName, args: parsedArgs } satisfies ContractCommandV1
             });
         });
     });
@@ -154,73 +154,74 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
         // The batch size is limited: each call carries a proof,
         // and one rejected call fails the whole batch.
         const { depth: rawBatchDepth, width: rawBatchWidth } = vaultDims(contractName);
-        let parsedCalls: Array<{ circuit: string; args: unknown[]; merkleProof?: MerkleProofBundle }>;
-        try {
-            const v = JSON.parse(calls);
-            if (!Array.isArray(v) || v.length === 0) return req.reject(400, 'calls must be a non-empty JSON array');
-            if (v.length > 8) return req.reject(400, 'calls supports at most 8 entries per batch');
-            parsedCalls = v.map((entry: CallEntryInput, i: number) => {
-                if (!entry || typeof entry.circuit !== 'string' || !entry.circuit) {
-                    throw new Error(`calls[${i}].circuit is required`);
+        let rawCalls: unknown;
+        try { rawCalls = JSON.parse(calls); } catch { return req.reject(400, 'calls must be valid JSON'); }
+        if (!Array.isArray(rawCalls) || rawCalls.length === 0) return req.reject(400, 'calls must be a non-empty JSON array');
+        if (rawCalls.length > MAX_BATCH_CALLS) return req.reject(400, `calls supports at most ${MAX_BATCH_CALLS} entries per batch`);
+        const callEntries: CallEntryInput[] = rawCalls;
+        // A null in an entry means the same as a field that is left out.
+        const parsedCalls = await readRequestInput(req, () => callEntries.map((entry, i): { circuit: string; args: unknown[]; merkleProof?: MerkleProofBundle } => {
+            if (!entry || typeof entry.circuit !== 'string' || !entry.circuit) {
+                throw invalidArgument(`calls[${i}].circuit is required`);
+            }
+            if (entry.args != null && !Array.isArray(entry.args)) {
+                throw invalidArgument(`calls[${i}].args must be an array`);
+            }
+            // Validated here so a malformed proof is a 400, not a failed job.
+            let merkleProof: MerkleProofBundle | undefined;
+            if (entry.merkleProof != null && typeof entry.merkleProof !== 'object') {
+                throw invalidArgument(`calls[${i}].merkleProof must be an object`);
+            }
+            if (entry.merkleProof?.docPair != null) {
+                // A comparison of two documents carries no inclusion path.
+                const dp = entry.merkleProof.docPair;
+                if (typeof dp !== 'object') throw invalidArgument(`calls[${i}].merkleProof.docPair must be an object`);
+                merkleProof = {
+                    docPair: {
+                        schema: validateSchemaSlots(dp.schema, `calls[${i}].merkleProof.docPair.schema`, rawBatchWidth),
+                        openingA: validateOpening(dp.openingA, `calls[${i}].merkleProof.docPair.openingA`, rawBatchWidth),
+                        openingB: validateOpening(dp.openingB, `calls[${i}].merkleProof.docPair.openingB`, rawBatchWidth)
+                    }
+                };
+            } else if (entry.merkleProof != null) {
+                const mp = entry.merkleProof;
+                let fieldValueStr: string | undefined;
+                if (mp.fieldValue != null) {
+                    const fieldValueBig = readUnsignedArg(mp.fieldValue, `calls[${i}].merkleProof.fieldValue`, UINT64_MAX, VALUE_EXCEEDS);
+                    if (typeof fieldValueBig === 'string') throw invalidArgument(fieldValueBig);
+                    fieldValueStr = fieldValueBig.toString();
                 }
-                if (entry.args !== undefined && !Array.isArray(entry.args)) {
-                    throw new Error(`calls[${i}].args must be an array`);
+                let fieldDigest: string | undefined;
+                if (mp.fieldDigest != null) {
+                    fieldDigest = readHash32(mp.fieldDigest);
+                    if (!fieldDigest) throw invalidArgument(`calls[${i}].merkleProof.fieldDigest must be 64 hex chars (32 bytes)`);
                 }
-                // Validated here so a malformed proof is a 400, not a failed job.
-                let merkleProof: MerkleProofBundle | undefined;
-                if (entry.merkleProof !== undefined && entry.merkleProof?.docPair !== undefined) {
-                    // A comparison of two documents carries no inclusion path.
-                    const dp = entry.merkleProof.docPair;
-                    if (!dp || typeof dp !== 'object') throw new Error(`calls[${i}].merkleProof.docPair must be an object`);
-                    merkleProof = {
-                        docPair: {
-                            schema: validateSchemaSlots(dp.schema, `calls[${i}].merkleProof.docPair.schema`, rawBatchWidth),
-                            openingA: validateOpening(dp.openingA, `calls[${i}].merkleProof.docPair.openingA`, rawBatchWidth),
-                            openingB: validateOpening(dp.openingB, `calls[${i}].merkleProof.docPair.openingB`, rawBatchWidth)
-                        }
-                    };
-                } else if (entry.merkleProof !== undefined) {
-                    const mp = entry.merkleProof;
-                    if (!mp || typeof mp !== 'object') throw new Error(`calls[${i}].merkleProof must be an object`);
-                    let fieldValueStr: string | undefined;
-                    if (mp.fieldValue !== undefined) {
-                        const fieldValueBig = readUnsignedArg(mp.fieldValue, `calls[${i}].merkleProof.fieldValue`, UINT64_MAX, VALUE_EXCEEDS);
-                        if (typeof fieldValueBig === 'string') throw new Error(fieldValueBig);
-                        fieldValueStr = fieldValueBig.toString();
-                    }
-                    let fieldDigest: string | undefined;
-                    if (mp.fieldDigest !== undefined) {
-                        fieldDigest = readHash32(mp.fieldDigest);
-                        if (!fieldDigest) throw new Error(`calls[${i}].merkleProof.fieldDigest must be 64 hex chars (32 bytes)`);
-                    }
-                    let fieldSalt: string | undefined;
-                    if (mp.fieldSalt !== undefined) {
-                        fieldSalt = readHash32(mp.fieldSalt);
-                        if (!fieldSalt) throw new Error(`calls[${i}].merkleProof.fieldSalt must be 64 hex chars (32 bytes)`);
-                    }
-                    const path = inclusionPathOrThrow(mp.siblings, mp.dirs, rawBatchDepth,
-                        { siblings: `calls[${i}].merkleProof.siblings`, dirs: `calls[${i}].merkleProof.dirs` });
-                    let setProof: InclusionPath | undefined;
-                    if (mp.setProof !== undefined) {
-                        const sp = mp.setProof;
-                        if (!sp || typeof sp !== 'object') throw new Error(`calls[${i}].merkleProof.setProof must be an object`);
-                        setProof = inclusionPathOrThrow(sp.siblings, sp.dirs, SET_DEPTH,
-                            { siblings: `calls[${i}].merkleProof.setProof.siblings`, dirs: `calls[${i}].merkleProof.setProof.dirs` });
-                    }
-                    merkleProof = {
-                        ...(fieldValueStr !== undefined ? { fieldValue: fieldValueStr } : {}),
-                        ...(fieldDigest !== undefined ? { fieldDigest } : {}),
-                        ...(fieldSalt !== undefined ? { fieldSalt } : {}),
-                        siblings: path.siblings,
-                        dirs: path.dirs,
-                        ...(setProof ? { setProof } : {})
-                    };
+                let fieldSalt: string | undefined;
+                if (mp.fieldSalt != null) {
+                    fieldSalt = readHash32(mp.fieldSalt);
+                    if (!fieldSalt) throw invalidArgument(`calls[${i}].merkleProof.fieldSalt must be 64 hex chars (32 bytes)`);
                 }
-                return { circuit: entry.circuit, args: entry.args ?? [], ...(merkleProof ? { merkleProof } : {}) };
-            });
-        } catch (e: unknown) {
-            return req.reject(400, e instanceof Error && /^calls\[/.test(e.message) ? e.message : 'calls must be valid JSON');
-        }
+                const path = inclusionPathOrThrow(mp.siblings, mp.dirs, rawBatchDepth,
+                    { siblings: `calls[${i}].merkleProof.siblings`, dirs: `calls[${i}].merkleProof.dirs` });
+                let setProof: InclusionPath | undefined;
+                if (mp.setProof != null) {
+                    const sp = mp.setProof;
+                    if (typeof sp !== 'object') throw invalidArgument(`calls[${i}].merkleProof.setProof must be an object`);
+                    setProof = inclusionPathOrThrow(sp.siblings, sp.dirs, SET_DEPTH,
+                        { siblings: `calls[${i}].merkleProof.setProof.siblings`, dirs: `calls[${i}].merkleProof.setProof.dirs` });
+                }
+                merkleProof = {
+                    ...(fieldValueStr !== undefined ? { fieldValue: fieldValueStr } : {}),
+                    ...(fieldDigest !== undefined ? { fieldDigest } : {}),
+                    ...(fieldSalt !== undefined ? { fieldSalt } : {}),
+                    siblings: path.siblings,
+                    dirs: path.dirs,
+                    ...(setProof ? { setProof } : {})
+                };
+            }
+            return { circuit: entry.circuit, args: entry.args ?? [], ...(merkleProof ? { merkleProof } : {}) };
+        }));
+        if (!parsedCalls) return;
 
         if (Array.isArray(initialPrivateState)) return req.reject(400, 'initialPrivateState must be a JSON object');
         const parsedInitialPrivateState: unknown = initialPrivateState ?? undefined;
@@ -254,7 +255,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 grantId: req.agentGrant?.ID,
                 commandVersion: 1,
                 encryptCommand: true,
-                command: { op: 'callBatch', contractAddress, calls: parsedCalls, contractName, initialPrivateState: parsedInitialPrivateState, sponsorSessionId: sponsor?.sponsorSessionId, ...(independentCalls === true ? { independentCalls: true } : {}) }
+                command: { op: 'callBatch', contractAddress, calls: parsedCalls, contractName, initialPrivateState: parsedInitialPrivateState, sponsorSessionId: sponsor?.sponsorSessionId, ...(independentCalls === true ? { independentCalls: true } : {}) } satisfies ContractCommandV1
             });
         });
     });

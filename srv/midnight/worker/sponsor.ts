@@ -3,6 +3,7 @@
 
 // Must stay the first import. The worker modules import each other in a cycle,
 // and config is read at load time.
+import type { NightgateNetwork } from '../../utils/nightgate-config';
 import { configNumber, configMs } from '../../utils/config';
 import { errorMessage, NightgateError } from '../../utils/errors';
 import { throwIfRpcCancelled } from './cancellation';
@@ -12,60 +13,38 @@ import { SponsorRefusalError } from '../submit-error-classification';
 import { type MerkleProofBundle } from '../../submission/contract-witnesses';
 import { type ContractCircuitRules } from '../../submission/sponsor-policy';
 import { type MessagePort } from 'node:worker_threads';
-import { FacadeEntry, encodeAddressString, facades, loadAddressFormat, loadContractsSdk, loadDustV2Sdk, loadSdk, log, resolveProvingMode, loadLedger, type WalletSdk } from './context';
+import { FacadeEntry, encodeAddressString, facades, loadAddressFormat, loadDustV2Sdk, loadSdk, log, requireFacade, resolveProvingMode, loadLedger, type WalletSdk } from './context';
 import type * as LedgerV9 from '@midnightntwrk/ledger-v9';
 import type { DustWalletState } from '@midnightntwrk/wallet-sdk-dust-wallet';
 import type { CoinsAndBalances, CoreWallet as DustCoreWallet, Dust, DustFullInfo } from '@midnightntwrk/wallet-sdk-dust-wallet/v2';
 import type { WalletFacade } from '@midnightntwrk/wallet-sdk-facade';
 import type { ContractRegistration } from './artifacts';
-import { contractCallProviders, findContractForWallet, getOrCompileContract } from './contracts';
-import { BALANCE_SYNC_TIMEOUT_MS, FEE_BLOCKS_MARGIN, type IndexerTip, firstEmission, getIndexerTip, peekFacadeState, waitForGenuineSync, withSessionLocks } from './facades';
-import { openTx, sealTx, type FinalizedLedgerTx, type UnboundLedgerTx, type UnprovenLedgerTx } from './wallet-tx';
-import { announceSubmitIntent, buildBuildOnlyWalletProvider, captureDustSnapshot, isNothingSent, isPreMempoolReject, revertRecipeBestEffort, submitOnDedicatedClient, submitWithDustGuard } from './submit';
+import { getOrCompileContract, prepareContractCall } from './contracts';
+import { FEE_BLOCKS_MARGIN } from '../../../src/shared/wallet-costs.mjs';
+import { firstEmission } from './first-emission';
+import { BALANCE_SYNC_TIMEOUT_MS, type IndexerTip, getIndexerTip, peekFacadeState, waitForGenuineSync, withSessionLocks } from './facades';
+import { openTx, sealTx, type FinalizedLedgerTx, type UnprovenLedgerTx } from './wallet-tx';
+import { type SubmitArgs, announceSubmitIntent, buildBuildOnlyWalletProvider, captureDustSnapshot, isNothingSent, isRejectedBeforePool, revertRecipeBestEffort, submitOnDedicatedClient, submitWithDustGuard } from './submit';
 import { HEX64_RE, bareHex } from '../../utils/hex-patterns';
+import {
+    type InspectedTx, type ProvenCallerTx, type Refuse, amountOf, deserializeProven as readProven, field, offerNonEmpty, segmentBalance,
+    shieldedTransferShape, sizeOf, swapHalfShape, unshieldedImbalance, unshieldedTransferShape, verifyingKeyHex
+} from '../transaction-shapes';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { SponsorPolicyArgs } from '../wallet-worker-protocol';
+import type { SwapTerms, UnshieldedMove } from '../../submission/submit-intent';
 
-/** A signed, proven caller transaction, bound or not yet bound. */
-export type ProvenCallerTx = { tx: FinalizedLedgerTx; bound: true } | { tx: UnboundLedgerTx; bound: false };
+export type { InspectedTx };
 
-type ProvenIntent = LedgerV9.Intent<LedgerV9.SignatureEnabled, LedgerV9.Proof, LedgerV9.Bindingish>;
-/** The parts of a proven transaction the sponsor rules read. Bound and unbound transactions both have them. */
-export type InspectedTx = Pick<UnboundLedgerTx, 'guaranteedOffer' | 'fallibleOffer' | 'imbalances'> & { readonly intents: ReadonlyMap<number, ProvenIntent> | undefined };
-
-/** Reads a property of a caller-built structure whose shape is checked, not trusted. */
-function field(value: unknown, key: string): unknown {
-    return value == null ? undefined : (value as Record<string, unknown>)[key];
-}
-
-/** The hex of a verifying key. Ledger 9 names a key as `{ tag, value }`. */
-function verifyingKeyHex(key: LedgerV9.SignatureVerifyingKey | undefined): string {
-    return bareHex(key?.value);
-}
-
-/** A signed, proven transaction, bound or not. Otherwise the error of each binding tried, in order. */
-async function deserializeProven(bytes: Uint8Array): Promise<ProvenCallerTx | { failures: Array<[binding: string, error: string]> }> {
-    const ledger = await loadLedger();
-    const failures: Array<[string, string]> = [];
-    try {
-        const tx = ledger.Transaction.deserialize<LedgerV9.SignatureEnabled, LedgerV9.Proof, LedgerV9.Binding>('signature', 'proof', 'binding', bytes);
-        if (tx) return { tx, bound: true };
-    } catch (e) {
-        failures.push(['binding', errorMessage(e)]);
-    }
-    try {
-        const tx = ledger.Transaction.deserialize<LedgerV9.SignatureEnabled, LedgerV9.Proof, LedgerV9.PreBinding>('signature', 'proof', 'pre-binding', bytes);
-        if (tx) return { tx, bound: false };
-    } catch (e) {
-        failures.push(['pre-binding', errorMessage(e)]);
-    }
-    return { failures };
+/** A refusal of the sponsor, the reason after `refusing to sponsor: ${subject}`. */
+function refusalOf(subject: string, prefix = 'refusing to sponsor'): Refuse {
+    return (why: string): never => { throw new SponsorRefusalError(`${prefix}: ${subject} ${why}`); };
 }
 
 /** Reads a caller tx from base64, bound or not yet bound. */
 export async function deserializeFinalizedTx(b64: string): Promise<ProvenCallerTx & { bytes: Uint8Array }> {
     const bytes = new Uint8Array(Buffer.from(b64, 'base64'));
-    const out = await deserializeProven(bytes);
+    const out = readProven(await loadLedger(), bytes);
     if ('tx' in out) return { ...out, bytes };
     const tried = out.failures.map(([b, e]) => `(signature,proof,${b}): ${e.slice(0, 300)}`).join(' | ');
     // The counts let a caller compare with what it sent: base64 characters lost in transit show up here.
@@ -73,7 +52,7 @@ export async function deserializeFinalizedTx(b64: string): Promise<ProvenCallerT
 }
 
 /** The request-path check of caller bytes: refuses what the executor could not deserialize, before a job exists. */
-export async function describeTransaction(args: { txB64: string }): Promise<{ bytes: number; bound: boolean }> {
+async function describeTransaction(args: { txB64: string }): Promise<{ bytes: number; bound: boolean }> {
     const b64 = String(args.txB64 ?? '');
     if (Buffer.from(b64, 'base64').length === 0) throw new SponsorRefusalError('refusing to sponsor: the transaction is empty');
     try {
@@ -84,24 +63,8 @@ export async function describeTransaction(args: { txB64: string }): Promise<{ by
     }
 }
 
-/** True when an offer or action list is not empty. */
-export function offerNonEmpty(offer: unknown): boolean {
-    if (!offer) return false;
-    let sawKnownKey = false;
-    for (const key of ['inputs', 'outputs', 'transients', 'transient', 'spends', 'registrations', 'deltas']) {
-        const v = field(offer, key);
-        if (v === undefined) continue;
-        sawKnownKey = true;
-        if (v === null) continue;
-        const n = sizeOf(v);
-        if (n === null || n > 0) return true;
-    }
-    // Treat an unreadable shape as not empty, so it gets refused.
-    return !sawKnownKey;
-}
-
 /** Amount minted by the tx's calls, per raw token type. The offer check uses it up as it goes. */
-export type MintBudget = Map<string, bigint>;
+type MintBudget = Map<string, bigint>;
 
 /** What calls on sponsorable contracts mint, read from the call results, which the proof covers. */
 export function declaredMints(
@@ -143,14 +106,14 @@ function coinsOf(offer: unknown, coll: string): unknown[] | null {
 }
 
 /** Throws unless the offer moves only allowed or same-tx minted tokens, no NIGHT, and only sponsorable contract coins. A zero-net offer needs a contract coin. */
-export function checkOfferTokens(offer: unknown, key: string, tokenTypes: string[], nightType: string | undefined, contractSponsorable: (address: string) => boolean, mints: MintBudget = new Map()): void {
+function checkOfferTokens(offer: unknown, key: string, tokenTypes: string[], nightType: string | undefined, contractSponsorable: (address: string) => boolean, mints: MintBudget = new Map()): void {
     const deltas = field(offer, 'deltas');
     const entries: Array<[unknown, unknown]> | null = typeof field(deltas, 'entries') === 'function'
         ? Array.from((deltas as ReadonlyMap<unknown, unknown>).entries())
         : (Array.isArray(deltas) ? deltas as Array<[unknown, unknown]> : null);
     if (!entries) throw new SponsorRefusalError(`refusing to sponsor: ${key} exposes no deltas (token types not inspectable)`);
     if (entries.length === 0) {
-        const contractCoin = ['inputs', 'outputs', 'transients', 'transient'].some((coll) =>
+        const contractCoin = ['inputs', 'outputs', 'transients'].some((coll) =>
             coinsOf(offer, coll)?.some((coin) => field(coin, 'contractAddress') !== undefined && field(coin, 'contractAddress') !== null));
         if (!contractCoin) {
             throw new SponsorRefusalError(`refusing to sponsor: ${key} nets to zero and carries no contract-owned coin (a shielded transfer alongside the call, not value the call moves)`);
@@ -172,7 +135,7 @@ export function checkOfferTokens(offer: unknown, key: string, tokenTypes: string
         }
         mints.set(type, minted - taken);
     }
-    for (const coll of ['inputs', 'outputs', 'transients', 'transient']) {
+    for (const coll of ['inputs', 'outputs', 'transients']) {
         const list = coinsOf(offer, coll);
         if (!list) continue;
         for (const coin of list) {
@@ -194,58 +157,23 @@ let tipPriceMaxAgeMs = 6_000;
 export const __tipPriceForTests = { setMaxAgeMs: (ms: number) => { tipPriceMaxAgeMs = ms; } };
 
 /** Stands for a sponsored swap in the returned call list. */
-export const SWAP_ENTRY_POINT = '<swap>';
+const SWAP_ENTRY_POINT = '<swap>';
 
-/** What a swap exchanges, from the maker's side. Amounts in atoms. */
-export interface SwapTerms {
-    gives: { tokenType: string; amount: string };
-    wants: { tokenType: string; amount: string };
+/** Refuses a shielded offer that spends more coins than the sponsor accepts. */
+function refuseOverInputs(inputs: number, maxInputs: number, refuse: Refuse): void {
+    if (inputs > maxInputs) refuse(`carries ${inputs} inputs; 1 to ${maxInputs} are sponsored (NIGHTGATE_SPONSOR_MAX_INPUTS)`);
 }
 
-function sizeOf(v: unknown): number | null {
-    if (Array.isArray(v)) return v.length;
-    const size = field(v, 'size');
-    if (typeof size === 'number') return size;
-    const length = field(v, 'length');
-    return typeof length === 'number' ? length : null;
-}
-
-/** The guaranteed offer of a plain shielded tx. No intent, fallible offer, transient or contract coin, 1 to `maxInputs` inputs, 1 to 2 outputs. */
-function plainShieldedOffer(tx: InspectedTx, maxInputs: number, refuse: (why: string) => never, outputsWhy: string): LedgerV9.ZswapOffer<LedgerV9.Proof> {
-    if (tx?.intents !== undefined && tx?.intents !== null && sizeOf(tx.intents) !== 0) refuse('carries an intent (a contract call, unshielded value or dust actions)');
-    const fallible = tx?.fallibleOffer;
-    if (fallible !== undefined && fallible !== null && sizeOf(fallible) !== 0) refuse('carries a fallible offer');
-    const offer = tx?.guaranteedOffer;
-    if (!offer || !Array.isArray(offer.inputs) || !Array.isArray(offer.outputs)) return refuse('carries no readable guaranteed offer');
-    if (sizeOf(offer.transients ?? []) !== 0) refuse('carries a transient coin');
-    if ([...offer.inputs, ...offer.outputs].some((coin) => coin?.contractAddress !== undefined && coin?.contractAddress !== null)) {
-        refuse('carries a contract-owned coin');
-    }
-    if (offer.inputs.length < 1 || offer.inputs.length > maxInputs) refuse(`carries ${offer.inputs.length} inputs; 1 to ${maxInputs} are sponsored (NIGHTGATE_SPONSOR_MAX_INPUTS)`);
-    if (offer.outputs.length < 1 || offer.outputs.length > 2) refuse(`carries ${offer.outputs.length} outputs; ${outputsWhy}`);
-    return offer;
-}
-
-/** A swap half gives one token type and wants another. Its terms come from the two deltas, because coins do not show their type. */
-function swapHalfTerms(half: InspectedTx, label: string, tokenTypes: string[] | null, nightType: string | undefined, maxInputs: number, prefix = 'refusing to sponsor'): { give: [string, bigint]; want: [string, bigint] } {
-    const refuse = (why: string): never => { throw new SponsorRefusalError(`${prefix}: the ${label} ${why}`); };
-    const offer = plainShieldedOffer(half, maxInputs, refuse, 'a half has the coin it wants and at most its change');
-    const deltas = offer.deltas;
-    const entries: Array<[unknown, unknown]> | null = typeof deltas?.entries === 'function' ? Array.from<[unknown, unknown]>(deltas.entries()) : null;
-    if (!entries) return refuse('exposes no deltas (terms not readable)');
-    const typed = entries.map(([t, v]) => [bareHex(t), v] as [string, unknown]);
-    if (typed.some(([, v]) => typeof v !== 'bigint' || v === 0n)) refuse('exposes a delta that is not a non-zero amount');
-    const gives = typed.filter(([, v]) => (v as bigint) > 0n) as Array<[string, bigint]>;
-    const wants = typed.filter(([, v]) => (v as bigint) < 0n) as Array<[string, bigint]>;
-    if (gives.length !== 1 || wants.length !== 1) refuse(`gives ${gives.length} token type(s) and wants ${wants.length}; a half gives one and wants one`);
-    const give = gives[0];
-    const want: [string, bigint] = [wants[0][0], -wants[0][1]];
-    if (give[0] === want[0]) refuse('gives and wants the same token type');
-    for (const [type] of [give, want]) {
+/** A swap half the sponsor accepts: its shape, the input limit, no NIGHT, and token types from the list when one is given. */
+function swapHalfTerms(half: InspectedTx, label: string, tokenTypes: string[] | null, nightType: string | undefined, maxInputs: number, prefix = 'refusing to sponsor'): ReturnType<typeof swapHalfShape> {
+    const refuse = refusalOf(`the ${label}`, prefix);
+    const terms = swapHalfShape(half, refuse);
+    refuseOverInputs(terms.inputs, maxInputs, refuse);
+    for (const [type] of [terms.give, terms.want]) {
         if (nightType && type === nightType) refuse('moves NIGHT');
         if (tokenTypes && !tokenTypes.includes(type)) refuse(`moves token type ${type.slice(0, 16)}…, not in allowedTokenTypes`);
     }
-    return { give, want };
+    return terms;
 }
 
 /** Nullifiers of a half's inputs. Once they show as spent on chain, the half can no longer be used. */
@@ -261,7 +189,7 @@ export interface SwapHalfDescription extends SwapTerms {
 }
 
 /** Reads one half's terms. Checks its shape like a sponsored half, but without the token allow list. */
-export async function describeSwapHalf(args: { halfB64: string }): Promise<SwapHalfDescription> {
+async function describeSwapHalf(args: { halfB64: string }): Promise<SwapHalfDescription> {
     const half = await deserializeSwapHalf(args.halfB64, 'half');
     const ledger = await loadLedger();
     const nightType = bareHex(ledger.nativeToken().raw);
@@ -270,7 +198,7 @@ export async function describeSwapHalf(args: { halfB64: string }): Promise<SwapH
         gives: { tokenType: t.give[0], amount: t.give[1].toString() },
         wants: { tokenType: t.want[0], amount: t.want[1].toString() },
         bound: half.bound,
-        inputs: half.tx.guaranteedOffer!.inputs.length,
+        inputs: t.inputs,
         nullifiers: swapHalfNullifiers(half.tx)
     };
 }
@@ -278,14 +206,13 @@ export async function describeSwapHalf(args: { halfB64: string }): Promise<SwapH
 /** Throws unless the two halves are exact mirror images. Returns the terms. */
 export function checkSwapHalves(
     maker: InspectedTx, taker: InspectedTx,
-    options: { allowedTokenTypes?: string[]; nightTokenType?: string; maxInputs?: number } = {}
+    options: { allowedTokenTypes?: string[]; nightTokenType?: string; maxInputs: number }
 ): SwapTerms {
     const tokenTypes = (options.allowedTokenTypes ?? []).map(bareHex);
     if (tokenTypes.length === 0) throw new SponsorRefusalError('refusing to sponsor: a swap needs its token types in allowedTokenTypes, and none is listed');
     const nightType = options.nightTokenType ? bareHex(options.nightTokenType) : undefined;
-    const maxInputs = Number.isInteger(options.maxInputs) && (options.maxInputs as number) >= 1 ? (options.maxInputs as number) : 4;
-    const m = swapHalfTerms(maker, 'maker half', tokenTypes, nightType, maxInputs);
-    const t = swapHalfTerms(taker, 'taker half', tokenTypes, nightType, maxInputs);
+    const m = swapHalfTerms(maker, 'maker half', tokenTypes, nightType, options.maxInputs);
+    const t = swapHalfTerms(taker, 'taker half', tokenTypes, nightType, options.maxInputs);
     if (m.give[0] !== t.want[0] || m.give[1] !== t.want[1] || m.want[0] !== t.give[0] || m.want[1] !== t.give[1]) {
         throw new SponsorRefusalError(
             `refusing to sponsor: the halves do not mirror each other (maker gives ${m.give[1]} of ${m.give[0].slice(0, 16)}… for ${m.want[1]} of ${m.want[0].slice(0, 16)}…, ` +
@@ -308,17 +235,15 @@ export function assertSwapBalanced(merged: InspectedTx, byteLength: number): voi
     }
     const deltas = merged?.guaranteedOffer?.deltas;
     if (sizeOf(deltas) !== 0) throw new SponsorRefusalError('refusing to sponsor: the merged swap does not net to zero');
-    let imbalances: Array<[unknown, unknown]>;
-    try { imbalances = Array.from<[unknown, unknown]>(merged.imbalances(0).entries()); }
-    catch (e) { throw new SponsorRefusalError(`refusing to sponsor: the merged swap's balance is not readable (${errorMessage(e).slice(0, 80)})`); }
-    if (imbalances.some(([, v]) => v !== 0n)) throw new SponsorRefusalError('refusing to sponsor: the merged swap does not balance');
+    const balance = segmentBalance(merged, 0, refusalOf('the merged swap'));
+    if (Array.from(balance.values()).some((v) => v !== 0n)) throw new SponsorRefusalError('refusing to sponsor: the merged swap does not balance');
 }
 
 /** A swap half must be proven. It may be bound, as in an offer file, or not yet bound. */
 async function deserializeSwapHalf(b64: string, label: string): Promise<ProvenCallerTx> {
     const bytes = new Uint8Array(Buffer.from(String(b64 ?? ''), 'base64'));
     if (bytes.length === 0) throw new SponsorRefusalError(`refusing to sponsor: the ${label} is empty`);
-    const out = await deserializeProven(bytes);
+    const out = readProven(await loadLedger(), bytes);
     if ('tx' in out) return out;
     const tried = out.failures.map(([b, e]) => `${b}: ${e.slice(0, 60)}`).join(' | ');
     throw new SponsorRefusalError(`refusing to sponsor: the ${label} is not a proven transaction (${bytes.length}B; ${tried})`);
@@ -353,11 +278,16 @@ export const DEPLOY_ENTRY_POINT = '<deploy>';
 /** The entry point recorded for a maintenance update, which has no circuit. */
 export const MAINTENANCE_ENTRY_POINT = '<maintenance>';
 
-/** Unshielded tokens a sponsored call moves into a contract. Amounts in atoms. */
-export interface UnshieldedMove { type: string; amount: string; to: string }
+/** The contracts a checked tx deploys and the ones it updates. */
+function deployedAndMaintained(calls: ReadonlyArray<{ address: string; entryPoint: string }> = []): { deployed: string[]; maintained: string[] } {
+    return {
+        deployed: calls.filter(c => c.entryPoint === DEPLOY_ENTRY_POINT).map(c => c.address),
+        maintained: calls.filter(c => c.entryPoint === MAINTENANCE_ENTRY_POINT).map(c => c.address)
+    };
+}
 
 /** The rules for an intent's unshielded offer. Without `allowUnshieldedOffers` every such offer is refused. */
-export interface UnshieldedOfferOptions {
+interface UnshieldedOfferOptions {
     allowUnshieldedOffers?: boolean;
     /** Raw token types besides NIGHT. */
     allowedUnshieldedTokenTypes?: string[];
@@ -369,23 +299,11 @@ export interface UnshieldedOfferOptions {
     collectUnshielded?: UnshieldedMove[];
 }
 
-const utxoValue = (v: unknown, what: string): bigint => {
-    if (typeof v === 'bigint') return v;
-    if (typeof v === 'number' && Number.isInteger(v)) return BigInt(v);
-    if (typeof v === 'string' && /^\d+$/.test(v)) return BigInt(v);
-    throw new SponsorRefusalError(`refusing to sponsor: ${what} carries a value that is not readable`);
-};
-
-/** The ledger's imbalance of one unshielded token type in a segment; undefined when the segment never touched it. */
-function ledgerImbalance(balance: ReadonlyMap<LedgerV9.TokenType, bigint>, type: string): bigint | undefined {
-    for (const [t, value] of balance.entries()) {
-        if (t?.tag === 'unshielded' && bareHex(t.raw) === type) return utxoValue(value, `the ledger balance of ${type.slice(0, 16)}…`);
-    }
-    return undefined;
-}
+const utxoValue = (v: unknown, what: string): bigint =>
+    amountOf(v) ?? refusalOf(what)('carries a value that is not readable');
 
 /** Payouts the called contracts' proven results require, per `<raw token type>:<recipient address>`. The offer check uses them up. */
-export type ClaimedPayouts = Map<string, bigint>;
+type ClaimedPayouts = Map<string, bigint>;
 
 /** Reads `claimedUnshieldedSpends` of every call on the given contracts. The contract decides who gets paid, the proof covers it. */
 export function claimedPayouts(actions: readonly LedgerV9.ContractAction<LedgerV9.Proof>[] | undefined, contracts: Set<string>): ClaimedPayouts {
@@ -409,7 +327,7 @@ export function claimedPayouts(actions: readonly LedgerV9.ContractAction<LedgerV
 /**
  * Public offer, so every rule runs on the bytes. The ledger's segment balance decides the net, since it counts what the called circuit takes in.
  */
-export function checkUnshieldedOffer(
+function checkUnshieldedOffer(
     offer: Pick<LedgerV9.UnshieldedOffer<LedgerV9.SignatureEnabled>, 'inputs' | 'outputs'> | undefined, key: string,
     ctx: {
         nightType?: string; tokenTypes: string[];
@@ -448,7 +366,7 @@ export function checkUnshieldedOffer(
         const value = utxoValue(output?.value, `${key} output`);
         // A payout the called contract requires. The contract funds it, so it stays out of the caller's net.
         const left = ctx.claimed?.get(`${type}:${to}`) ?? 0n;
-        if (left >= value) {
+        if (value > 0n && left >= value) {
             ctx.claimed?.set(`${type}:${to}`, left - value);
             if (!sums.has(type)) sums.set(type, 0n);
             payouts++;
@@ -465,7 +383,7 @@ export function checkUnshieldedOffer(
     if (inputs.length === 0 && payouts === 0) throw new SponsorRefusalError(`refusing to sponsor: ${key} spends nothing and pays out nothing a called contract claims`);
     for (const [type, net] of sums) {
         if (net < 0n) throw new SponsorRefusalError(`refusing to sponsor: ${key} creates more of token type ${type.slice(0, 16)}… than it spends, beyond what the called contracts claim`);
-        const imbalance = ledgerImbalance(ctx.ledgerBalance, type);
+        const imbalance = unshieldedImbalance(ctx.ledgerBalance, type, refusalOf(key));
         if (imbalance === undefined) throw new SponsorRefusalError(`refusing to sponsor: the ledger reports no balance of token type ${type.slice(0, 16)}… for ${key}`);
         if (imbalance !== 0n) {
             throw new SponsorRefusalError(`refusing to sponsor: ${key} does not balance in token type ${type.slice(0, 16)}…: the offer and the calls' intake leave a ${imbalance > 0n ? 'surplus' : 'deficit'} of ${imbalance < 0n ? -imbalance : imbalance}`);
@@ -480,12 +398,6 @@ export function checkUnshieldedOffer(
     return moves;
 }
 
-function ledgerBalance(tx: InspectedTx, segment: number): ReadonlyMap<LedgerV9.TokenType, bigint> {
-    if (typeof tx?.imbalances !== 'function') throw new SponsorRefusalError('refusing to sponsor: transaction structure is not inspectable (no imbalances)');
-    try { return tx.imbalances(segment); }
-    catch (e) { throw new SponsorRefusalError(`refusing to sponsor: the balance of segment ${segment} is not readable (${errorMessage(e).slice(0, 80)})`); }
-}
-
 /** Checks what a tx contains before the sponsor pays. An allowed call could hide a deploy, transfers or dust actions. Unreadable parts are refused. */
 export function checkSponsorableShape(
     tx: InspectedTx,
@@ -493,7 +405,7 @@ export function checkSponsorableShape(
     allowedContracts?: string[],
     allowedCircuits?: string[],
     options: {
-        allowDeploy?: boolean; maxDeploys?: number; ownContracts?: string[]; allowedTokenTypes?: string[]; nightTokenType?: string;
+        allowDeploy?: boolean; ownContracts?: string[]; allowedTokenTypes?: string[]; nightTokenType?: string;
         /** Sponsor one maintenance update, on a listed contract when `maintainableContracts` is set. */
         allowMaintenance?: boolean; maintainableContracts?: string[];
         /** Replaces `allowedCircuits` for calls on the listed contracts. */
@@ -507,7 +419,6 @@ export function checkSponsorableShape(
     const contractSponsorable = (address: string): boolean =>
         !allowedContracts?.length || allowedContracts.includes(address)
         || (Array.isArray(options.ownContracts) && options.ownContracts.includes(address));
-    const maxDeploysPerTx = Number.isInteger(options.maxDeploys) && (options.maxDeploys as number) >= 0 ? (options.maxDeploys as number) : 1;
     let deployCount = 0;
     let maintenanceCount = 0;
     const maxBytes = configNumber('NIGHTGATE_SPONSOR_MAX_TX_BYTES');
@@ -522,7 +433,7 @@ export function checkSponsorableShape(
     const mints: MintBudget = options.allowContractMints === true && options.deriveTokenType
         ? declaredMints(tx, contractSponsorable, options.deriveTokenType)
         : new Map();
-    for (const key of ['guaranteedOffer', 'fallibleOffer', 'guaranteedCoins', 'fallibleCoins']) {
+    for (const key of ['guaranteedOffer', 'fallibleOffer']) {
         const offer = field(tx, key);
         if (offer === undefined || offer === null) continue;
         const parts: unknown[] = typeof field(offer, 'entries') === 'function' && !(typeof offer === 'object' && 'inputs' in offer)
@@ -554,8 +465,8 @@ export function checkSponsorableShape(
             const name = typeof ep === 'string' ? ep : (ep instanceof Uint8Array ? new TextDecoder().decode(ep) : '');
             if (!name) {
                 const kind = String(field(field(action, 'constructor'), 'name') || typeof action);
-                // An update changes a contract's code or who controls it, so it is sponsored only for a
-                // contract the grant deployed itself. Detected by shape too, not only by class name.
+                // An update changes a contract's code or who controls it, so a token gets it sponsored only
+                // for a contract its grant deployed. Detected by shape too, not only by class name.
                 const isMaintenance = kind === 'MaintenanceUpdate' || field(action, 'updates') !== undefined;
                 if (isMaintenance) {
                     const address = String(action?.address ?? '');
@@ -580,8 +491,8 @@ export function checkSponsorableShape(
                     const address = String(action?.address ?? '');
                     if (!address) throw new SponsorRefusalError('refusing to sponsor: deploy action carries no contract address');
                     deployCount++;
-                    if (deployCount > maxDeploysPerTx) {
-                        throw new SponsorRefusalError(`refusing to sponsor: transaction carries ${deployCount}+ contract deploys; at most ${maxDeploysPerTx} per sponsored transaction`);
+                    if (deployCount > 1) {
+                        throw new SponsorRefusalError(`refusing to sponsor: transaction carries ${deployCount}+ contract deploys; at most 1 per sponsored transaction`);
                     }
                     // Deploys carry verifier keys, so they have their own size limit.
                     const maxDeployBytes = configNumber('NIGHTGATE_SPONSOR_MAX_DEPLOY_BYTES');
@@ -616,7 +527,7 @@ export function checkSponsorableShape(
         for (const key of unshieldedKeys) {
             const segment = key === 'guaranteedUnshieldedOffer' ? 0 : Number(segmentId);
             const moves = checkUnshieldedOffer(intent[key], key, {
-                nightType, tokenTypes: unshieldedTypes, listedContract, calledContracts: intentCalls, ledgerBalance: ledgerBalance(tx, segment), claimed,
+                nightType, tokenTypes: unshieldedTypes, listedContract, calledContracts: intentCalls, ledgerBalance: segmentBalance(tx, segment, refusalOf('the transaction')), claimed,
                 addressFromKey: options.addressFromKey, sponsorInputKeys: options.sponsorInputKeys
             });
             options.collectUnshielded?.push(...moves);
@@ -627,98 +538,44 @@ export function checkSponsorableShape(
 }
 
 /** Stands for a sponsored plain transfer in the returned call list. */
-export const TRANSFER_ENTRY_POINT = '<transfer>';
+const TRANSFER_ENTRY_POINT = '<transfer>';
 
-/**
- * An offer and nothing else that nets to zero. Recipient and amount are commitments, so only the shape is checked; the caller's terms are recorded.
- */
+/** A shielded transfer the sponsor accepts: its shape and the input limit. */
 export function checkTransferShape(tx: InspectedTx, maxInputs: number, prefix = 'refusing to sponsor'): { inputs: number; outputs: number; nullifiers: string[] } {
-    const refuse = (why: string): never => { throw new SponsorRefusalError(`${prefix}: the transfer ${why}`); };
-    const offer = plainShieldedOffer(tx, maxInputs, refuse, "a transfer has the recipient's coin and at most its change");
-    // The ledger drops zero entries from the deltas, so a transfer shows none at all.
-    if (sizeOf(offer.deltas) !== 0) refuse('does not net to zero (a net change in a type makes it a swap half, not a transfer)');
-    let imbalances: Array<[unknown, unknown]>;
-    try { imbalances = Array.from<[unknown, unknown]>(tx.imbalances(0).entries()); }
-    catch (e) { return refuse(`has a balance that is not readable (${errorMessage(e).slice(0, 80)})`); }
-    if (imbalances.some(([, v]) => v !== 0n)) refuse('does not balance');
-    return { inputs: offer.inputs.length, outputs: offer.outputs.length, nullifiers: swapHalfNullifiers(tx) };
+    const refuse = refusalOf('the transfer', prefix);
+    const shape = shieldedTransferShape(tx, refuse);
+    refuseOverInputs(shape.inputs, maxInputs, refuse);
+    return { ...shape, nullifiers: swapHalfNullifiers(tx) };
 }
 
 /** What an unshielded transfer moves, read from its offer. `to` is the recipient's raw address, `amount` is in atoms. */
-export interface UnshieldedTransferTerms { tokenType: string; amount: string; to: string }
+interface UnshieldedTransferTerms { tokenType: string; amount: string; to: string }
 
 /** A shielded transfer carries no intent, an unshielded one lives in an intent. */
 function isUnshieldedTransfer(tx: InspectedTx): boolean {
     return tx?.intents != null && sizeOf(tx.intents) !== 0;
 }
 
-/**
- * One intent with one signed unshielded offer and nothing else. Every output pays the one recipient or goes back to a spender.
- */
+/** An unshielded transfer the sponsor accepts: its shape, the byte limit, and no coin of the sponsor itself. */
 export function checkUnshieldedTransferShape(
     tx: InspectedTx, byteLength: number,
     options: Pick<UnshieldedOfferOptions, 'addressFromKey' | 'sponsorInputKeys'>,
     prefix = 'refusing to sponsor'
 ): UnshieldedTransferTerms & { inputs: number; outputs: number } {
-    const refuse = (why: string): never => { throw new SponsorRefusalError(`${prefix}: the transfer ${why}`); };
+    const refuse = refusalOf('the transfer', prefix);
     const maxBytes = configNumber('NIGHTGATE_SPONSOR_MAX_TX_BYTES');
     if (byteLength > maxBytes) refuse(`is ${byteLength}B, over the ${maxBytes}B budget (NIGHTGATE_SPONSOR_MAX_TX_BYTES)`);
-    if (tx?.guaranteedOffer != null || (tx?.fallibleOffer != null && sizeOf(tx.fallibleOffer) !== 0)) refuse('carries a shielded offer next to its intent');
-    const intents = tx?.intents;
-    if (!intents || typeof intents.entries !== 'function') return refuse('is not inspectable (no intents)');
-    const entries = Array.from(intents.entries());
-    if (entries.length !== 1) refuse(`carries ${entries.length} intents; a transfer has one`);
-    const [segmentId, intent] = entries[0];
-    if (sizeOf(intent?.actions ?? []) !== 0) refuse('carries a contract action');
-    if (offerNonEmpty(intent?.dustActions)) refuse('carries dust actions');
-    const keys = (['guaranteedUnshieldedOffer', 'fallibleUnshieldedOffer'] as const).filter(key => offerNonEmpty(intent?.[key]));
-    if (keys.length !== 1) refuse(keys.length === 0 ? 'carries no unshielded offer' : 'carries a guaranteed and a fallible unshielded offer; a transfer has one');
-    const offer = intent[keys[0]];
-    const inputs = Array.isArray(offer?.inputs) ? offer.inputs : undefined;
-    const outputs = Array.isArray(offer?.outputs) ? offer.outputs : undefined;
-    if (!inputs || !outputs) return refuse('is not inspectable (no inputs/outputs)');
-    if (inputs.length < 1) refuse('spends nothing');
-    if (outputs.length < 1 || outputs.length > 2) refuse(`carries ${outputs.length} outputs; a transfer has the recipient's coin and at most its change`);
-    if (sizeOf(offer?.signatures) !== inputs.length) refuse(`is not signed: ${sizeOf(offer?.signatures) ?? 0} signature(s) for ${inputs.length} input(s)`);
     if (!options.addressFromKey) return refuse('cannot be checked without the ledger\'s addressFromKey');
-    const tokenType = bareHex(inputs[0]?.type);
-    if (!HEX64_RE.test(tokenType)) refuse('has an input without a readable token type');
-    const spenders = new Set<string>();
-    let spent = 0n;
-    for (const input of inputs) {
-        if (bareHex(input?.type) !== tokenType) refuse('spends more than one token type');
-        const owner = verifyingKeyHex(input?.owner);
-        if (!HEX64_RE.test(owner)) refuse('has an input without a readable owner key');
-        if (options.sponsorInputKeys?.includes(owner)) refuse('spends a UTXO of the sponsor itself');
-        spenders.add(bareHex(options.addressFromKey(input.owner)));
-        spent += utxoValue(input?.value, 'a transfer input');
-    }
-    let to: string | undefined;
-    let paid = 0n;
-    let created = 0n;
-    for (const output of outputs) {
-        if (bareHex(output?.type) !== tokenType) refuse('creates a token type it does not spend');
-        const owner = bareHex(output?.owner);
-        if (!HEX64_RE.test(owner)) refuse('has an output without a readable owner');
-        const value = utxoValue(output?.value, 'a transfer output');
-        created += value;
-        if (spenders.has(owner)) continue; // change back to a spender
-        if (to !== undefined && to !== owner) refuse('pays two addresses; a transfer pays one');
-        to = owner;
-        paid += value;
-    }
-    if (to === undefined || paid <= 0n) return refuse('pays nobody but its own spender');
-    if (spent !== created) refuse(`does not balance: it spends ${spent} and creates ${created}`);
-    const balance = ledgerBalance(tx, keys[0] === 'guaranteedUnshieldedOffer' ? 0 : Number(segmentId));
-    if (ledgerImbalance(balance, tokenType) !== 0n || Array.from(balance.values()).some(v => v !== 0n)) refuse('does not balance on the ledger');
-    return { tokenType, amount: paid.toString(), to, inputs: inputs.length, outputs: outputs.length };
+    const { ownerKeys, amount, ...shape } = unshieldedTransferShape(tx, options.addressFromKey, refuse);
+    if (ownerKeys.some((key) => options.sponsorInputKeys?.includes(key))) refuse('spends a UTXO of the sponsor itself');
+    return { ...shape, amount: amount.toString() };
 }
 
 /** A transfer's shape as the request path reads it. `unshielded` holds the terms when the bytes show them; `night` says the type is NIGHT. */
 export interface TransferDescription { bound: boolean; inputs: number; outputs: number; nullifiers: string[]; unshielded?: UnshieldedTransferTerms & { night: boolean } }
 
 /** Reads a transfer's shape for the request path, before a job exists. */
-export async function describeTransfer(args: { txB64: string }): Promise<TransferDescription> {
+async function describeTransfer(args: { txB64: string }): Promise<TransferDescription> {
     const { tx, bound } = await deserializeSwapHalf(args.txB64, 'transfer');
     if (!isUnshieldedTransfer(tx)) return { bound, ...checkTransferShape(tx, configNumber('NIGHTGATE_SPONSOR_MAX_INPUTS'), 'not a transfer') };
     const ledger = await loadLedger();
@@ -728,18 +585,18 @@ export async function describeTransfer(args: { txB64: string }): Promise<Transfe
 }
 
 /** The current dust wallet state. */
-export async function firstDustState(dust: Pick<WalletFacade['dust'], 'state'>): Promise<DustWalletState> {
+async function firstDustState(dust: Pick<WalletFacade['dust'], 'state'>): Promise<DustWalletState> {
     if (typeof dust?.state?.subscribe !== 'function') throw new Error('facade.dust.state not observable');
     return firstEmission<DustWalletState>(dust.state, 10_000, 'dust emission');
 }
 
 /** A dust note: one dust UTXO with what it holds at the time it was read. */
-export type DustNote = DustFullInfo;
+type DustNote = DustFullInfo;
 
 let dustCoins: CoinsAndBalances.CoinsAndBalancesCapability<DustCoreWallet> | undefined;
 
 /** The ledger 9 core state of the dust wallet and its free notes valued at `at`. The wallet state seals the core state, the ledger 9 variant reads it. */
-export async function readDustNotes(dust: Pick<WalletFacade['dust'], 'state'>, at: Date): Promise<{ core: DustCoreWallet; notes: readonly DustNote[] }> {
+async function readDustNotes(dust: Pick<WalletFacade['dust'], 'state'>, at: Date): Promise<{ core: DustCoreWallet; notes: readonly DustNote[] }> {
     const dws = await firstDustState(dust);
     const v2 = await loadDustV2Sdk();
     const core = v2.coreStateOf(dws);
@@ -750,19 +607,19 @@ export async function readDustNotes(dust: Pick<WalletFacade['dust'], 'state'>, a
 
 /** Backing reservations. They expire so a crashed call frees its own. The token stops a late caller from releasing a reservation someone else took over. */
 export const noteLocks = new Map<string, { exp: number; token: number }>();
-export let noteLeaseSeq = 0;
+let noteLeaseSeq = 0;
 
 /** Reservations are per backing, because notes of one backing spent at once are rejected by the node with 1010/196. */
-export function backingKey(sessionId: string, note: DustNote | undefined): string {
+function backingKey(sessionId: string, note: DustNote | undefined): string {
     return `${sessionId}|${note?.token?.backingNight ?? '?'}`;
 }
 /** Dust a note holds. 0 when unreadable. */
-export function noteSpecks(note: DustNote | undefined): bigint {
+function noteSpecks(note: DustNote | undefined): bigint {
     try { return BigInt(note?.generatedNow ?? 0); } catch { return 0n; }
 }
 
 /** Reserves the free backing with the most dust. Value `notes` at the spend's block time, because dust grows and the current clock shows too much. */
-export function tryLockBacking(
+function tryLockBacking(
     sessionId: string, notes: readonly DustNote[], needSpecks: bigint, ttlMs: number, skipBackings: ReadonlySet<string> = new Set()
 ): { note: DustNote; key: string; token: number; backing: string } | null {
     const now = Date.now();
@@ -782,17 +639,17 @@ export function tryLockBacking(
 }
 
 /** The note on the reserved backing that still covers the fee, or null. */
-export function sufficientNoteOnBacking(sessionId: string, notes: readonly DustNote[], key: string, needSpecks: bigint): DustNote | null {
+function sufficientNoteOnBacking(sessionId: string, notes: readonly DustNote[], key: string, needSpecks: bigint): DustNote | null {
     return notes.find((n) => backingKey(sessionId, n) === key && noteSpecks(n) >= needSpecks) ?? null;
 }
 /** Reserved backings for one sponsored spend. Most spends hold one, a fee no single note covers holds several. */
-export interface DustLease {
+interface DustLease {
     parts: Array<{ key: string; token: number }>;
     backing: string;
 }
 
 /** The note with the most dust on each free backing, largest first, until they cover `needSpecks`. Null when they do not add up. */
-export function pickNotesAcrossBackings(
+function pickNotesAcrossBackings(
     sessionId: string, notes: readonly DustNote[], needSpecks: bigint, maxNotes: number, skipBackings: ReadonlySet<string> = new Set()
 ): DustNote[] | null {
     const now = Date.now();
@@ -818,7 +675,7 @@ export function pickNotesAcrossBackings(
 }
 
 /** Reserves one backing that covers the fee. When no note covers it alone, reserves up to `maxNotes` backings that cover it together. */
-export function tryLockDust(
+function tryLockDust(
     sessionId: string, notes: readonly DustNote[], needSpecks: bigint, ttlMs: number, skipBackings: ReadonlySet<string> = new Set(), maxNotes = 1
 ): DustLease | null {
     const single = tryLockBacking(sessionId, notes, needSpecks, ttlMs, skipBackings);
@@ -838,13 +695,13 @@ export function tryLockDust(
     return { parts, backing: picked.map((n) => String(n?.token?.backingNight ?? '?').slice(0, 16)).join('+') };
 }
 
-/** Reserves backings for a spend, waiting up to `waitMs`. */
 function holdsBacking(sessionId: string): boolean {
     const now = Date.now();
     for (const [key, held] of noteLocks) if (key.startsWith(`${sessionId}|`) && held.exp > now) return true;
     return false;
 }
 
+/** Reserves backings for a spend, waiting up to `waitMs`. */
 export async function acquireBacking(
     sessionId: string, refresh: () => Promise<readonly DustNote[]>, needSpecks: bigint, ttlMs: number, waitMs: number,
     skipBackings: ReadonlySet<string> = new Set(), maxNotes = 1
@@ -866,21 +723,21 @@ export async function acquireBacking(
     }
 }
 /** Releases every backing of a lease. */
-export function releaseLease(lease: DustLease): void {
+function releaseLease(lease: DustLease): void {
     for (const p of lease.parts) releaseNote(p.key, p.token);
 }
 /** Renews every backing of a lease. Returns a stop function. */
-export function keepDustLeaseAlive(lease: DustLease, ttlMs: number): () => void {
+function keepDustLeaseAlive(lease: DustLease, ttlMs: number): () => void {
     const stops = lease.parts.map((p) => keepLeaseAlive(p.key, p.token, ttlMs));
     return () => stops.forEach((stop) => stop());
 }
 /** Does nothing when someone else took over the reservation. */
-export function releaseNote(key: string, token: number): void {
+function releaseNote(key: string, token: number): void {
     const held = noteLocks.get(key);
     if (held && held.token === token) noteLocks.delete(key);
 }
 /** Renews a reservation while its job runs, because the expiry only covers crashes. Returns a stop function. */
-export function keepLeaseAlive(key: string, token: number, ttlMs: number): () => void {
+function keepLeaseAlive(key: string, token: number, ttlMs: number): () => void {
     const every = Math.max(5, Math.floor(ttlMs / 3));
     const timer = setInterval(() => {
         const held = noteLocks.get(key);
@@ -889,13 +746,13 @@ export function keepLeaseAlive(key: string, token: number, ttlMs: number): () =>
     timer.unref?.();
     return () => clearInterval(timer);
 }
-export function noteLeaseTtlMs(): number {
+function noteLeaseTtlMs(): number {
     return configMs('NIGHTGATE_NOTE_LEASE_MS');
 }
 /**
  * Keeps the backings reserved after the send until the dust wallet drops the spent notes, else the next spend on one would reuse its note (1010/196).
  */
-export async function releaseBackingWhenSpent(sponsor: FacadeEntry, leased: DustLease, spentNonces: string[], stopRenewal: () => void): Promise<void> {
+async function releaseBackingWhenSpent(sponsor: FacadeEntry, leased: DustLease, spentNonces: string[], stopRenewal: () => void): Promise<void> {
     const waitMs = configMs('NIGHTGATE_NOTE_SPENT_WAIT_MS');
     const t0 = Date.now();
     try {
@@ -917,7 +774,7 @@ export async function releaseBackingWhenSpent(sponsor: FacadeEntry, leased: Dust
 export const __noteLeaseForTests = { tryLockBacking, tryLockDust, pickNotesAcrossBackings, dustSpendInputs, sufficientNoteOnBacking, releaseNote, releaseLease, keepLeaseAlive, noteLeaseTtlMs, releaseBackingWhenSpent, held: (key: string) => noteLocks.get(key), reset: () => noteLocks.clear() };
 
 /** The sponsor adds the dust fee to a tx the caller finalized and sends it. */
-export async function sponsorAndSubmitFinalized(
+async function sponsorAndSubmitFinalized(
     sponsor: FacadeEntry, rehydrated: FinalizedLedgerTx, site: string, replyPort?: MessagePort,
     calls?: Array<{ address: string; entryPoint: string }>, minted: string[] = [], unshielded: UnshieldedMove[] = []
 ): Promise<{ txId: string; txHash: string }> {
@@ -925,7 +782,7 @@ export async function sponsorAndSubmitFinalized(
     await captureDustSnapshot(sponsor, `${site} sponsor`);
     const sponsorTtl = new Date(Date.now() + 30 * 60 * 1000);
     const sponsorRecipe = await sponsor.facade.balanceFinalizedTransaction(
-        await sealTx('Finalized', rehydrated, sponsor.walletConfiguration),
+        await sealTx('Finalized', rehydrated, sponsor.walletConfiguration.forks),
         { ttl: sponsorTtl, tokenKindsToBalance: ['dust'] }
     );
     let finalized: FinalizedLedgerTx;
@@ -940,8 +797,7 @@ export async function sponsorAndSubmitFinalized(
         await announceSubmitIntent(replyPort, {
             txId: String(finalized.identifiers().at(-1)), txHash: String(finalized.transactionHash()),
             contractAddress: calls?.[0]?.address, circuits: calls?.map(c => c.entryPoint), sponsorAccountId: sponsor.sessionId,
-            deployed: calls?.filter(c => c.entryPoint === DEPLOY_ENTRY_POINT).map(c => c.address) ?? [],
-            maintained: calls?.filter(c => c.entryPoint === MAINTENANCE_ENTRY_POINT).map(c => c.address) ?? [],
+            ...deployedAndMaintained(calls),
             ttl: sponsorTtl.toISOString(),
             segments: callSegments(finalized),
             ...(minted.length ? { minted } : {}),
@@ -968,26 +824,21 @@ export function resolveSponsorEntry(sponsorSessionId?: string): FacadeEntry | un
 }
 
 /** Builds, signs and finalizes a call without paying the fee. Returns the tx as base64 and does not send it. */
-export async function buildSponsorableTx(args: {
+async function buildSponsorableTx(args: {
     sessionId: string; proxyId: string; contractName: string;
     registration: ContractRegistration;
     contractAddress: string; circuit: string; args?: unknown[];
     indexerHttpUrl: string; indexerWsUrl: string; proofServerUrl: string;
-    networkId: string; merkleProof?: MerkleProofBundle; initialPrivateState?: unknown;
+    networkId: NightgateNetwork; merkleProof?: MerkleProofBundle; initialPrivateState?: unknown;
 }) {
-    const entry = facades.get(args.sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${args.sessionId.slice(0, 16)}`);
+    const entry = requireFacade(args.sessionId);
     const compiledContract = await getOrCompileContract(args.contractName, args.registration, entry, args.merkleProof);
     const holder: { captured?: FinalizedLedgerTx } = {};
-    const { providers, privateStateProvider } = await contractCallProviders({
+    const { found } = await prepareContractCall({
         contractName: args.contractName, registration: args.registration, proxyId: args.proxyId,
         indexerHttpUrl: args.indexerHttpUrl, indexerWsUrl: args.indexerWsUrl, proofServerUrl: args.proofServerUrl,
-        networkId: args.networkId, walletProvider: buildBuildOnlyWalletProvider(entry, holder), cacheFindQueries: true
-    });
-    const { contracts } = await loadContractsSdk();
-    const found = await findContractForWallet(contracts, providers, privateStateProvider, {
-        contractAddress: args.contractAddress, compiledContract,
-        privateStateId: args.registration.privateStateId, initialPrivateState: args.initialPrivateState
+        networkId: args.networkId, walletProvider: buildBuildOnlyWalletProvider(entry, holder),
+        contractAddress: args.contractAddress, compiledContract, initialPrivateState: args.initialPrivateState
     });
     const fn = found?.callTx?.[args.circuit];
     if (typeof fn !== 'function') throw new Error(`Circuit '${args.circuit}' not found on contract at ${args.contractAddress}`);
@@ -998,7 +849,6 @@ export async function buildSponsorableTx(args: {
     log('info', `buildSponsorableTx: ${args.contractName}.${args.circuit} finalized (${bytes.length}B, fee-unpaid)`);
     return { finalizedTxB64: Buffer.from(bytes).toString('base64'), serializedBytes: bytes.length };
 }
-
 
 /** The shape-check options of one sponsor, with the unshielded rules bound to the ledger and the sponsor's keys. */
 function shapeOptions(sdk: WalletSdk, sponsor: FacadeEntry, args: SponsorPolicyArgs, collectUnshielded: UnshieldedMove[]) {
@@ -1018,10 +868,8 @@ function shapeOptions(sdk: WalletSdk, sponsor: FacadeEntry, args: SponsorPolicyA
 }
 
 /** Checks a caller's finalized tx against the sponsor rules, pays its fee and sends it. */
-export async function sponsorFinalizedTx(args: SponsorPolicyArgs & {
-    sponsorSessionId: string; finalizedTxB64: string; networkId: string;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
+async function sponsorFinalizedTx(args: SponsorPolicyArgs & SubmitArgs & {
+    sponsorSessionId: string; finalizedTxB64: string; networkId: NightgateNetwork;
 }) {
     const sponsor = resolveSponsorEntry(args.sponsorSessionId);
     if (!sponsor) throw new Error('sponsorFinalizedTx requires a sponsorSessionId');
@@ -1031,15 +879,14 @@ export async function sponsorFinalizedTx(args: SponsorPolicyArgs & {
 
     const unshielded: UnshieldedMove[] = [];
     const calls = checkSponsorableShape(tx, bytes.length, args.allowedContracts, args.allowedCircuits, shapeOptions(sdk, sponsor, args, unshielded));
-    log('info', `sponsorFinalizedTx: paying dust for ${calls.map(c => c.entryPoint).join('+')} (${bytes.length}B)${unshielded.length ? `, ${unshielded.length} unshielded output(s) into the contract` : ''}`);
     const minted = mintedTypesOf(tx, args.allowContractMints, sdk.ledger);
     if (!deserialized.bound) throw new SponsorRefusalError('refusing to sponsor: the transaction is not bound; an unbound transaction goes to sponsorUnbound');
+    log('info', `sponsorFinalizedTx: paying dust for ${calls.map(c => c.entryPoint).join('+')} (${bytes.length}B)${unshielded.length ? `, ${unshielded.length} unshielded output(s) into the contract` : ''}`);
     const { txId, txHash } = await sponsorAndSubmitFinalized(sponsor, deserialized.tx, 'sponsor-endpoint', args.__replyPort, calls, minted, unshielded);
     log('info', `sponsorFinalizedTx: LANDED txHash=${txHash.slice(0, 16)}`);
     return {
         txId, txHash, circuits: calls.map(c => c.entryPoint), contractAddress: calls[0]?.address ?? '',
-        deployed: calls.filter(c => c.entryPoint === DEPLOY_ENTRY_POINT).map(c => c.address),
-        maintained: calls.filter(c => c.entryPoint === MAINTENANCE_ENTRY_POINT).map(c => c.address),
+        ...deployedAndMaintained(calls),
         ...(minted.length ? { minted } : {}),
         ...(unshielded.length ? { unshielded } : {})
     };
@@ -1067,12 +914,12 @@ export function refuseOverCost(assemble: () => Pick<FinalizedLedgerTx, 'fees'>, 
 }
 
 /** How often to pick another backing when the chosen one turns out to hold too little dust. */
-export const MAX_BACKING_RESELECTS = 3;
+const MAX_BACKING_RESELECTS = 3;
 
 /** How often the fee is priced again with the dust spends before it is paid. */
 const MAX_FEE_ROUNDS = 4;
 
-export class DustBackingShortError extends Error {
+class DustBackingShortError extends Error {
     // `shortKeys`: the backings whose note was gone at build time. Empty when the notes together held too little.
     constructor(readonly backing: string, readonly held: bigint, readonly needed: bigint, readonly shortKeys: string[] = []) {
         super(`dust backing ${backing} holds ${held} specks at the spend's block time, the fee needs ${needed}`);
@@ -1094,7 +941,7 @@ export function freeSegmentId(tx: Pick<InspectedTx, 'intents'>): number {
 }
 
 /** Spend inputs that take `target` specks from the notes in order. */
-export function dustSpendInputs(notes: readonly DustNote[], target: bigint): Array<CoinsAndBalances.CoinWithValue<Dust>> {
+function dustSpendInputs(notes: readonly DustNote[], target: bigint): Array<CoinsAndBalances.CoinWithValue<Dust>> {
     const inputs: Array<CoinsAndBalances.CoinWithValue<Dust>> = [];
     let left = target;
     for (const n of notes) {
@@ -1156,14 +1003,12 @@ async function buildDustSpend(
 }
 
 /** Pays the fee for an unbound caller tx with one reserved backing. Only the dust build takes the session lock, so many can run at once. */
-export async function sponsorUnboundTx(args: SponsorPolicyArgs & {
-    sponsorSessionId: string; unboundTxB64?: string; networkId: string;
+async function sponsorUnboundTx(args: SponsorPolicyArgs & SubmitArgs & {
+    sponsorSessionId: string; unboundTxB64?: string; networkId: NightgateNetwork;
     /** The two halves of a shielded swap, used instead of one caller tx. */
     swap?: { makerHalfB64: string; takerHalfB64: string }; allowSwaps?: boolean;
     /** A plain transfer with the terms the caller declares, used instead of one caller tx. */
     transfer?: { txB64: string; tokenType: string; amount: string }; allowTransfers?: boolean;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
 }) {
     const sponsor = resolveSponsorEntry(args.sponsorSessionId);
     if (!sponsor) throw new Error('sponsorUnboundTx requires a sponsorSessionId');
@@ -1269,10 +1114,10 @@ export async function sponsorUnboundTx(args: SponsorPolicyArgs & {
         } catch (e) {
             stopRenewal(); releaseLease(leased);
             if (e instanceof DustBackingShortError && attempt < MAX_BACKING_RESELECTS) {
-                log('warn', `sponsorUnboundTx: ${(e as Error).message}; selecting another backing`);
-                // Several notes fell short of the fee priced with all their spends: ask for more next time.
+                log('warn', `sponsorUnboundTx: ${e.message}; selecting another backing`);
                 if (e.shortKeys.length) for (const key of e.shortKeys) shortBackings.add(key);
-                else if (leased.parts.length > 1 && e.needed > needSpecks) needSpecks = e.needed;
+                // The notes fell short of the fee priced with their own spends: ask for more next time.
+                else if (e.needed > needSpecks) needSpecks = e.needed;
                 else for (const p of leased.parts) shortBackings.add(p.key);
                 continue;
             }
@@ -1299,22 +1144,21 @@ export async function sponsorUnboundTx(args: SponsorPolicyArgs & {
         await announceSubmitIntent(args.__replyPort, {
             txId: String(bound.identifiers().at(-1)), txHash,
             contractAddress, circuits: calls.map(c => c.entryPoint), note: leased.backing, sponsorAccountId: sponsor.sessionId,
-            deployed: calls.filter(c => c.entryPoint === DEPLOY_ENTRY_POINT).map(c => c.address),
-            maintained: calls.filter(c => c.entryPoint === MAINTENANCE_ENTRY_POINT).map(c => c.address),
+            ...deployedAndMaintained(calls),
             ttl: priced.ttl.toISOString(),
             segments: callSegments(bound),
             ...(minted.length ? { minted } : {}),
             ...(nullifiers.length ? { nullifiers } : {}),
             ...(unshielded.length ? { unshielded } : {}),
-            ...(transfer ? { transfer } : {})
+            ...(transfer ? { transfer } : {}),
+            ...(swap ? { swap } : {})
         });
         sent = true;
         const txId = await submitOnDedicatedClient(sponsor, bound, 'sponsor-unbound-submit');
         log('info', `sponsorUnboundTx: LANDED txHash=${txHash.slice(0, 16)} on backing ${leased.backing}`);
         return {
             txId: String(txId), txHash, circuits: calls.map(c => c.entryPoint), contractAddress: contractAddress ?? '', note: leased.backing,
-            deployed: calls.filter(c => c.entryPoint === DEPLOY_ENTRY_POINT).map(c => c.address),
-            maintained: calls.filter(c => c.entryPoint === MAINTENANCE_ENTRY_POINT).map(c => c.address),
+            ...deployedAndMaintained(calls),
             ...(minted.length ? { minted } : {}),
             ...(swap ? { swap } : {}),
             ...(transfer ? { transfer } : {}),
@@ -1322,7 +1166,7 @@ export async function sponsorUnboundTx(args: SponsorPolicyArgs & {
             ...(nullifiers.length ? { nullifiers } : {})
         };
     } catch (e) {
-        if (isPreMempoolReject(e) || isNothingSent(e)) sent = false;
+        if (isRejectedBeforePool(e) || isNothingSent(e)) sent = false;
         throw e;
     } finally {
         if (sent) void releaseBackingWhenSpent(sponsor, leased, built!.spentNonces, stopRenewal);

@@ -13,6 +13,7 @@ export declare class NightgateApiError extends Error {
 export declare const RETRYABLE_ERROR_CODES: ReadonlySet<string>;
 
 /** Whether a failed call may be retried unchanged. Checks the error code, then the HTTP status, then network errors.
+ *  A failed job counts by its code. A job in `reconciliation_required` never does, because it may be on chain.
  *  False for a write that got no answer of the server itself and carries `idempotencyKey`: repeat that one with the key. */
 export declare function isRetryable(err: unknown): boolean;
 
@@ -29,7 +30,7 @@ export interface ConnectOptions {
     baseUrl: string;
     /** Defaults to '/odata/v4/midnight'. */
     servicePath?: string;
-    /** Defaults to '/odata/v4/midnight-indexer'. getHealth() reads it. */
+    /** Defaults to '/odata/v4/midnight-indexer'. The reads without a login and `read(…, { service: 'indexer' })` use it. */
     indexerServicePath?: string;
     /** Agent token (ngat_...). Sent in the x-agent-token header. */
     agentToken?: string;
@@ -47,46 +48,15 @@ export interface ConnectOptions {
 }
 
 /** A job as the server sees it. `succeeded` means the action returned; the chain's verdict is `chainStatus`. */
-export type JobState = 'pending' | 'running' | 'external_execution' | 'submitted' | 'reconciliation_required' | 'succeeded' | 'failed';
+export type JobState = GetJobStatusAnswer['status'];
 /** The chain's verdict on a job's transaction. `pending` until the server has seen it in a block or given it up. */
-export type JobChainStatus = 'pending' | 'success' | 'failure' | 'dropped';
+export type JobChainStatus = NonNullable<GetJobStatusAnswer['chainStatus']>;
 
 /** The job that holds an idempotency key. */
 export interface ConflictingJob { jobId: string; status: JobState; chainStatus: JobChainStatus | null }
 
-/** The answer of `getJobStatus`. */
-export interface JobStatus {
-    jobId: string;
-    /** The action that started the job. */
-    kind: string;
-    status: JobState;
-    /** What the action returned, as an object; null while the job has no result. */
-    result: Record<string, unknown> | null;
-    errorCode: string | null;
-    errorMessage: string | null;
-    attempt: number | null;
-    maxAttempts: number | null;
-    submissionId: string | null;
-    /** A ledger identifier of the job's transaction; null before the build. */
-    txId: string | null;
-    /** The ledger hash, as explorers show it; null before the send. */
-    txHash: string | null;
-    /** Null for a job that sends nothing to the chain. */
-    chainStatus: JobChainStatus | null;
-    chainFinalizedAt: string | null;
-    /** The block of the transaction; null until the server has seen it there. */
-    blockHeight: number | string | null;
-    blockHash: string | null;
-    /** Per segment of a batch, whether the chain applied it. Empty for a job that is no batch or not on chain yet. */
-    chainSegments: Array<{ segment: number; calls: string[]; applied: boolean }>;
-    queuedAt: string | null;
-    externalExecutionAt: string | null;
-    submittedAt: string | null;
-    startedAt: string | null;
-    finishedAt: string | null;
-    /** Null until a sponsored swap or transfer succeeded on chain. */
-    receipt: Receipt | null;
-}
+/** The answer of `getJobStatus`. `result` is what the action returned. */
+export type JobStatus = GetJobStatusAnswer;
 
 export type Params = Record<string, string | number | bigint | boolean | Int64Literal | undefined>;
 export type ActionParams = Record<string, unknown>;
@@ -94,28 +64,8 @@ export type ActionParams = Record<string, unknown>;
  *  The job succeeded, which can be before the chain's verdict: `chainStatus` says how far the chain is. */
 export type JobResult = Record<string, unknown> & {
     jobId: string; sessionId?: string; txId: string | null; txHash: string | null;
-    chainStatus: JobChainStatus | null; blockHeight: number | string | null; receipt?: Receipt;
+    chainStatus: JobChainStatus | null; blockHeight: string | null; receipt?: Receipt;
 };
-
-/** A contract's state as the server serves it. Binary fields are base64. */
-export interface ContractStateSnapshot {
-    contractAddress: string;
-    /** Block of the state. Null when the server knows the state only from its indexer. */
-    height: number | null;
-    state: string | null;
-    zswapState: string | null;
-    stateHash: string | null;
-    zswapStateHash: string | null;
-    source: 'history' | 'current' | 'indexer';
-    verified: boolean | null;
-    blockHash: string | null;
-    /** The parameters in effect at that block. Null when neither the server nor its indexer knows them. */
-    ledgerParameters: string | null;
-    /** The server's database holds every contract state up to this block. Null for an indexer answer, or while the supplement never ran. */
-    coveredHeight: number | null;
-    /** The chain tip the server last saw. */
-    chainHeight: number | null;
-}
 
 /** A block as the server indexed it. */
 export interface BlockInfo {
@@ -123,18 +73,6 @@ export interface BlockInfo {
     height: number;
     protocolVersion: number;
     timestamp: number;
-}
-
-/** Where a transaction landed. */
-export interface TransactionInclusion {
-    txId: string;
-    extrinsicHash: string;
-    txHash: string | null;
-    blockHeight: number;
-    blockHash: string;
-    /** SUCCESS, PARTIAL_SUCCESS or FAILURE. Null until the server has the result. */
-    status: string | null;
-    failedSegments: number[];
 }
 
 /** The transaction that deployed a contract. */
@@ -147,20 +85,54 @@ export interface ContractDeployInfo {
     protocolVersion: number;
     status: string | null;
     failedSegments: number[];
-    /** The transaction's ledger identifiers, in order. */
-    identifiers: string[];
-    /** The identifier of the deploy action, when the server has the list. */
-    txId?: string;
 }
 
 // answer-types:start
 // Written by `npm run client:types` from the server's model. A field or a list item the model does not mark `not null` can be null.
 
 export interface LedgerParametersSnapshot {
-    height: number | string | null;
+    height: string | null;
     ledgerParameters: string;
-    coveredHeight: number | string | null;
-    chainHeight: number | string | null;
+    coveredHeight: string | null;
+    chainHeight: string | null;
+}
+
+export interface ContractStateSnapshot {
+    contractAddress: string;
+    height: string | null;
+    state: string | null;
+    zswapState: string | null;
+    stateHash: string | null;
+    zswapStateHash: string | null;
+    source: "history" | "current" | "indexer";
+    verified: boolean | null;
+    blockHash: string | null;
+    ledgerParameters: string | null;
+    coveredHeight: string | null;
+    chainHeight: string | null;
+}
+
+export interface TransactionInclusion {
+    txId: string;
+    extrinsicHash: string;
+    txHash: string | null;
+    blockHeight: string;
+    blockHash: string;
+    status: "SUCCESS" | "PARTIAL_SUCCESS" | "FAILURE" | null;
+    failedSegments: Array<number>;
+}
+
+export interface ChainSegment {
+    segment: number;
+    calls: Array<string>;
+    applied: boolean;
+}
+
+export interface Receipt {
+    payload: string;
+    signature: string;
+    publicKey: string;
+    algorithm: string;
 }
 
 export interface Budget {
@@ -181,6 +153,32 @@ export interface RateClassState {
     windowSeconds: number | null;
     max: number | null;
     remaining: number | null;
+}
+
+export interface AttestationVerification {
+    verified: boolean;
+    attested: boolean;
+    contentRootOk: boolean;
+    schemaOk: boolean;
+    bindingRegistered: boolean;
+    attesterId: string | null;
+    payloadHash: string | null;
+    recordKey: string | null;
+    documentId: string | null;
+    blockHeight: string | null;
+}
+
+export interface PredicateVerification {
+    verified: boolean;
+    proven: boolean;
+    blockHeight: string | null;
+}
+
+export interface DisclosureVerification {
+    verified: boolean;
+    granted: boolean;
+    level: number | null;
+    blockHeight: string | null;
 }
 
 export interface PreparedField {
@@ -214,6 +212,38 @@ export interface SlotOpening {
 /** The answer of `ledgerParametersAt`. */
 export type LedgerParametersAtAnswer = LedgerParametersSnapshot;
 
+/** The answer of `stateAt`. */
+export type StateAtAnswer = ContractStateSnapshot;
+
+/** The answer of `byTxId`. */
+export type ByTxIdAnswer = TransactionInclusion;
+
+/** The answer of `getJobStatus`. */
+export interface GetJobStatusAnswer {
+    jobId: string;
+    kind: string;
+    status: "pending" | "running" | "external_execution" | "submitted" | "reconciliation_required" | "succeeded" | "failed";
+    result: Record<string, unknown> | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+    attempt: number;
+    maxAttempts: number;
+    submissionId: string | null;
+    txId: string | null;
+    txHash: string | null;
+    chainStatus: "pending" | "success" | "failure" | "dropped" | null;
+    chainFinalizedAt: string | null;
+    blockHeight: string | null;
+    blockHash: string | null;
+    chainSegments: Array<ChainSegment>;
+    queuedAt: string | null;
+    externalExecutionAt: string | null;
+    submittedAt: string | null;
+    startedAt: string | null;
+    finishedAt: string | null;
+    receipt: Receipt | null;
+}
+
 /** The answer of `getGrantUsage`. */
 export interface GetGrantUsageAnswer {
     grantId: string | null;
@@ -226,40 +256,18 @@ export interface GetGrantUsageAnswer {
     maxDeploys: number | null;
     maintenanceUpdatesUsed: number | null;
     maxMaintenanceUpdates: number | null;
-    jobsUsedToday: number | null;
-    maxJobsPerDay: number | null;
     dustPaid: string | null;
     limits: { jobsPerHour: Budget | null; jobsPerDay: Budget | null; valuePerDay: Array<ValueBudgetState | null>; classes: Array<RateClassState | null>; } | null;
 }
 
 /** The answer of `verifyAttestation`. */
-export interface VerifyAttestationAnswer {
-    verified: boolean;
-    attested: boolean;
-    contentRootOk: boolean;
-    schemaOk: boolean;
-    bindingRegistered: boolean;
-    attesterId: string;
-    payloadHash: string;
-    recordKey: string;
-    documentId: string;
-    blockHeight: number | string | null;
-}
+export type VerifyAttestationAnswer = AttestationVerification;
 
 /** The answer of `verifyPredicate`. */
-export interface VerifyPredicateAnswer {
-    verified: boolean;
-    proven: boolean;
-    blockHeight: number | string | null;
-}
+export type VerifyPredicateAnswer = PredicateVerification;
 
 /** The answer of `verifyDisclosure`. */
-export interface VerifyDisclosureAnswer {
-    verified: boolean;
-    granted: boolean;
-    level: number | null;
-    blockHeight: number | string | null;
-}
+export type VerifyDisclosureAnswer = DisclosureVerification;
 
 /** The answer of `verifyPredicateAttestation`. */
 export interface VerifyPredicateAttestationAnswer {
@@ -277,7 +285,7 @@ export interface VerifyPredicateAttestationAnswer {
     setRoot: string | null;
     attesterIdB: string | null;
     payloadHashB: string | null;
-    allowedMask: number | string | null;
+    allowedMask: string | null;
     k: number | null;
     provenTxHash: string | null;
     provenAt: string | null;
@@ -288,9 +296,9 @@ export interface VerifyDocumentAnswer {
     verified: boolean;
     included: boolean;
     stateChecked: boolean;
-    anchoredTxHash: string;
+    anchoredTxHash: string | null;
     anchoredAt: string | null;
-    payloadHash: string;
+    payloadHash: string | null;
 }
 
 /** The answer of `deriveTokenType`. */
@@ -364,6 +372,7 @@ export interface GetWalletBalanceAnswer {
     registeredNightUtxoCount: number;
     totalNightUtxoCount: number;
     dustUtxoCount: number;
+    dustAvailableCount: number;
     dustPendingCount: number;
     dustPendingValue: string;
     dustRestoreCount: number;
@@ -376,9 +385,9 @@ export interface GetWalletSyncProgressAnswer {
     appliedIndex: string | null;
     streamTip: string | null;
     behindEvents: string | null;
-    eventsPerSecond: number | string | null;
+    eventsPerSecond: string | null;
     etaSeconds: number | null;
-    blockHeight: number | string | null;
+    blockHeight: string | null;
     isConnected: boolean | null;
     indexerFresh: boolean | null;
     indexerTipAgeSeconds: number | null;
@@ -390,7 +399,7 @@ export interface GetWalletSyncProgressAnswer {
     staleSeconds: number | null;
     stale: boolean | null;
     jobId: string | null;
-    jobStatus: string | null;
+    jobStatus: "pending" | "running" | "external_execution" | "submitted" | "reconciliation_required" | "succeeded" | "failed" | null;
     restoredFromSnapshot: boolean | null;
     snapshotSavedAt: string | null;
     facadeBuildStartedAt: string | null;
@@ -399,20 +408,38 @@ export interface GetWalletSyncProgressAnswer {
 
 /** The answer of `getHealth`. */
 export interface GetHealthAnswer {
-    status: string | null;
-    chainHeight: number | string | null;
-    indexedHeight: number | string | null;
-    finalizedHeight: number | string | null;
-    lag: number | string | null;
-    finalizedLag: number | string | null;
-    blocksPerSecond: number | string | null;
-    syncStatus: string | null;
+    status: "healthy" | "degraded" | "unhealthy" | "unknown" | null;
+    chainHeight: string | null;
+    indexedHeight: string | null;
+    finalizedHeight: string | null;
+    lag: string | null;
+    finalizedLag: string | null;
+    blocksPerSecond: string | null;
+    syncStatus: "syncing" | "synced" | "error" | "stopped" | null;
     instanceId: string | null;
     runtimeMode: string | null;
     replicaCount: number | null;
     databaseKind: string | null;
     topologyValid: boolean | null;
     runtimeWarnings: Array<string | null>;
+}
+
+/** The answer of `getBoardStatus`. */
+export interface GetBoardStatusAnswer {
+    openOffers: number;
+    offersFilledToday: number;
+    swapsToday: number;
+    sponsorsConfigured: number;
+    sponsorsReady: number;
+    factoryContract: string | null;
+    version: string;
+    asOf: string;
+}
+
+/** The answer of `getReceiptKey`. */
+export interface GetReceiptKeyAnswer {
+    publicKey: string;
+    algorithm: string;
 }
 // answer-types:end
 
@@ -450,13 +477,13 @@ export interface NightgateClient {
 
     // chain reads a transaction builder needs
     /** The contract's state at `height`, or its newest one. Null when the server knows no state. */
-    contractStateAt(input: { contractAddress: string; height?: number | null }): Promise<ContractStateSnapshot | null>;
+    contractStateAt(input: { contractAddress: string; height?: number | null }): Promise<StateAtAnswer | null>;
     /** The ledger parameters in effect at `height`, or at the chain tip. Null when the server does not know them. */
     ledgerParametersAt(input?: { height?: number | null }): Promise<LedgerParametersAtAnswer | null>;
     /** The block at `height`, or the newest one. Null while the server has not indexed it. */
     blockAt(height?: number | null): Promise<BlockInfo | null>;
     /** Null while the server has not indexed the transaction. */
-    transactionByTxId(txId: string): Promise<TransactionInclusion | null>;
+    transactionByTxId(txId: string): Promise<ByTxIdAnswer | null>;
     /** Null while the server has not indexed the deploy. */
     contractDeploy(contractAddress: string): Promise<ContractDeployInfo | null>;
     /** The serialized ledger transaction as base64, or null while the server has not indexed it. */
@@ -532,37 +559,15 @@ export interface NightgateClient {
     buildSponsorable(p: ActionParams): Promise<JobResult>;
 
     // public reads of the indexer service
-    getBoardStatus(): Promise<BoardStatus>;
-    getReceiptKey(): Promise<ReceiptKey>;
+    getBoardStatus(): Promise<GetBoardStatusAnswer>;
+    getReceiptKey(): Promise<GetReceiptKeyAnswer>;
 }
 
 /** Counts of the offer board and the sponsor pool. */
-export interface BoardStatus {
-    openOffers: number;
-    offersFilledToday: number;
-    swapsToday: number;
-    sponsorsConfigured: number;
-    sponsorsReady: number;
-    /** The token factory a mint without `contractAddress` uses; null when the instance sets none. */
-    factoryContract: string | null;
-    /** The running NIGHTGATE version. */
-    version: string;
-    asOf: string;
-}
+export type BoardStatus = GetBoardStatusAnswer;
 
 /** The key an instance signs job receipts with. */
-export interface ReceiptKey { publicKey: string; algorithm: string }
-
-/** A signed statement of the instance about a landed sponsored swap or transfer, as `getJobStatus` returns it. */
-export interface Receipt {
-    /** Canonical JSON, the signed bytes. */
-    payload: string;
-    /** Hex, Ed25519 over the UTF-8 payload. */
-    signature: string;
-    /** Hex, the instance's receipt key. */
-    publicKey: string;
-    algorithm: string;
-}
+export type ReceiptKey = GetReceiptKeyAnswer;
 
 /** Checks a receipt. Pass the key from `getReceiptKey()` so the receipt cannot vouch for itself. */
 export declare function verifyReceipt(receipt: Receipt, publicKeyHex?: string): boolean;

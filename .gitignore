@@ -24,14 +24,9 @@ src/**/*.js
 src/**/*.d.ts
 src/**/*.js.map
 src/**/*.d.ts.map
-# ...except the browser entry's declarations, which are SOURCE: src/browser ships hand-written
-# .mjs with hand-written .d.ts/.d.mts siblings and has no .ts to generate them from. The glob
-# above treated them as build output, so they were never tracked — a fresh clone would publish
-# @odatano/nightgate/browser with no types at all (scripts/check-package-exports.mjs now fails
-# on exactly that).
+# The declarations next to the hand-written .mjs under src/browser are source, so they are tracked.
 !src/browser/*.d.ts
-# Same story for the client SDK and the txbuilder (0.17.0): hand-written .mjs
-# with hand-written .d.ts siblings, no .ts source to generate them from.
+# The same holds for the client SDK and the txbuilder.
 !src/sdk/client.d.ts
 !src/sdk/index.d.ts
 !src/txbuilder/index.d.ts
@@ -48,7 +43,7 @@ test/**/*.d.ts
 test/**/*.js.map
 test/**/*.d.ts.map
 
-# Environment (backups from rekeying carry live secrets — never commit)
+# Environment (backups from rekeying carry live secrets, never commit them)
 .env
 .env.local
 .env.*.local
@@ -78,7 +73,7 @@ npm-debug.log*
 CLAUDE.md
 AGENTS.md
 
-# Internal planning / feature-request docs — kept local only
+# Internal planning notes, kept local only
 VEILCORE-REVIEW.md
 db/enhancements.md
 docs/feature-requests/

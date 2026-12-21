@@ -1,6 +1,13 @@
 // Fetches one block from the Midnight indexer and maps the data the node's block does not contain.
 // Examples are contract state, ledger event lists, segment results and the DUST registration flag of a UTXO.
 
+import type { ContractAction, DustLedgerEvent } from '#cds-models/midnight';
+import type { FetchedContractState } from './contract-state';
+import { indexerQuery } from '../utils/indexer-graphql';
+import { bareHex } from '../utils/hex-patterns';
+import { toInt } from '../utils/numbers';
+import { hexToBase64 } from './cap-binary';
+
 const BLOCK_QUERY = `query($height: Int!) {
   block(offset: { height: $height }) {
     hash
@@ -22,12 +29,6 @@ const BLOCK_QUERY = `query($height: Int!) {
   }
 }`;
 
-import type { FetchedContractState } from './contract-state';
-import { indexerQuery } from '../utils/indexer-graphql';
-import { bareHex } from '../utils/hex-patterns';
-import { toInt } from '../utils/numbers';
-import { hexToBase64 } from './cap-binary';
-
 export interface SupplementSegment {
     segmentId: number;
     success: boolean;
@@ -39,7 +40,7 @@ export interface SupplementBalance {
 }
 
 export interface SupplementContractAction {
-    actionType: 'DEPLOY' | 'CALL' | 'UPDATE';
+    actionType: ContractAction['actionType'];
     address: string;
     /** Base64, the format CAP uses for a LargeBinary. */
     state: string | null;
@@ -54,7 +55,7 @@ export interface SupplementLedgerEvent {
 }
 
 export interface SupplementDustEvent extends SupplementLedgerEvent {
-    eventType: 'DTIME_UPDATE' | 'INITIAL_UTXO' | 'SPEND_PROCESSED' | 'PARAM_CHANGE';
+    eventType: DustLedgerEvent['eventType'];
     /** Nonce of the DUST output. Set only for INITIAL_UTXO. */
     dustOutputNonce: string | null;
 }
@@ -227,7 +228,7 @@ const CONTRACT_STATE_QUERY = `query($address: HexEncoded!, $offset: ContractActi
 }`;
 
 // A contract's state at `height`, or its latest state without a height, with the hash and ledger parameters of the block.
-// Binary values are base64. Null when the indexer has no action of the contract up to that height.
+// Binary values are base64. Null when the indexer answers with no action of the contract.
 export async function fetchContractState(
     url: string,
     address: string,

@@ -1,9 +1,8 @@
 // Loads and checks the wallet session that pays fees for other users.
 // Only sessions listed in the platform config may do that, so a guessed or leaked session id cannot spend someone else's dust.
 
-import type { NightgateConfig } from '../utils/nightgate-config';
+import { getNightgateConfig, type NightgateConfig } from '../utils/nightgate-config';
 import cds from '@sap/cds';
-const { SELECT } = cds.ql;
 import { WalletSessions } from '#cds-models/midnight';
 import { decrypt, getEncryptionKey } from '../utils/crypto';
 import { walletSessionViewingKeyBinding, walletSessionSeedBinding } from '../utils/envelope-bindings';
@@ -12,6 +11,12 @@ import { getOrBuildWalletFacade, type WalletFacadeBuildArgs } from './wallet-fac
 import { assignDedicatedWorker, onWorkerGone, walletWaitForSyncedState, walletWorkerPoolConfig, workerIdFor } from '../midnight/wallet-worker-client';
 import { NightgateError, errorMessage, type ERROR_CODES } from '../utils/errors';
 import { publishPrewarmState } from '../utils/runtime-state';
+import { getConfiguredFeeSponsorSessions, isSessionExpired } from '../utils/session-expiry';
+import { configMs, configNumberFrom } from '../utils/config';
+import { noteSponsorAccount, sponsorAccountOf } from './sponsor-sync-gate';
+import type { DbRunner } from '../utils/db-types';
+
+const { SELECT } = cds.ql;
 
 /**
  * How long startup waits for each sponsor wallet to sync to the chain tip; 0 means build only. Sponsors sync one at a time, because all wallets share one worker thread.
@@ -40,13 +45,6 @@ export interface ResolvedFeeSponsor {
     /** BIP32 account index the sponsor seed signs with, from WalletSessions.accountIndex. */
     accountIndex: number;
 }
-
-/** Re-exported. It lives in session-expiry.ts so lower-level modules can import it too. */
-export { getConfiguredFeeSponsorSessions } from '../utils/session-expiry';
-import { getConfiguredFeeSponsorSessions, isSessionExpired } from '../utils/session-expiry';
-import { configMs, configNumberFrom } from '../utils/config';
-import { noteSponsorAccount, sponsorAccountOf } from './sponsor-sync-gate';
-import type { DbRunner } from '../utils/db-types';
 
 export interface ResolveFeeSponsorOptions {
     db: DbRunner;
@@ -115,7 +113,8 @@ export async function ensureFeeSponsorFacade(
     sponsor: ResolvedFeeSponsor,
     facadeConfig: Omit<WalletFacadeBuildArgs, 'seedHex' | 'syncStatePassphrase'>
 ): Promise<void> {
-    assignDedicatedWorker(sponsor.accountId);
+    // A pinned sponsor session shares the user workers. Only the platform pool gets workers of its own.
+    if (getConfiguredFeeSponsorSessions(getNightgateConfig()).includes(sponsor.sponsorSessionId)) assignDedicatedWorker(sponsor.accountId);
     // Set accountIndex after the spread. facadeConfig may hold the caller's account,
     // but the sponsor wallet must use the sponsor's own.
     await getOrBuildWalletFacade(sponsor.accountId, {

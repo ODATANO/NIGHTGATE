@@ -1,38 +1,23 @@
-/**
- * The wallet worker's private-state proxy (`srv/midnight/worker/private-state.ts`): every call goes to the main thread
- * over a fresh port, answers and failures come back, and the export and import methods never leave the main thread.
- */
+/** The worker's private state proxy in srv/midnight/worker/private-state.ts: each call goes to the main thread over a new port,
+ *  answers and failures come back, and export and import never leave the main thread. */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { MessagePort } from 'node:worker_threads';
 
-type Posted = { kind: string; proxyId: string; method: string; args: unknown[]; port: MessagePort };
-const posted = vi.hoisted(() => [] as Posted[]);
-const reply = vi.hoisted(() => ({ fn: undefined as undefined | ((msg: Posted) => void) }));
-
-vi.mock('node:worker_threads', async (importActual) => {
-    const actual = await importActual<typeof import('node:worker_threads')>();
-    return {
-        ...actual,
-        parentPort: {
-            postMessage: (msg: Posted) => {
-                posted.push(msg);
-                reply.fn?.(msg);
-            }
-        }
-    };
+vi.mock('node:worker_threads', async () => {
+    const { workerThreadsWithFakeParentPort } = await vi.importActual<typeof import('../fixtures/fake-parent-port')>('../fixtures/fake-parent-port');
+    return workerThreadsWithFakeParentPort(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
 
 import { createPrivateStateProxy, privateStateRpc, PRIVATE_STATE_RPC_TIMEOUT_MS } from '../../srv/midnight/worker/private-state';
+import { fakeParentPort } from '../fixtures/fake-parent-port';
+import { NightgateError, isNightgateError } from '../../srv/utils/errors';
 
-beforeEach(() => {
-    posted.length = 0;
-    reply.fn = undefined;
-});
+const posted = fakeParentPort.posted;
+beforeEach(() => fakeParentPort.reset());
 afterEach(() => vi.useRealTimers());
 
 describe('private-state proxy', () => {
     it('sends each call with the proxy id, the method and the contract address, and returns the answer', async () => {
-        reply.fn = (msg) => msg.port.postMessage({ ok: true, result: { method: msg.method } });
+        fakeParentPort.answerPrivateState = (call) => ({ ok: true, result: { method: call.method } });
         const states = createPrivateStateProxy('proxy-1').forContract('AB12');
         expect(await states.get('ps')).toEqual({ method: 'get' });
         await states.set('ps', { n: 1 });
@@ -44,7 +29,7 @@ describe('private-state proxy', () => {
     });
 
     it('the signing-key calls carry their address and nothing else', async () => {
-        reply.fn = (msg) => msg.port.postMessage({ ok: true, result: null });
+        fakeParentPort.answerPrivateState = () => ({ ok: true, result: null });
         const provider = createPrivateStateProxy('proxy-2');
         await provider.getSigningKey('cc');
         await provider.clearAll();
@@ -52,15 +37,23 @@ describe('private-state proxy', () => {
     });
 
     it('a failure on the main thread arrives with its name and message', async () => {
-        reply.fn = (msg) => msg.port.postMessage({ ok: false, error: { name: 'ImportConflictError', message: '2 keys already stored' } });
+        fakeParentPort.answerPrivateState = () => ({ ok: false, error: { name: 'StorageError', message: 'the row could not be removed' } });
         const err = await createPrivateStateProxy('p').forContract('aa').remove('ps').catch((e: Error) => e);
         expect(err).toBeInstanceOf(Error);
-        expect((err as Error).name).toBe('ImportConflictError');
-        expect((err as Error).message).toBe('2 keys already stored');
+        expect((err as Error).name).toBe('StorageError');
+        expect((err as Error).message).toBe('the row could not be removed');
+    });
+
+    it('a coded failure on the main thread arrives with its code', async () => {
+        const coded = new NightgateError('ACCOUNT_KEY_UNAVAILABLE', 'the account key could not be read');
+        fakeParentPort.answerPrivateState = () => ({ ok: false, error: { name: coded.name, message: coded.message, causes: [], nightgate: coded.toPayload() } });
+        const err = await createPrivateStateProxy('p').forContract('aa').get('ps').catch((e: unknown) => e);
+        expect(isNightgateError(err)).toBe(true);
+        expect(err).toMatchObject({ code: 'ACCOUNT_KEY_UNAVAILABLE', status: 503, retryable: true, message: 'the account key could not be read' });
     });
 
     it('an empty failure still rejects', async () => {
-        reply.fn = (msg) => msg.port.postMessage(null);
+        fakeParentPort.answerPrivateState = () => null;
         await expect(privateStateRpc('p', 'get', [])).rejects.toThrow('private-state rpc failed');
     });
 
@@ -77,6 +70,13 @@ describe('private-state proxy', () => {
     it('an empty contract address is refused before anything is sent', () => {
         expect(() => createPrivateStateProxy('p').forContract('')).toThrow('Contract address must not be empty');
         expect(posted).toHaveLength(0);
+    });
+
+    it('a call outside a worker thread is refused and leaves no timer behind', async () => {
+        vi.useFakeTimers();
+        fakeParentPort.inWorkerThread = false;
+        await expect(privateStateRpc('p', 'get', ['aa', 'ps'])).rejects.toThrow(/'get' needs the main thread/);
+        expect(vi.getTimerCount()).toBe(0);
     });
 
     it('a call the main thread never answers fails after the time limit', async () => {

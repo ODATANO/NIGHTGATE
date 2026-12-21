@@ -28,11 +28,34 @@ describe('acquireBacking', () => {
         await expect(acquireBacking(SESSION, async () => [], 100n, 60_000, 60_000)).rejects.toThrow(/do not cover/);
     });
 
-    it('waits while its own backing is reserved, and that failure may fail over too', async () => {
-        noteLocks.set(`${SESSION}|b1`, { exp: Date.now() + 60_000, token: 1 });
-        const err: Error = await acquireBacking(SESSION, async () => [note('b1', 500n)], 100n, 60_000, 0).catch(e => e);
-        expect(err.message).toMatch(/all backings busy/);
-        expect(isRetryableSponsorFailure(err)).toBe(true);
+    it('waits while its own backing is reserved and takes it once it comes free', async () => {
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
+        try {
+            noteLocks.set(`${SESSION}|b1`, { exp: Date.now() + 60_000, token: 1 });
+            const refresh = vi.fn(async () => [note('b1', 500n)]);
+            const acquiring = acquireBacking(SESSION, refresh, 100n, 60_000, 10_000);
+            await vi.advanceTimersByTimeAsync(2_500);
+            expect(refresh).toHaveBeenCalledTimes(3);
+            noteLocks.delete(`${SESSION}|b1`);
+            await vi.advanceTimersByTimeAsync(1_000);
+            expect((await acquiring).parts[0].key).toBe(`${SESSION}|b1`);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('gives up when its own backing stays reserved past the wait, and that failure may fail over too', async () => {
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
+        try {
+            noteLocks.set(`${SESSION}|b1`, { exp: Date.now() + 60_000, token: 1 });
+            const acquiring = acquireBacking(SESSION, async () => [note('b1', 500n)], 100n, 60_000, 3_000).catch(e => e);
+            await vi.advanceTimersByTimeAsync(3_000);
+            const err: Error = await acquiring;
+            expect(err.message).toMatch(/within 3000ms \(all backings busy\)/);
+            expect(isRetryableSponsorFailure(err)).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('takes a note that covers the fee', async () => {

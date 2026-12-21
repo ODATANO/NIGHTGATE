@@ -1,5 +1,5 @@
 // Actions that prepare document proofs and record AI agent outputs on-chain.
-// The hashing rules live in `@odatano/contract-kit` and are re-exported here.
+// The hashing rules live in `@odatano/contract-kit`.
 import cds from '@sap/cds';
 import { randomBytes } from 'node:crypto';
 import { checkRateClass } from '../utils/rate-classes';
@@ -11,50 +11,31 @@ import {
     buildMembershipSet,
     membershipPathFor,
     canonicalSetDigests,
-    sortKeys,
     canonicalize,
-    fieldKeyHex,
-    scaleFieldValue,
-    resolveFieldValue,
-    computeSchemaDescriptors,
-    computeSchemaId,
     buildDocumentContentRoot,
     missingPureCircuits,
-    MERKLE_DEPTH,
-    MAX_PROOF_FIELDS,
-    DEFAULT_VALUE_SCALE,
+    MAX_SET_VALUES,
     type PureCircuits,
     type ProofFieldSpec,
-    type PreparedField,
-    type SchemaDescriptorWire,
-    type SlotOpeningWire,
-    type DocumentOpeningWire,
     type BuiltContentRoot
 } from '@odatano/contract-kit';
 import { BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
 import { isJobObject, parseJobJson } from './job-json';
 
-import { NightgateError, errorMessage } from '../utils/errors';
+import { NightgateError, errorMessage, isNightgateError } from '../utils/errors';
 import { attestAgentOutput, prepareDocumentProof, prepareMembershipSet, type anchorDocument } from '#cds-models/NightgateService';
-
-export {
-    blake2b256Hex,
-    sortKeys,
-    canonicalize,
-    fieldKeyHex,
-    scaleFieldValue,
-    resolveFieldValue,
-    computeSchemaDescriptors,
-    computeSchemaId,
-    buildDocumentContentRoot,
-    MERKLE_DEPTH,
-    MAX_PROOF_FIELDS,
-    DEFAULT_VALUE_SCALE
-};
-export type { PureCircuits, ProofFieldSpec, PreparedField, SchemaDescriptorWire, SlotOpeningWire, DocumentOpeningWire, BuiltContentRoot };
 
 const log = cds.log('nightgate:document-proof');
 
+/** Entries a membership allow-list may carry. Every entry is hashed before duplicates are removed, so the raw list is limited too. */
+export const MAX_ALLOWED_VALUES = 1024;
+
+/** What is wrong with the entries of a membership allow-list, or null. `name` is the parameter as the caller wrote it. */
+export function allowListProblem(list: readonly unknown[], name: string): string | null {
+    if (list.some(v => typeof v !== 'string' || v.length === 0)) return `${name} entries must be non-empty strings`;
+    if (list.length > MAX_ALLOWED_VALUES) return `${name} supports at most ${MAX_ALLOWED_VALUES} raw entries (${MAX_SET_VALUES} distinct values)`;
+    return null;
+}
 
 // ---- Pure-circuit loading -------------------------------------------------
 
@@ -63,9 +44,9 @@ export async function loadPureCircuitsFromRegistry(compiledRef: string): Promise
     if (!reg) throw new PureCircuitsUnavailableError(`contract '${compiledRef}' is not registered`);
     const mod = await importRegisteredArtifact(compiledRef);
     const pure = mod.pureCircuits ?? mod.default?.pureCircuits;
-    if (missingPureCircuits(pure).length > 0) {
-        throw new PureCircuitsUnavailableError(
-            `artifact '${compiledRef}' exports no leafHash/nodeHash/bytesLeafHash/absentLeafHash/setLeafHash/descriptorLeafHash/slotSalt pure circuits`);
+    const missing = missingPureCircuits(pure);
+    if (missing.length > 0) {
+        throw new PureCircuitsUnavailableError(`artifact '${compiledRef}' does not export the pure circuits ${missing.join(', ')}`);
     }
     return pure as PureCircuits;
 }
@@ -76,7 +57,7 @@ export class PureCircuitsUnavailableError extends NightgateError {
 
 // ---- Handlers -------------------------------------------------------------
 
-export const AGENT_OUTPUT_CONTENT_TYPE = 'application/vnd.nightgate.agent-output.v1+json';
+const AGENT_OUTPUT_CONTENT_TYPE = 'application/vnd.nightgate.agent-output.v1+json';
 
 /** Reads `producedAt` from agent-output metadata, so the job request records it. */
 export function agentOutputProducedAt(contentType: string | null | undefined, metadata: string): string | null {
@@ -140,14 +121,8 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
             }
             if (seenFields.has(s.field)) return req.reject(400, `proofFields[${i}]: duplicate field '${s.field}'`);
             seenFields.add(s.field);
-            if (s.kind !== undefined && s.kind !== 'uint' && s.kind !== 'bytes') {
-                return req.reject(400, `proofFields[${i}].kind must be 'uint' or 'bytes'`);
-            }
             if (s.kind === 'bytes' && s.scale !== undefined) {
                 return req.reject(400, `proofFields[${i}].scale is not applicable to kind 'bytes'`);
-            }
-            if (s.scale !== undefined && (!Number.isInteger(s.scale) || s.scale < 1 || s.scale > 1_000_000_000)) {
-                return req.reject(400, `proofFields[${i}].scale must be a positive integer <= 10^9`);
             }
         }
 
@@ -156,7 +131,7 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
         try {
             pure = await loadPure(compiledRef);
         } catch (err) {
-            if (err instanceof PureCircuitsUnavailableError) return req.reject(404, err.message);
+            if (err instanceof PureCircuitsUnavailableError) return req.reject(err);
             throw err;
         }
 
@@ -171,7 +146,7 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
         try {
             built = buildDocumentContentRoot(document, specs, pure, saltSeed, slotWidth);
         } catch (err) {
-            return req.reject(400, (err as Error).message);
+            return req.reject(400, errorMessage(err));
         }
         // Never log the response. It holds the private proof inputs.
         log.info(`prepared document proof: ${specs.length} fields, ${built.emptyFields.length} empty`);
@@ -200,13 +175,8 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
         const data = req.data;
         const allowed = data.allowedValues;
         if (!allowed?.length) return req.reject(400, 'allowedValues is required');
-        if (allowed.some(v => typeof v !== 'string' || v.length === 0)) {
-            return req.reject(400, 'allowedValues entries must be non-empty strings');
-        }
-        // Every entry is hashed before duplicates are removed, so limit the raw list size.
-        if (allowed.length > 1024) {
-            return req.reject(400, 'allowedValues exceeds 1024 raw entries');
-        }
+        const listProblem = allowListProblem(allowed, 'allowedValues');
+        if (listProblem) return req.reject(400, listProblem);
         // An explicit null is a value left out.
         if (data.value != null && data.valueDigest != null) {
             return req.reject(400, 'pass at most one of value / valueDigest');
@@ -217,7 +187,7 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
         try {
             pure = await loadPure(compiledRef);
         } catch (err) {
-            if (err instanceof PureCircuitsUnavailableError) return req.reject(404, err.message);
+            if (err instanceof PureCircuitsUnavailableError) return req.reject(err);
             throw err;
         }
 
@@ -238,7 +208,7 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
                 setDirs: path.setDirs
             };
         } catch (err) {
-            return req.reject(400, (err as Error).message);
+            return req.reject(400, errorMessage(err));
         }
     });
 
@@ -248,16 +218,8 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
         if (!data.agentId || data.agentId.length > 200) {
             return req.reject(400, 'agentId is required (at most 200 characters)');
         }
-        for (const [name, value, required] of [
-            ['inputHash', data.inputHash, true],
-            ['outputHash', data.outputHash, true],
-            ['policyHash', data.policyHash, false]
-        ] as const) {
-            if (!value) {
-                if (required) return req.reject(400, `${name} is required`);
-                continue;
-            }
-        }
+        if (!data.inputHash) return req.reject(400, 'inputHash is required');
+        if (!data.outputHash) return req.reject(400, 'outputHash is required');
         if (data.modelId && data.modelId.length > 200) return req.reject(400, 'modelId must be at most 200 characters');
         if (!data.sessionId) return req.reject(400, 'sessionId is required');
         if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
@@ -277,8 +239,8 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
         const envelope: Record<string, unknown> = {
             v: 1,
             agentId: data.agentId,
-            inputHash: data.inputHash!.toLowerCase(),
-            outputHash: data.outputHash!.toLowerCase(),
+            inputHash: data.inputHash.toLowerCase(),
+            outputHash: data.outputHash.toLowerCase(),
             producedAt
         };
         if (data.modelId) envelope.modelId = data.modelId;
@@ -309,6 +271,8 @@ export function registerDocumentProofHandlers(srv: cds.ApplicationService, deps:
             const anchored = await srv.send<NonNullable<Awaited<typeof anchorDocument.__returns>>>(anchorRequest);
             return { ...anchored, payloadHash, envelopeJson };
         } catch (err: unknown) {
+            // The error of the anchor action keeps its code, status and job.
+            if (isNightgateError(err)) return req.reject(err);
             const e = err as { code?: unknown; status?: unknown } | null | undefined;
             const status = Number(e?.status ?? e?.code);
             return req.reject(Number.isInteger(status) && status >= 400 && status < 600 ? status : 500,

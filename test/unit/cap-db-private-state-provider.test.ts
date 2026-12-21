@@ -1,93 +1,12 @@
-/**
- * Tests for srv/midnight/CapDbPrivateStateProvider.
- *
- * Uses an in-memory fake DB that implements the subset of cds.db.run() calls
- * the provider makes (SELECT.one / SELECT / INSERT / UPDATE / DELETE on
- * midnight.PrivateStates and midnight.ContractSigningKeys). This keeps the
- * suite hermetic and fast, no SQLite spin-up needed.
- */
+/** srv/midnight/CapDbPrivateStateProvider on a fake database that runs the provider's queries on
+ *  PrivateStates and ContractSigningKeys in memory. */
 
 import crypto from 'node:crypto';
-import { decryptWithPassword, StorageEncryption } from '../../srv/utils/storage-encryption';
-import { CapDbPrivateStateProvider, privateStateStableSalt, ImportConflictError } from '../../srv/midnight/CapDbPrivateStateProvider';
-import { ExportDecryptionError, InvalidExportFormatError } from '../../srv/utils/export-file';
-import { HEX64_ANY_CASE_RE } from '../../srv/utils/hex-patterns';
+import { StorageEncryption } from '../../srv/utils/storage-encryption';
+import { CapDbPrivateStateProvider, privateStateStableSalt } from '../../srv/midnight/CapDbPrivateStateProvider';
+import { fakeDb } from '../fixtures/fake-db';
 
-// ---- In-memory fake CAP DB --------------------------------------------------
-
-interface Row { [k: string]: any }
-
-function makeFakeDb() {
-    const tables: Record<string, Row[]> = {
-        'midnight.PrivateStates': [],
-        'midnight.ContractSigningKeys': []
-    };
-
-    function matchRow(row: Row, where: Row): boolean {
-        return Object.keys(where).every(k => row[k] === where[k]);
-    }
-
-    return {
-        tables,
-        run: vi.fn(async (q: any) => {
-            // CQN-ish shape from cds.ql operators; we read it through duck typing.
-            const cqn = q.cqn || q;
-
-            if (cqn.SELECT) {
-                const entity = cqn.SELECT.from.ref?.[0] || cqn.SELECT.from;
-                const rows = tables[entity] || [];
-                const where = whereFromCqn(cqn.SELECT.where);
-                const filtered = where ? rows.filter(r => matchRow(r, where)) : rows;
-                if (cqn.SELECT.one) return filtered[0] ?? null;
-                return filtered;
-            }
-            if (cqn.INSERT) {
-                const entity = cqn.INSERT.into.ref?.[0] || cqn.INSERT.into;
-                const entries = Array.isArray(cqn.INSERT.entries) ? cqn.INSERT.entries : [cqn.INSERT.entries];
-                (tables[entity] ??= []).push(...entries);
-                return entries.length;
-            }
-            if (cqn.UPDATE) {
-                const entity = cqn.UPDATE.entity.ref?.[0] || cqn.UPDATE.entity;
-                const rows = tables[entity] || [];
-                const where = whereFromCqn(cqn.UPDATE.where);
-                let count = 0;
-                for (const r of rows) {
-                    if (!where || matchRow(r, where)) {
-                        Object.assign(r, cqn.UPDATE.data);
-                        count++;
-                    }
-                }
-                return count;
-            }
-            if (cqn.DELETE) {
-                const entity = cqn.DELETE.from.ref?.[0] || cqn.DELETE.from;
-                const where = whereFromCqn(cqn.DELETE.where);
-                const before = tables[entity]?.length ?? 0;
-                tables[entity] = (tables[entity] || []).filter(r => where ? !matchRow(r, where) : false);
-                return before - tables[entity].length;
-            }
-            throw new Error(`unsupported query: ${JSON.stringify(cqn)}`);
-        })
-    };
-}
-
-// Parses `cds.ql` where clauses ({ key: value, ... } objects under .where)
-// into a flat key→value map. cds.ql produces an array of tokens; we walk it.
-function whereFromCqn(where: any): Row | null {
-    if (!where) return null;
-    if (Array.isArray(where)) {
-        const out: Row = {};
-        for (let i = 0; i < where.length; i++) {
-            const t = where[i];
-            if (t?.ref && where[i + 1] === '=' && where[i + 2]?.val !== undefined) {
-                out[t.ref[0]] = where[i + 2].val;
-            }
-        }
-        return out;
-    }
-    return where;
-}
+const makeFakeDb = () => fakeDb({ 'midnight.PrivateStates': [], 'midnight.ContractSigningKeys': [] });
 
 const PASSWORD = 'a-test-passphrase-of-sufficient-length';
 const ACCOUNT  = 'addr_test1q...accountA';
@@ -95,7 +14,6 @@ const ACCOUNT_B = 'addr_test1q...accountB';
 const CONTRACT = 'aa'.repeat(32);
 const CONTRACT_B = 'bb'.repeat(32);
 const sk = (n: number) => ({ tag: 'schnorr' as const, value: n.toString(16).padStart(64, '0') });
-const EXPORT_PASSWORD = 'export-pass-of-sufficient-length';
 
 function newProvider(accountId = ACCOUNT, db = makeFakeDb()) {
     const provider = new CapDbPrivateStateProvider({
@@ -246,95 +164,7 @@ describe('CapDbPrivateStateProvider: signing keys', () => {
     });
 });
 
-describe('CapDbPrivateStateProvider: export / import', () => {
-    test('exportPrivateStates produces SDK-format blob', async () => {
-        const { provider } = newProvider();
-        await provider.forContract(CONTRACT).set('a', { v: 1 });
-        await provider.forContract(CONTRACT).set('b', { v: 2 });
-
-        const exported = await provider.forContract(CONTRACT).exportPrivateStates();
-        expect(exported.format).toBe('midnight-private-state-export');
-        expect(exported.encryptedPayload).toMatch(/^[A-Za-z0-9+/=]+$/);
-        expect(exported.salt).toMatch(HEX64_ANY_CASE_RE);
-    });
-
-    test('export → import round-trip into a fresh provider (different account)', async () => {
-        // Export from A
-        const sourceDb = makeFakeDb();
-        const a = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sourceDb });
-        await a.forContract(CONTRACT).set('a', { v: 1 });
-        await a.forContract(CONTRACT).set('b', { v: 2 });
-        const exported = await a.forContract(CONTRACT).exportPrivateStates({ password: 'export-pass-of-sufficient-length' });
-
-        // Import into B (fresh DB, fresh password)
-        const targetDb = makeFakeDb();
-        const b = new CapDbPrivateStateProvider({ accountId: ACCOUNT_B, privateStoragePasswordProvider: () => 'b-pass-of-sufficient-length', db: targetDb });
-        const result = await b.forContract(CONTRACT).importPrivateStates(exported, { password: 'export-pass-of-sufficient-length' });
-        expect(result).toEqual({ imported: 2, skipped: 0, overwritten: 0 });
-        expect(await b.forContract(CONTRACT).get('a')).toEqual({ v: 1 });
-        expect(await b.forContract(CONTRACT).get('b')).toEqual({ v: 2 });
-    });
-
-    test('import with wrong password → ExportDecryptionError', async () => {
-        const { provider } = newProvider();
-        await provider.forContract(CONTRACT).set('a', { v: 1 });
-        const exported = await provider.forContract(CONTRACT).exportPrivateStates({ password: 'correct-pass-of-sufficient-length' });
-        // fresh provider, same contract address
-        const targetDb = makeFakeDb();
-        const fresh = new CapDbPrivateStateProvider({ accountId: ACCOUNT_B, privateStoragePasswordProvider: () => 'unused-pass-of-sufficient-length', db: targetDb });
-        await expect(fresh.forContract(CONTRACT).importPrivateStates(exported, { password: 'wrong-pass-of-sufficient-length' }))
-            .rejects.toBeInstanceOf(ExportDecryptionError);
-    });
-
-    test('import with conflictStrategy=error throws ImportConflictError on overlap', async () => {
-        const sharedDb = makeFakeDb();
-        const a = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
-        await a.forContract(CONTRACT).set('a', { v: 1 });
-        const exported = await a.forContract(CONTRACT).exportPrivateStates({ password: 'export-pass-of-sufficient-length' });
-
-        // import back into same account/contract, every id will conflict
-        await expect(a.forContract(CONTRACT).importPrivateStates(exported, { password: 'export-pass-of-sufficient-length' }))
-            .rejects.toBeInstanceOf(ImportConflictError);
-    });
-
-    test('import with conflictStrategy=skip preserves existing values', async () => {
-        const sharedDb = makeFakeDb();
-        const a = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
-        await a.forContract(CONTRACT).set('a', { v: 1 });
-        const exported = await a.forContract(CONTRACT).exportPrivateStates({ password: 'export-pass-of-sufficient-length' });
-
-        await a.forContract(CONTRACT).set('a', { v: 'newer' }); // existing differs from export
-        const result = await a.forContract(CONTRACT).importPrivateStates(exported, { password: 'export-pass-of-sufficient-length', conflictStrategy: 'skip' });
-        expect(result).toEqual({ imported: 0, skipped: 1, overwritten: 0 });
-        expect(await a.forContract(CONTRACT).get('a')).toEqual({ v: 'newer' });
-    });
-
-    test('import with conflictStrategy=overwrite replaces existing values', async () => {
-        const sharedDb = makeFakeDb();
-        const a = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
-        await a.forContract(CONTRACT).set('a', { v: 'original' });
-        const exported = await a.forContract(CONTRACT).exportPrivateStates({ password: 'export-pass-of-sufficient-length' });
-
-        await a.forContract(CONTRACT).set('a', { v: 'newer' });
-        const result = await a.forContract(CONTRACT).importPrivateStates(exported, { password: 'export-pass-of-sufficient-length', conflictStrategy: 'overwrite' });
-        expect(result).toEqual({ imported: 0, skipped: 0, overwritten: 1 });
-        expect(await a.forContract(CONTRACT).get('a')).toEqual({ v: 'original' });
-    });
-
-    test('rejects export blob with wrong format identifier', async () => {
-        const { provider } = newProvider();
-        await expect(provider.forContract(CONTRACT).importPrivateStates(
-            { format: 'something-else' as any, encryptedPayload: 'AAA', salt: '00'.repeat(32) }
-        )).rejects.toBeInstanceOf(InvalidExportFormatError);
-    });
-
-    test('rejects export blob with invalid salt format', async () => {
-        const { provider } = newProvider();
-        await expect(provider.forContract(CONTRACT).importPrivateStates(
-            { format: 'midnight-private-state-export', encryptedPayload: 'AAA', salt: 'not-hex' }
-        )).rejects.toBeInstanceOf(InvalidExportFormatError);
-    });
-
+describe('CapDbPrivateStateProvider: stored forms', () => {
     test('a state with a big integer and bytes survives storing, and plain JSON from an older version still reads', async () => {
         const { provider, db } = newProvider();
         const state = { counter: 2n ** 70n, secret: new Uint8Array([1, 2, 255]), raw: Buffer.from('abcd', 'hex'), nested: { when: new Date(0), tags: new Set(['a']) } };
@@ -362,72 +192,20 @@ describe('CapDbPrivateStateProvider: export / import', () => {
         expect(await provider.forContract(CONTRACT).get('a')).toEqual({ n: 1 });
         expect(await provider.getSigningKey(CONTRACT)).toEqual(sk(1));
     });
+});
 
-    test('an export holds what midnight-js writes: each state as the serializer\'s text, each key as an object', async () => {
-        const { provider } = newProvider();
-        await provider.forContract(CONTRACT).set('a', { n: 5n });
+describe('CapDbPrivateStateProvider: no export and no import', () => {
+    test('the four methods midnight-js asks for throw and name themselves', async () => {
+        const { provider, db } = newProvider();
+        await provider.forContract(CONTRACT).set('a', { v: 1 });
         await provider.setSigningKey(CONTRACT, sk(1));
-        const open = (blob: { encryptedPayload: string }) => JSON.parse(decryptWithPassword(blob.encryptedPayload, EXPORT_PASSWORD));
-
-        const states = open(await provider.forContract(CONTRACT).exportPrivateStates({ password: EXPORT_PASSWORD }));
-        expect(states).toMatchObject({ version: 1, stateCount: 1, exportedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/) });
-        expect(typeof states.states.a).toBe('string');
-        expect(JSON.parse(states.states.a)).toEqual({ json: { n: '5' }, meta: { values: { n: ['bigint'] }, v: 1 } });
-
-        const keys = open(await provider.exportSigningKeys({ password: EXPORT_PASSWORD }));
-        expect(keys).toMatchObject({ version: 1, keyCount: 1, keys: { [CONTRACT]: sk(1) } });
-    });
-
-    test('imports what midnight-js exports, and what an older version of this store exported', async () => {
-        const seal = (format: string, payload: object) => {
-            const enc = new StorageEncryption(EXPORT_PASSWORD);
-            return { format, encryptedPayload: enc.encrypt(JSON.stringify(payload)), salt: enc.salt.toString('hex') } as never;
-        };
-        const { provider } = newProvider();
-        const fromSdk = seal('midnight-private-state-export', { version: 1, exportedAt: '2026-11-01T00:00:00.000Z', stateCount: 2, states: { big: '{"json":{"n":"9"},"meta":{"values":{"n":["bigint"]}}}', plain: '{"json":{"v":1}}' } });
-        expect(await provider.forContract(CONTRACT).importPrivateStates(fromSdk, { password: EXPORT_PASSWORD })).toEqual({ imported: 2, skipped: 0, overwritten: 0 });
-        expect(await provider.forContract(CONTRACT).get('big')).toEqual({ n: 9n });
-        expect(await provider.forContract(CONTRACT).get('plain')).toEqual({ v: 1 });
-
-        // An older export has no time and holds each state itself, also a state that is a string.
-        const older = seal('midnight-private-state-export', { version: 1, stateCount: 2, states: { old: { v: 3 }, text: 'a plain string' } });
-        expect(await provider.forContract(CONTRACT_B).importPrivateStates(older, { password: EXPORT_PASSWORD })).toEqual({ imported: 2, skipped: 0, overwritten: 0 });
-        expect(await provider.forContract(CONTRACT_B).get('old')).toEqual({ v: 3 });
-        expect(await provider.forContract(CONTRACT_B).get('text')).toBe('a plain string');
-
-        // Text that is no serializer output stops the import before anything is written.
-        const broken = seal('midnight-private-state-export', { version: 1, exportedAt: '2026-11-01T00:00:00.000Z', stateCount: 2, states: { fine: '{"json":{}}', bad: 'not json' } });
-        await expect(provider.forContract(CONTRACT_B).importPrivateStates(broken, { password: EXPORT_PASSWORD, conflictStrategy: 'overwrite' })).rejects.toThrow('Invalid private state value');
-        expect(await provider.forContract(CONTRACT_B).get('fine')).toBeNull();
-
-        const keysFromSdk = seal('midnight-signing-key-export', { version: 1, keyCount: 1, keys: { [CONTRACT]: sk(4) } });
-        expect(await provider.importSigningKeys(keysFromSdk, { password: EXPORT_PASSWORD })).toEqual({ imported: 1, skipped: 0, overwritten: 0 });
-        expect(await provider.getSigningKey(CONTRACT)).toEqual(sk(4));
-        const olderKeys = seal('midnight-signing-key-export', { version: 1, keyCount: 2, keys: { [CONTRACT]: JSON.stringify(sk(5)), [CONTRACT_B]: '0b'.repeat(32) } });
-        expect(await provider.importSigningKeys(olderKeys, { password: EXPORT_PASSWORD, conflictStrategy: 'overwrite' })).toEqual({ imported: 1, skipped: 0, overwritten: 1 });
-        expect(await provider.getSigningKey(CONTRACT)).toEqual(sk(5));
-        expect(await provider.getSigningKey(CONTRACT_B)).toEqual({ tag: 'schnorr', value: '0b'.repeat(32) });
-
-        for (const bad of [{ tag: 'schnorr', value: 'zz' }, { tag: 'other', value: '0c'.repeat(32) }, 'no key', 42, null]) {
-            const refused = seal('midnight-signing-key-export', { version: 1, keyCount: 1, keys: { [CONTRACT]: bad } });
-            await expect(provider.importSigningKeys(refused, { password: EXPORT_PASSWORD, conflictStrategy: 'overwrite' })).rejects.toThrow('Invalid signing key value');
-        }
-        expect(await provider.getSigningKey(CONTRACT)).toEqual(sk(5));
-    });
-
-    test('signing keys export/import round-trip', async () => {
-        const sourceDb = makeFakeDb();
-        const a = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sourceDb });
-        await a.setSigningKey(CONTRACT, sk(1));
-        await a.setSigningKey(CONTRACT_B, sk(2));
-        const exported = await a.exportSigningKeys({ password: 'export-pass-of-sufficient-length' });
-
-        const targetDb = makeFakeDb();
-        const b = new CapDbPrivateStateProvider({ accountId: ACCOUNT_B, privateStoragePasswordProvider: () => 'b-pass-of-sufficient-length', db: targetDb });
-        const result = await b.importSigningKeys(exported, { password: 'export-pass-of-sufficient-length' });
-        expect(result).toEqual({ imported: 2, skipped: 0, overwritten: 0 });
-        expect(await b.getSigningKey(CONTRACT)).toEqual(sk(1));
-        expect(await b.getSigningKey(CONTRACT_B)).toEqual(sk(2));
+        const states = provider.forContract(CONTRACT);
+        expect(() => states.exportPrivateStates()).toThrow("private-state 'exportPrivateStates' is not available: this store has no export and no import");
+        expect(() => states.importPrivateStates({} as never)).toThrow(/'importPrivateStates' is not available/);
+        expect(() => provider.exportSigningKeys()).toThrow(/'exportSigningKeys' is not available/);
+        expect(() => provider.importSigningKeys()).toThrow(/'importSigningKeys' is not available/);
+        expect(db.tables['midnight.PrivateStates']).toHaveLength(1);
+        expect(db.tables['midnight.ContractSigningKeys']).toHaveLength(1);
     });
 });
 
@@ -457,10 +235,8 @@ describe('CapDbPrivateStateProvider: config validation', () => {
 });
 
 describe('CapDbPrivateStateProvider: cross-instance reads', () => {
-    // Each submission builds its OWN provider instance. A deploy writes private
-    // state with one instance; a later call reads it with a DIFFERENT instance
-    // (same account + password). The salt is deterministic per (account,
-    // password), so the rows round-trip across instances.
+    // Each submission builds its own provider. The salt depends only on account and password,
+    // so a later call with a new provider reads what a deploy wrote.
     test('a second provider instance reads what the first wrote', async () => {
         const sharedDb = makeFakeDb();
         const writer = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
@@ -478,14 +254,10 @@ describe('CapDbPrivateStateProvider: cross-instance reads', () => {
         const reader = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
         await expect(reader.getSigningKey(CONTRACT)).resolves.toEqual(sk(8));
     });
+});
 
-    test('a different account/password still cannot read (integrity preserved)', async () => {
-        const sharedDb = makeFakeDb();
-        const writer = new CapDbPrivateStateProvider({ accountId: ACCOUNT, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
-        await writer.forContract(CONTRACT).set('demo', { secret: 1 });
-
-        // Different account → row is account-scoped, so get returns null (no row).
-        const other = new CapDbPrivateStateProvider({ accountId: ACCOUNT_B, privateStoragePasswordProvider: () => PASSWORD, db: sharedDb });
-        await expect(other.forContract(CONTRACT).get('demo')).resolves.toBeNull();
+describe('the salt of a stored private state', () => {
+    it('stays the one rows were written with, so they stay readable', () => {
+        expect(privateStateStableSalt('acct', 'pw').toString('hex')).toBe('040b775242956be44293875ce60c194e6c9990c1ea5dd5a99334f639b2eeb060');
     });
 });

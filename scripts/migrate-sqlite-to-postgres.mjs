@@ -1,19 +1,13 @@
 #!/usr/bin/env node
 // Copies a NIGHTGATE SQLite database into a deployed, empty PostgreSQL. Stop every writer first; a row-count mismatch exits 1.
 // Run: node scripts/migrate-sqlite-to-postgres.mjs --from /data/nightgate.db --to postgres://user:pw@host:5432/db [--dry-run] [--force] [--ignore-unknown] [--batch 500]
-// SPDX-License-Identifier: Apache-2.0
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { arg } from './lib/operator-tool.mjs';
 
 const require = createRequire(import.meta.url);
 
-
-function arg(name, fallback) {
-    const i = process.argv.indexOf(name);
-    if (i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) return process.argv[i + 1];
-    return fallback;
-}
 const FROM = path.resolve(arg('--from', process.env.NIGHTGATE_DB_PATH || '/data/nightgate.db'));
 const TO = arg('--to', process.env.NIGHTGATE_DB_URL || '');
 const DRY = process.argv.includes('--dry-run');
@@ -24,11 +18,9 @@ if (!fs.existsSync(FROM)) { console.error(`source SQLite file not found: ${FROM}
 if (!TO || !/^postgres(ql)?:\/\//i.test(TO)) { console.error('a postgres:// target is required (--to or NIGHTGATE_DB_URL)'); process.exit(2); }
 
 const cds = require('@sap/cds');
-const { postgresCredentials, postgresKind } = await import(new URL('../docker/cds-config.mjs', import.meta.url).href);
-// Under NODE_ENV=production CAP does not load the devDependency plugin that
-// registers the `postgres` kind; inject its definition like the image does.
-cds.env.requires.kinds = { ...(cds.env.requires.kinds ?? {}), postgres: postgresKind() };
-cds.env.requires.db = { kind: 'postgres', credentials: postgresCredentials(TO) };
+const { redactUrlCredentials } = require('../srv/utils/redact-url.js');
+const { bindDatabase } = await import(new URL('../docker/cds-config.mjs', import.meta.url).href);
+bindDatabase(cds, { env: { NIGHTGATE_DB_URL: TO } });
 
 const Database = require('better-sqlite3');
 const src = new Database(FROM, { readonly: true });
@@ -62,17 +54,34 @@ const unknown = [...srcTables]
     .filter(t => !modelTables.has(t) && !t.startsWith('sqlite_'))
     .map(t => ({ table: t, rows: Number(src.prepare(`select count(*) n from "${t}"`).get().n) }));
 const IGNORE_UNKNOWN = process.argv.includes('--ignore-unknown');
+const { convertRow, columnsLeftBehind } = await import(new URL('./migrate-values.mjs', import.meta.url).href);
+const leftBehind = plan.filter(p => p.source).flatMap(p => columnsLeftBehind(src, p.table, p.def).map(c => ({ ...c, table: p.table })));
 
 console.log(`source ${FROM}`);
-console.log(`target ${TO.replace(/:\/\/([^:/@]*)(:[^@]*)?@/, '://$1:***@')}`);
+console.log(`target ${redactUrlCredentials(TO)}`);
 for (const p of plan) console.log(`  ${p.table.padEnd(40)} source=${p.source ?? '-'} target=${p.target ?? '-'}${p.note ? ' ' + p.note : ''}`);
 for (const u of unknown) console.log(`  ${u.table.padEnd(40)} source=${u.rows} NOT IN MODEL (not migrated${u.rows > 0 ? ', see --ignore-unknown' : ''})`);
+for (const c of leftBehind) console.log(`  ${`${c.table}.${c.column}`.padEnd(40)} source=${c.rows} NOT IN MODEL (not migrated, see --ignore-unknown)`);
 const unknownWithRows = unknown.filter(u => u.rows > 0);
 if (unknownWithRows.length && !IGNORE_UNKNOWN) {
     console.error(`source holds rows in table(s) the loaded model does not define: ${unknownWithRows.map(u => u.table).join(', ')}. Run from the CAP project whose model owns them, or pass --ignore-unknown to leave them behind.`);
     process.exit(1);
 }
-if (DRY) { console.log('dry run, nothing written'); process.exit(0); }
+if (leftBehind.length && !IGNORE_UNKNOWN) {
+    console.error(`source holds values in column(s) the loaded model does not define: ${leftBehind.map(c => `${c.table}.${c.column}`).join(', ')}. Bring the source to the schema of this version first, or pass --ignore-unknown to leave them behind.`);
+    process.exit(1);
+}
+// The target refuses such rows on a NOT NULL, and this version would not start on them.
+const { describeOldStoredFormats, findOldStoredFormats } = require('../srv/utils/old-stored-formats.js');
+let old;
+try {
+    old = await findOldStoredFormats({ run: async (sql) => src.prepare(sql).all() }, 'sqlite');
+} catch (err) {
+    console.error(`could not read the source in the formats of this version (${err.message}). Bring it to the schema of this version with scripts/apply-schema-delta.mjs first.`);
+    process.exit(1);
+}
+if (old.length > 0) { console.error(describeOldStoredFormats(old)); process.exit(1); }
+if (DRY) { console.log('dry run, no rows copied'); process.exit(0); }
 
 // The SyncState singleton is written by every server boot (network binding),
 // so a target that has only run once holds one row: it is REPLACED by the
@@ -90,8 +99,6 @@ for (const p of plan) {
         p.target = 0;
     }
 }
-
-const { convertRow } = await import(new URL('./migrate-values.mjs', import.meta.url).href);
 
 let failed = false;
 for (const p of plan) {

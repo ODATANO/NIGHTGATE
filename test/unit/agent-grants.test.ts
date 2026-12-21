@@ -1,15 +1,4 @@
-/**
- * Unit tests for srv/sessions/agent-grants.ts:
- *   - createAgentGrant validation ladder (429/401/400/404) + token shape
- *     (returned once, only the SHA-256 stored)
- *   - revokeAgentGrant owner scoping
- *   - enforceAgentGrant ladder: no-op without header, 401 unknown token,
- *     410 expired, 403 non-allowlisted / session mismatch / sponsor
- *     mismatch, principal override + session/sponsor injection, and the
- *     daily budget (window reset, bounded increment, 429 exhausted).
- *
- * Same stub-service scaffold as wallet-sessions-guards.test.ts.
- */
+/** srv/sessions/agent-grants.ts: creating, updating and revoking grants, the grant hook on token requests, budgets and value limits. */
 
 const mockDbRun = vi.hoisted(() => (vi.fn()));
 const selectOneWhereSpy = vi.hoisted(() => (vi.fn()));
@@ -60,10 +49,7 @@ vi.mock('../../srv/submission/fee-sponsor', () => {
             this.name = 'FeeSponsorError';
         }
     }
-    // real env-reading behavior for the pool sentinel tests
-    const getConfiguredFeeSponsorSessions = () =>
-        String(process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS ?? '').split(',').map(s => s.trim()).filter(Boolean);
-    return { resolveFeeSponsor: mockResolveFeeSponsor, FeeSponsorError, getConfiguredFeeSponsorSessions };
+    return { resolveFeeSponsor: mockResolveFeeSponsor, FeeSponsorError };
 });
 vi.mock('../../srv/utils/nightgate-config', () => ({
     getNightgateConfig: () => ({}),
@@ -83,35 +69,22 @@ import { currentGrantPolicy,
     recordDeployedContracts,
     reserveDeployBudget,
     reserveMaintenanceBudget,
-    releaseDeployBudget,
     recordMintedTokenTypes,
     consumeValueBudget,
     AGENT_ALLOWLISTABLE_ACTIONS
 } from '../../srv/sessions/agent-grants';
+import { deployRefund, maintenanceRefund } from '../../srv/sessions/deploy-refund';
 
 import { __resetSponsorPolicyForTests, effectiveSponsorPolicy } from '../../srv/submission/sponsor-policy';
+import { PLATFORM_POOL_SENTINEL } from '../../srv/submission/sponsor-pool';
+import { fakeRequest, fakeService, type FakeHandler, type FakeRequestOptions } from '../fixtures/fake-request';
 
 const SPONSOR_POLICY_ENV = ['NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', 'NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', 'NIGHTGATE_SPONSOR_POLICY_FILE'];
 const TEST_USER_ID = 'operator-1';
-let __ipCounter = 0;
-function nextIp(): string {
-    __ipCounter += 1;
-    return `172.17.${(__ipCounter >> 8) & 0xff}.${__ipCounter & 0xff}`;
-}
 
-function makeReq(
-    data: Record<string, unknown>,
-    opts: { user?: any; event?: string; headers?: Record<string, string>; ip?: string } = {}
-) {
-    const req: any = {
-        data,
-        event: opts.event ?? 'createAgentGrant',
-        user: 'user' in opts ? opts.user : { id: TEST_USER_ID },
-        reject: vi.fn((code: number, message: string) => ({ __rejected: true, code, message })),
-        _: { req: { headers: opts.headers ?? {} } }
-    };
-    req.http = { req: { ip: opts.ip ?? nextIp() } };
-    return req;
+/** A grant action request of the test user. */
+function makeReq(data: Record<string, unknown>, opts: FakeRequestOptions = {}) {
+    return fakeRequest(data, { user: { id: TEST_USER_ID }, event: 'createAgentGrant', ...opts });
 }
 
 function activeSessionRow(overrides: Record<string, any> = {}) {
@@ -140,19 +113,21 @@ function grantRow(overrides: Record<string, any> = {}) {
     };
 }
 
-const TODAY = new Date().toISOString().slice(0, 10);
-const THIS_HOUR = new Date().toISOString().slice(0, 13);
+// The budget windows are the UTC day and hour of now. The clock stands still, so no test crosses into the next window.
+const TODAY = '2026-06-15';
+const THIS_HOUR = '2026-06-15T10';
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-15T10:30:00Z') }); });
+afterEach(() => { vi.useRealTimers(); });
 
-describe('agent grants', () => {
-    const handlers: Record<string, Function> = {};
-    const srv = {
-        on(event: string, h: Function) { handlers[event] = h; }
-    } as any;
-    const db = { run: mockDbRun };
+const db = { run: mockDbRun };
 
+/** The registered grant handlers. Before each test of the calling describe, every mock, limiter and policy is reset. */
+function freshGrantHandlers(): Record<string, FakeHandler> {
+    const srv = fakeService();
+    const { handlers } = srv;
     beforeEach(() => {
         __resetRateLimitersForTests();
-        for (const k of SPONSOR_POLICY_ENV) delete process.env[k];
+        for (const k of SPONSOR_POLICY_ENV) vi.stubEnv(k, undefined);
         __resetSponsorPolicyForTests();
         vi.clearAllMocks();
         mockDbRun.mockResolvedValue(null);
@@ -163,6 +138,11 @@ describe('agent grants', () => {
         Object.keys(handlers).forEach(k => delete handlers[k]);
         registerAgentGrantHandlers(srv, db);
     });
+    return handlers;
+}
+
+describe('agent grants', () => {
+    const handlers = freshGrantHandlers();
 
     // ------------------------------------------------------------------
     // createAgentGrant
@@ -288,10 +268,6 @@ describe('agent grants', () => {
         });
     });
 
-    // ------------------------------------------------------------------
-    // revokeAgentGrant
-    // ------------------------------------------------------------------
-
     describe('createAgentGrants', () => {
         const VALID = { count: 3, sessionId: 'sess-1', allowedActions: ['postSwapOffer', 'retireSwapOffer'] };
 
@@ -345,6 +321,16 @@ describe('agent grants', () => {
             }
         });
 
+        it('a generated name keeps its number at the longest stem and the most grants', async () => {
+            mockDbRun.mockResolvedValueOnce(activeSessionRow());
+            mockDbRun.mockResolvedValueOnce(50);
+            const result = await handlers.createAgentGrants(makeReq({ ...VALID, count: 50, label: 's'.repeat(97) }));
+            const labels: string[] = result.grants.map((g: any) => g.label);
+            expect(new Set(labels).size).toBe(50);
+            expect(labels.at(-1)).toBe('s'.repeat(97) + '-50');
+            for (const l of labels) expect(l.length).toBeLessThanOrEqual(100);
+        });
+
         it('takes explicit labels and counts as one grant-admin call', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             mockDbRun.mockResolvedValueOnce(2);
@@ -363,13 +349,21 @@ describe('agent grants', () => {
 
     describe('revokeAgentGrant', () => {
         it('rejects 404 for a foreign or unknown grant', async () => {
-            mockDbRun.mockResolvedValueOnce(0);
+            mockDbRun.mockResolvedValueOnce(0).mockResolvedValueOnce(null);
             const req = makeReq({ grantId: 'grant-1' });
             await handlers.revokeAgentGrant(req);
             expect(req.reject).toHaveBeenCalledWith(404, expect.stringContaining('not found'));
             expect(updateWhereSpy).toHaveBeenCalledWith(
                 expect.objectContaining({ ID: 'grant-1', userId: TEST_USER_ID, isActive: true })
             );
+            expect(selectOneWhereSpy).toHaveBeenCalledWith({ ID: 'grant-1', userId: TEST_USER_ID });
+        });
+
+        it('a repeated revoke of an own grant answers like the first', async () => {
+            mockDbRun.mockResolvedValueOnce(0).mockResolvedValueOnce({ ID: 'grant-1', userId: TEST_USER_ID, isActive: false });
+            const req = makeReq({ grantId: 'grant-1' });
+            expect(await handlers.revokeAgentGrant(req)).toEqual({ revoked: true });
+            expect(req.reject).not.toHaveBeenCalled();
         });
 
         it('deactivates the grant and reports revoked', async () => {
@@ -382,14 +376,6 @@ describe('agent grants', () => {
             );
         });
     });
-
-    // ------------------------------------------------------------------
-    // enforceAgentGrant
-    // ------------------------------------------------------------------
-
-    // ------------------------------------------------------------------
-    // policy follows the grant
-    // ------------------------------------------------------------------
 
     describe('updateAgentGrant', () => {
         function existing(overrides: Record<string, any> = {}) {
@@ -413,11 +399,36 @@ describe('agent grants', () => {
             expect(result).toEqual({ grantId: 'grant-1', updated: ['maxJobsPerDay', 'validUntil'] });
         });
 
-        it('refuses the immutable bindings with 400 before reading anything', async () => {
-            const req = makeReq({ grantId: 'grant-1', sessionId: 'other' }, { event: 'updateAgentGrant' });
-            await handlers.updateAgentGrant(req);
-            expect(req.reject).toHaveBeenCalledWith(400, expect.stringContaining('sessionId'));
-            expect(mockDbRun).not.toHaveBeenCalled();
+        it('a grant on the platform pool keeps to the actions the pool pays for', async () => {
+            const pooled = () => existing({ sponsorSessionId: PLATFORM_POOL_SENTINEL, allowedActions: JSON.stringify(['sponsorFinalized']) });
+            mockDbRun.mockResolvedValueOnce(pooled());
+            const acting = makeReq({ grantId: 'grant-1', allowedActions: ['sponsorFinalized', 'anchorDocument'] }, { event: 'updateAgentGrant' });
+            await handlers.updateAgentGrant(acting);
+            expect(acting.reject).toHaveBeenCalledWith(400, expect.stringMatching(/platform-pool grant.*cannot use the pool: anchorDocument$/));
+            expect(updateSetSpy).not.toHaveBeenCalled();
+
+            mockDbRun.mockResolvedValueOnce(pooled());
+            mockDbRun.mockResolvedValueOnce(1);
+            const paying = makeReq({ grantId: 'grant-1', allowedActions: ['sponsorFinalized', 'postSwapOffer'] }, { event: 'updateAgentGrant' });
+            await handlers.updateAgentGrant(paying);
+            expect(paying.reject).not.toHaveBeenCalled();
+            expect(updateSetSpy.mock.calls[0][0]).toMatchObject({ allowedActions: JSON.stringify(['sponsorFinalized', 'postSwapOffer']) });
+        });
+
+        it('a grant bound to a fee sponsor wallet gets no action that acts as that wallet', async () => {
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sess-1');
+            mockDbRun.mockResolvedValueOnce(existing({ allowedActions: JSON.stringify(['sponsorUnbound']) }));
+            const acting = makeReq({ grantId: 'grant-1', allowedActions: ['sponsorUnbound', 'mintFactoryToken'] }, { event: 'updateAgentGrant' });
+            await handlers.updateAgentGrant(acting);
+            expect(acting.reject).toHaveBeenCalledWith(400, 'sessionId is a fee sponsor wallet, which only pays fees; a grant bound to it cannot allow: mintFactoryToken');
+            expect(updateSetSpy).not.toHaveBeenCalled();
+
+            // An edit that leaves the actions alone is not checked again.
+            mockDbRun.mockResolvedValueOnce(existing({ allowedActions: JSON.stringify(['sponsorUnbound']) }));
+            mockDbRun.mockResolvedValueOnce(1);
+            const budget = makeReq({ grantId: 'grant-1', maxJobsPerDay: 9 }, { event: 'updateAgentGrant' });
+            await handlers.updateAgentGrant(budget);
+            expect(budget.reject).not.toHaveBeenCalled();
         });
 
         it('a foreign or unknown grant is 404, a revoked one 409 GRANT_REVOKED', async () => {
@@ -479,8 +490,8 @@ describe('agent grants', () => {
         });
 
         it('shares the grant-admin rate limit: the 11th administration call of one principal is 429', async () => {
-            for (let i = 0; i < 10; i++) await call({ grantId: 'grant-1', maxJobsPerDay: 1 }, { ip: '10.9.9.9' });
-            const req = makeReq({ grantId: 'grant-1' }, { event: 'rotateAgentGrantToken', ip: '10.9.9.9' });
+            for (let i = 0; i < 10; i++) await call({ grantId: 'grant-1', maxJobsPerDay: 1 });
+            const req = makeReq({ grantId: 'grant-1' }, { event: 'rotateAgentGrantToken' });
             await handlers.rotateAgentGrantToken(req);
             expect(req.reject).toHaveBeenCalledWith(429, expect.stringContaining('Rate limited'));
         });
@@ -500,11 +511,16 @@ describe('agent grants', () => {
             expect(Object.keys(updateSetSpy.mock.calls[0][0])).toEqual(['tokenHash']);
         });
 
-        it('a foreign, unknown or revoked grant is 404', async () => {
-            mockDbRun.mockResolvedValueOnce(0);
-            const req = makeReq({ grantId: 'grant-9' }, { event: 'rotateAgentGrantToken' });
-            await handlers.rotateAgentGrantToken(req);
-            expect(req.reject).toHaveBeenCalledWith(404, expect.stringContaining('Grant'));
+        it('a foreign or unknown grant is 404, a revoked one 409 GRANT_REVOKED', async () => {
+            mockDbRun.mockResolvedValueOnce(0).mockResolvedValueOnce(null);
+            const missing = makeReq({ grantId: 'grant-9' }, { event: 'rotateAgentGrantToken' });
+            await handlers.rotateAgentGrantToken(missing);
+            expect(missing.reject).toHaveBeenCalledWith(404, expect.stringContaining('Grant'));
+
+            mockDbRun.mockResolvedValueOnce(0).mockResolvedValueOnce({ ID: 'grant-1', userId: TEST_USER_ID, isActive: false });
+            const revoked = makeReq({ grantId: 'grant-1' }, { event: 'rotateAgentGrantToken' });
+            await handlers.rotateAgentGrantToken(revoked);
+            expect(revoked.reject).toHaveBeenCalledWith(expect.objectContaining({ status: 409, code: 'GRANT_REVOKED' }));
         });
     });
 
@@ -527,7 +543,8 @@ describe('agent grants', () => {
             const result = await handlers.getGrantUsage(req);
             expect(req.reject).not.toHaveBeenCalled();
             expect(result).toMatchObject({
-                grantId: 'grant-1', landed: 2, failed: 2, deploysUsed: 1, maxDeploys: 2, jobsUsedToday: 4, maxJobsPerDay: 10, dustPaid: null,
+                grantId: 'grant-1', landed: 2, failed: 2, deploysUsed: 1, maxDeploys: 2, dustPaid: null,
+                limits: { jobsPerDay: { max: 10, used: 4 } },
                 jobs: [
                     { kind: 'anchorDocument', status: 'failed', count: 1 },
                     { kind: 'anchorDocument', status: 'succeeded', count: 2 },
@@ -543,25 +560,21 @@ describe('agent grants', () => {
         });
 
         it('counts in the rate class read', async () => {
-            process.env.NIGHTGATE_READ_RATE_LIMIT = '1';
-            try {
-                mockDbRun.mockResolvedValueOnce(grantRow({})).mockResolvedValueOnce([]);
-                const first = makeReq({ grantId: 'grant-1' }, { event: 'getGrantUsage' });
-                await handlers.getGrantUsage(first);
-                expect(first.reject).not.toHaveBeenCalled();
-                const second = makeReq({ grantId: 'grant-1' }, { event: 'getGrantUsage' });
-                await handlers.getGrantUsage(second);
-                expect(second.reject).toHaveBeenCalledWith(429, expect.stringMatching(/read: 1 per minute/));
-            } finally {
-                delete process.env.NIGHTGATE_READ_RATE_LIMIT;
-            }
+            vi.stubEnv('NIGHTGATE_READ_RATE_LIMIT', '1');
+            mockDbRun.mockResolvedValueOnce(grantRow({})).mockResolvedValueOnce([]);
+            const first = makeReq({ grantId: 'grant-1' }, { event: 'getGrantUsage' });
+            await handlers.getGrantUsage(first);
+            expect(first.reject).not.toHaveBeenCalled();
+            const second = makeReq({ grantId: 'grant-1' }, { event: 'getGrantUsage' });
+            await handlers.getGrantUsage(second);
+            expect(second.reject).toHaveBeenCalledWith(429, expect.stringMatching(/read: 1 per minute/));
         });
 
         it("today's budget counts only inside the current window", async () => {
             mockDbRun.mockResolvedValueOnce(grantRow({ maxJobsPerDay: 10, jobsUsedToday: 4, budgetWindow: '2020-01-01' }));
             mockDbRun.mockResolvedValueOnce([]);
             const result = await handlers.getGrantUsage(makeReq({ grantId: 'grant-1' }, { event: 'getGrantUsage' }));
-            expect(result.jobsUsedToday).toBe(0);
+            expect(result.limits.jobsPerDay).toMatchObject({ max: 10, used: 0 });
         });
 
         it('sums the indexed fees of the landed transactions when the crawler runs', async () => {
@@ -640,7 +653,7 @@ describe('agent grants', () => {
             expect(await currentGrantPolicy(db, 'grant-1')).toMatchObject({ mintedTokenTypes: [], allowSwaps: false });
         });
 
-        it('sponsorSwap is grantable, also on a platform-pool grant; a deploy right needs a transaction action', async () => {
+        it('sponsorSwap is grantable; a deploy right needs a transaction action', async () => {
             expect(AGENT_ALLOWLISTABLE_ACTIONS).toContain('sponsorSwap');
             const only = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorSwap'], allowDeploy: true });
             await handlers.createAgentGrant(only);
@@ -658,7 +671,7 @@ describe('agent grants', () => {
         });
 
         it('createAgentGrant: a token type outside the platform list is 400 naming it, nothing is written', async () => {
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = T;
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', T);
             const req = makeReq({ ...VALID, allowedTokenTypes: [T, OTHER] });
             await handlers.createAgentGrant(req);
             expect(req.reject).toHaveBeenCalledWith(400, expect.stringContaining(`allowedTokenTypes ${OTHER} is not in the platform's`));
@@ -667,7 +680,7 @@ describe('agent grants', () => {
         });
 
         it('createAgentGrant: contracts that share nothing with the platform list are 400', async () => {
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'A,B';
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'A,B');
             const req = makeReq({ ...VALID, allowedContracts: ['C'] });
             await handlers.createAgentGrant(req);
             expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(/allowedContracts \(C\) share nothing/));
@@ -675,7 +688,7 @@ describe('agent grants', () => {
         });
 
         it('updateAgentGrant: a token type outside the platform list is 400, the grant stays as it is', async () => {
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = T;
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', T);
             mockDbRun.mockResolvedValueOnce(existing());
             const req = makeReq({ grantId: 'grant-1', allowedTokenTypes: [OTHER] }, { event: 'updateAgentGrant' });
             await handlers.updateAgentGrant(req);
@@ -684,7 +697,7 @@ describe('agent grants', () => {
         });
 
         it('updateAgentGrant: an untouched list of the existing grant is checked too', async () => {
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS = 'attest';
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', 'attest');
             mockDbRun.mockResolvedValueOnce(existing({ allowedCircuits: JSON.stringify(['mint']) }));
             const req = makeReq({ grantId: 'grant-1', maxJobsPerDay: 9 }, { event: 'updateAgentGrant' });
             await handlers.updateAgentGrant(req);
@@ -693,7 +706,7 @@ describe('agent grants', () => {
         });
 
         it('a grant without lists is written whatever the platform policy is, even an unreadable one', async () => {
-            process.env.NIGHTGATE_SPONSOR_POLICY_FILE = '/nonexistent/sponsor-policy.json';
+            vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', '/nonexistent/sponsor-policy.json');
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             const req = makeReq(VALID);
             await handlers.createAgentGrant(req);
@@ -702,7 +715,7 @@ describe('agent grants', () => {
         });
 
         it('an unreadable platform policy refuses a grant WITH lists as 503', async () => {
-            process.env.NIGHTGATE_SPONSOR_POLICY_FILE = '/nonexistent/sponsor-policy.json';
+            vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', '/nonexistent/sponsor-policy.json');
             const req = makeReq({ ...VALID, allowedContracts: ['C'] });
             await handlers.createAgentGrant(req);
             expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ status: 503, code: 'SPONSOR_POLICY_UNAVAILABLE' }));
@@ -727,7 +740,7 @@ describe('agent grants', () => {
 
         it('persists allowedTokenTypes (raw 64-hex, normalized) and refuses anything else', async () => {
             const T = 'ab'.repeat(32);
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = T;
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', T);
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             const req = makeReq({ ...VALID, allowedTokenTypes: ['0x' + T.toUpperCase(), T] });
             const result = await handlers.createAgentGrant(req);
@@ -802,17 +815,17 @@ describe('agent grants', () => {
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify(['sponsorUnbound']), allowDeploy: true, maxDeploys: 2, deploysUsed: 1 }));
             const open = tokenReq();
             await enforceAgentGrant(open, db);
-            expect(open.agentGrant.allowDeploy).toBe(true);
+            expect(open.agentGrant?.allowDeploy).toBe(true);
 
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify(['sponsorUnbound']), allowDeploy: true, maxDeploys: 2, deploysUsed: 2 }));
             const spent = tokenReq();
             await enforceAgentGrant(spent, db);
-            expect(spent.agentGrant.allowDeploy).toBe(false);
+            expect(spent.agentGrant?.allowDeploy).toBe(false);
 
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify(['sponsorUnbound']) }));
             const none = tokenReq();
             await enforceAgentGrant(none, db);
-            expect(none.agentGrant.allowDeploy).toBe(false);
+            expect(none.agentGrant?.allowDeploy).toBe(false);
         });
 
         it('maintenance updates are a right of their own: a sponsor action, a budget of 8 by default, 1 to 100', async () => {
@@ -841,12 +854,12 @@ describe('agent grants', () => {
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify(['sponsorUnbound']), allowMaintenance: true, maxMaintenanceUpdates: 2, maintenanceUpdatesUsed: 1 }));
             const open = tokenReq();
             await enforceAgentGrant(open, db);
-            expect(open.agentGrant.allowMaintenance).toBe(true);
+            expect(open.agentGrant?.allowMaintenance).toBe(true);
 
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify(['sponsorUnbound']), allowMaintenance: true, maxMaintenanceUpdates: 2, maintenanceUpdatesUsed: 2 }));
             const spent = tokenReq();
             await enforceAgentGrant(spent, db);
-            expect(spent.agentGrant.allowMaintenance).toBe(false);
+            expect(spent.agentGrant?.allowMaintenance).toBe(false);
         });
 
         it('reserveMaintenanceBudget takes all or nothing, and only on a grant with the right', async () => {
@@ -880,7 +893,7 @@ describe('agent grants', () => {
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify(['sponsorUnbound']), deployedContracts: JSON.stringify(['0xNEW']) }));
             const req = makeReq({}, { event: 'sponsorUnbound', user: { id: 'transport-user' }, headers: { 'x-agent-token': TOKEN } });
             await enforceAgentGrant(req, db);
-            expect(req.agentGrant.deployedContracts).toEqual(['0xNEW']);
+            expect(req.agentGrant?.deployedContracts).toEqual(['0xNEW']);
         });
 
         it('reserveDeployBudget is ONE conditional UPDATE bounded by maxDeploys (parallel callers cannot overspend)', async () => {
@@ -913,23 +926,21 @@ describe('agent grants', () => {
             expect(updateSetSpy).not.toHaveBeenCalled();
         });
 
-        it('releaseDeployBudget gives a reservation back, never below zero', async () => {
-            mockDbRun.mockResolvedValueOnce(1);
-            await releaseDeployBudget(db, 'grant-1', 1);
-            expect(updateSetSpy).toHaveBeenCalledWith({ deploysUsed: { '-=': 1 } });
-            expect(updateWhereSpy).toHaveBeenCalledWith({ ID: 'grant-1', deploysUsed: { '>=': 1 } });
+        it('a refund gives reserved deploys and maintenance updates back, never below zero', () => {
+            deployRefund('grant-1', 2);
+            expect(updateSetSpy).toHaveBeenCalledWith({ deploysUsed: { '-=': 2 } });
+            expect(updateWhereSpy).toHaveBeenCalledWith({ ID: 'grant-1', deploysUsed: { '>=': 2 } });
+            maintenanceRefund('grant-1', 1);
+            expect(updateSetSpy).toHaveBeenCalledWith({ maintenanceUpdatesUsed: { '-=': 1 } });
+            expect(updateWhereSpy).toHaveBeenCalledWith({ ID: 'grant-1', maintenanceUpdatesUsed: { '>=': 1 } });
         });
     });
 
     describe('enforceAgentGrant', () => {
         const TOKEN = 'ngat_' + 'a'.repeat(64);
 
-        function tokenReq(event: string, data: Record<string, unknown> = {}, token: string = TOKEN) {
-            return makeReq(data, {
-                event,
-                user: { id: 'transport-user' },
-                headers: { 'x-agent-token': token }
-            });
+        function tokenReq(event: string, data: Record<string, unknown> = {}, { token = TOKEN, ...options }: FakeRequestOptions & { token?: string } = {}) {
+            return makeReq(data, { event, user: { id: 'transport-user' }, headers: { 'x-agent-token': token }, ...options });
         }
 
         it('an unpinned grant may not choose a sponsor', async () => {
@@ -978,7 +989,7 @@ describe('agent grants', () => {
             const scoped = () => grantRow({
                 allowedActions: JSON.stringify(['anchorDocument', 'proveFieldPredicate']),
                 allowedContracts: JSON.stringify(['ABCDEF01']),
-                allowedCircuits: JSON.stringify(['attest', 'attestGuarded', 'anchorContentRoot', 'proveFieldPredicate'])
+                allowedCircuits: JSON.stringify(['attest', 'retract', 'anchorContentRoot', 'proveFieldPredicate'])
             });
             mockDbRun.mockResolvedValueOnce(scoped());
             const outside = tokenReq('anchorDocument', { sessionId: 'sess-1', contractAddress: 'ffff0000' });
@@ -992,9 +1003,9 @@ describe('agent grants', () => {
             expect(inside.user.id).toBe(TEST_USER_ID);
 
             mockDbRun.mockResolvedValueOnce(scoped());
-            const circuit = tokenReq('proveFieldPredicate', { sessionId: 'sess-1', contractAddress: 'abcdef01', circuit: 'bindPassport' });
+            const circuit = tokenReq('proveFieldPredicate', { sessionId: 'sess-1', contractAddress: 'abcdef01', circuit: 'bindDocument' });
             await enforceAgentGrant(circuit, db);
-            expect(circuit.reject).toHaveBeenCalledWith(403, expect.stringMatching(/bindPassport.*allowedCircuits/));
+            expect(circuit.reject).toHaveBeenCalledWith(403, expect.stringMatching(/bindDocument.*allowedCircuits/));
 
             mockDbRun.mockResolvedValueOnce(grantRow({ allowedContracts: null, allowedCircuits: null }));
             const open = tokenReq('anchorDocument', { sessionId: 'sess-1', contractAddress: 'ffff0000' });
@@ -1052,7 +1063,7 @@ describe('agent grants', () => {
                     .mockResolvedValueOnce(1)   // consume (increment)
                     .mockResolvedValueOnce(1);  // refund
                 const req = tokenReq('anchorDocument', { sessionId: 'sess-1' });
-                req.on = (event: string, cb: (err: unknown) => void) => { handlers[event] = cb; };
+                req.on.mockImplementation((event: string, cb: (err: unknown) => void) => { handlers[event] = cb; });
                 await enforceAgentGrant(req, db);
                 expect(req.reject).not.toHaveBeenCalled();
                 expect(handlers.failed).toBeDefined();
@@ -1112,7 +1123,7 @@ describe('agent grants', () => {
         });
 
         it('rejects 401 on a token without the expected prefix', async () => {
-            const req = tokenReq('anchorDocument', {}, 'not-a-grant-token');
+            const req = tokenReq('anchorDocument', {}, { token: 'not-a-grant-token' });
             await enforceAgentGrant(req, db);
             expect(req.reject).toHaveBeenCalledWith(401, expect.stringContaining('invalid'));
             expect(mockDbRun).not.toHaveBeenCalled();
@@ -1178,7 +1189,7 @@ describe('agent grants', () => {
             await enforceAgentGrant(poll, db);
             expect(poll.reject).not.toHaveBeenCalled();
             expect(poll.data.sessionId).toBeUndefined();
-            expect(poll.agentGrant.ID).toBe('grant-1');
+            expect(poll.agentGrant?.ID).toBe('grant-1');
 
             mockDbRun.mockResolvedValueOnce(grantRow());
             const write = tokenReq('anchorDocument', {});
@@ -1197,9 +1208,7 @@ describe('agent grants', () => {
             for (const target of ['NightgateService.GranteeIdentities', 'NightgateService.DisclosureRoles', 'NightgateService.Anything']) {
                 mockDbRun.mockResolvedValueOnce(grantRow());
                 const whereSpy = vi.fn();
-                const req = tokenReq('READ');
-                req.target = { name: target };
-                req.query = { where: whereSpy };
+                const req = tokenReq('READ', {}, { target, query: { where: whereSpy } });
                 await enforceAgentGrant(req, db);
                 expect(req.reject).toHaveBeenCalledWith(403, expect.stringMatching(new RegExp(target.split('.').pop() as string)));
                 expect(whereSpy).not.toHaveBeenCalled();
@@ -1214,9 +1223,7 @@ describe('agent grants', () => {
             ] as const) {
                 mockDbRun.mockResolvedValueOnce(grantRow());
                 const whereSpy = vi.fn();
-                const req = tokenReq('READ');
-                req.target = { name: target };
-                req.query = { where: whereSpy };
+                const req = tokenReq('READ', {}, { target, query: { where: whereSpy } });
                 await enforceAgentGrant(req, db);
                 expect(req.reject).not.toHaveBeenCalled();
                 expect(whereSpy).toHaveBeenCalledWith(expectedWhere);
@@ -1224,9 +1231,7 @@ describe('agent grants', () => {
 
             mockDbRun.mockResolvedValueOnce(grantRow());
             const openSpy = vi.fn();
-            const open = tokenReq('READ');
-            open.target = { name: 'NightgateService.Blocks' };
-            open.query = { where: openSpy };
+            const open = tokenReq('READ', {}, { target: 'NightgateService.Blocks', query: { where: openSpy } });
             await enforceAgentGrant(open, db);
             expect(open.reject).not.toHaveBeenCalled();
             expect(openSpy).not.toHaveBeenCalled();
@@ -1243,9 +1248,8 @@ describe('agent grants', () => {
         });
 
         it('a grant may pin the platform-pool sentinel; requires a configured pool', async () => {
-            const PLATFORM_POOL_SENTINEL = '00000000-0000-0000-0000-706f6f6c0000';
             // without a pool: 412 at creation (after the session-ownership check)
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
             mockDbRun.mockResolvedValueOnce({ sessionId: 'sess-1', isActive: true, expiresAt: null });
             const req = makeReq({
                 sessionId: 'sess-1', allowedActions: ['sponsorFinalized'],
@@ -1254,9 +1258,8 @@ describe('agent grants', () => {
             await handlers.createAgentGrant(req);
             expect(req.reject).toHaveBeenCalledWith(412, expect.stringMatching(/pool/));
 
-            // with a pool but EXTRA actions: 400 (only sponsorFinalized
-            // understands the sentinel; anything else would burn budget and fail)
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'pool-1,pool-2';
+            // An action that resolves its sponsor itself cannot use the pool: 400.
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'pool-1,pool-2');
             mockDbRun.mockResolvedValueOnce({ sessionId: 'sess-1', isActive: true, expiresAt: null });
             const mixed = makeReq({
                 sessionId: 'sess-1',
@@ -1266,42 +1269,37 @@ describe('agent grants', () => {
             await handlers.createAgentGrant(mixed);
             expect(mixed.reject).toHaveBeenCalledWith(400, expect.stringMatching(/anchorDocument/));
 
-            // both phase-2 sponsoring actions understand the sentinel: accepted together,
-            // and the offer board resolves no sponsor at all
+            // The sponsoring actions take their sponsor from the grant, the offer board needs none.
             mockDbRun.mockResolvedValueOnce({ sessionId: 'sess-1', isActive: true, expiresAt: null });
             const both = makeReq({
                 sessionId: 'sess-1',
-                allowedActions: ['sponsorFinalized', 'sponsorUnbound', 'postSwapOffer', 'retireSwapOffer'],
+                allowedActions: ['sponsorFinalized', 'sponsorUnbound', 'sponsorSwap', 'sponsorTransfer', 'postSwapOffer', 'retireSwapOffer'],
                 sponsorSessionId: PLATFORM_POOL_SENTINEL
             });
             await handlers.createAgentGrant(both);
             expect(both.reject).not.toHaveBeenCalled();
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
 
             // with a pool: getJobStatus may poll under ANY pool member
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'pool-1,pool-2';
-            try {
-                mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: PLATFORM_POOL_SENTINEL }));
-                const poll = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'pool-2' });
-                await enforceAgentGrant(poll, db);
-                expect(poll.reject).not.toHaveBeenCalled();
-                // NORMALIZED: pool jobs are keyed under the sentinel, a
-                // concrete member id would pass the gate and then 404
-                expect(poll.data.sessionId).toBe(PLATFORM_POOL_SENTINEL);
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'pool-1,pool-2');
+            mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: PLATFORM_POOL_SENTINEL }));
+            const poll = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'pool-2' });
+            await enforceAgentGrant(poll, db);
+            expect(poll.reject).not.toHaveBeenCalled();
+            // NORMALIZED: pool jobs are keyed under the sentinel, a
+            // concrete member id would pass the gate and then 404
+            expect(poll.data.sessionId).toBe(PLATFORM_POOL_SENTINEL);
 
-                // and the sentinel itself polls too
-                mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: PLATFORM_POOL_SENTINEL }));
-                const direct = tokenReq('getJobStatus', { jobId: 'j1', sessionId: PLATFORM_POOL_SENTINEL });
-                await enforceAgentGrant(direct, db);
-                expect(direct.reject).not.toHaveBeenCalled();
+            // and the sentinel itself polls too
+            mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: PLATFORM_POOL_SENTINEL }));
+            const direct = tokenReq('getJobStatus', { jobId: 'j1', sessionId: PLATFORM_POOL_SENTINEL });
+            await enforceAgentGrant(direct, db);
+            expect(direct.reject).not.toHaveBeenCalled();
 
-                mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: PLATFORM_POOL_SENTINEL }));
-                const foreign = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'not-in-pool' });
-                await enforceAgentGrant(foreign, db);
-                expect(foreign.reject).toHaveBeenCalledWith(403, expect.stringContaining('sessionId'));
-            } finally {
-                delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            }
+            mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: PLATFORM_POOL_SENTINEL }));
+            const foreign = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'not-in-pool' });
+            await enforceAgentGrant(foreign, db);
+            expect(foreign.reject).toHaveBeenCalledWith(403, expect.stringContaining('sessionId'));
         });
 
         it('sponsorFinalized is grantable; the compute-only reads are free', async () => {
@@ -1322,7 +1320,7 @@ describe('agent grants', () => {
             // the sponsor actions take no sponsor parameter; the handler reads the
             // grant's pin, so the agent can only spend THIS sponsor's dust
             expect(req.data.sponsorSessionId).toBeUndefined();
-            expect(req.agentGrant.sponsorSessionId).toBe('sponsor-1');
+            expect(req.agentGrant?.sponsorSessionId).toBe('sponsor-1');
 
             for (const event of ['deriveTokenType', 'prepareMembershipSet']) {
                 mockDbRun.mockResolvedValueOnce(grantRow({ allowedActions: JSON.stringify([]) }));
@@ -1361,29 +1359,25 @@ describe('agent grants', () => {
 
             // but the pool pays for every grant, so every grant polls pool jobs
             mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: null }));
-            const poolPoll = tokenReq('getJobStatus', { jobId: 'j1', sessionId: '00000000-0000-0000-0000-706f6f6c0000' });
+            const poolPoll = tokenReq('getJobStatus', { jobId: 'j1', sessionId: PLATFORM_POOL_SENTINEL });
             await enforceAgentGrant(poolPoll, db);
             expect(poolPoll.reject).not.toHaveBeenCalled();
-            expect(poolPoll.data.sessionId).toBe('00000000-0000-0000-0000-706f6f6c0000');
+            expect(poolPoll.data.sessionId).toBe(PLATFORM_POOL_SENTINEL);
 
             // a pool wallet that is ALSO the grant's pin or own session keeps its id:
             // those jobs are stored under the wallet, not under the pool id
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-1,sess-1';
-            try {
-                mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: 'sponsor-1' }));
-                const pinnedMember = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'sponsor-1' });
-                await enforceAgentGrant(pinnedMember, db);
-                expect(pinnedMember.reject).not.toHaveBeenCalled();
-                expect(pinnedMember.data.sessionId).toBe('sponsor-1');
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-1,sess-1');
+            mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: 'sponsor-1' }));
+            const pinnedMember = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'sponsor-1' });
+            await enforceAgentGrant(pinnedMember, db);
+            expect(pinnedMember.reject).not.toHaveBeenCalled();
+            expect(pinnedMember.data.sessionId).toBe('sponsor-1');
 
-                mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: null }));
-                const ownMember = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'sess-1' });
-                await enforceAgentGrant(ownMember, db);
-                expect(ownMember.reject).not.toHaveBeenCalled();
-                expect(ownMember.data.sessionId).toBe('sess-1');
-            } finally {
-                delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            }
+            mockDbRun.mockResolvedValueOnce(grantRow({ sponsorSessionId: null }));
+            const ownMember = tokenReq('getJobStatus', { jobId: 'j1', sessionId: 'sess-1' });
+            await enforceAgentGrant(ownMember, db);
+            expect(ownMember.reject).not.toHaveBeenCalled();
+            expect(ownMember.data.sessionId).toBe('sess-1');
         });
 
         it('pins the sponsor: mismatch rejects 403, absence injects it', async () => {
@@ -1469,9 +1463,8 @@ describe('agent grants', () => {
 describe('agent grant circuit scope follows the action, not the request fields', () => {
     const db = { run: mockDbRun };
     const TOKEN_R2 = 'ngat_' + 'd'.repeat(64);
-    const tokenReq = (event: string, data: Record<string, unknown>) => ({
-        event, data, headers: { 'x-agent-token': TOKEN_R2 }, reject: vi.fn(), user: { id: 'anonymous' }
-    }) as any;
+    const tokenReq = (event: string, data: Record<string, unknown>) =>
+        fakeRequest(data, { event, headers: { 'x-agent-token': TOKEN_R2 }, user: { id: 'anonymous' } });
     const attestOnly = (actions: string[]) => grantRow({
         allowedActions: JSON.stringify(actions),
         allowedContracts: JSON.stringify(['abcdef01']), allowedCircuits: JSON.stringify(['attest'])
@@ -1539,18 +1532,24 @@ describe('agent grant circuit scope follows the action, not the request fields',
         expect(grantJobScopeViolation({ ...grant, allowedActions: JSON.stringify(['anchorDocument']), allowedCircuits: null }, { kind: 'fieldPredicateProof', parentJobId: 'p', parentKind: 'proveFieldPredicate' }, child)).toMatch(/proveFieldPredicate.*no longer allowed/);
         // A child whose parent cannot be resolved is refused, never waved through.
         expect(grantJobScopeViolation({ ...proofGrant, allowedCircuits: null }, { kind: 'fieldPredicateProof', parentJobId: 'p', parentKind: null }, child)).toMatch(/parent job/);
-        // Retract jobs are admitted as retractAttestation (mode 0) or purgeExpired (mode 1).
-        const retractGrant = { allowedActions: JSON.stringify(['purgeExpired']), allowedContracts: null, allowedCircuits: null };
-        expect(grantJobScopeViolation(retractGrant, { kind: 'purgeExpired' }, { op: 'retract', mode: 1, contractAddress: 'abcdef01' })).toBeNull();
-        expect(grantJobScopeViolation(retractGrant, { kind: 'retractAttestation' }, { op: 'retract', mode: 0, contractAddress: 'abcdef01' })).toMatch(/retractAttestation/);
-
-        const registerGrant = { allowedActions: JSON.stringify(['registerDocument']), allowedContracts: null, allowedCircuits: JSON.stringify(['registerDocument']) };
-        const registerCmd = { op: 'registerDocument', contractAddress: 'abcdef01' };
-        expect(grantJobScopeViolation(registerGrant, { kind: 'registerDocument' }, registerCmd)).toBeNull();
-        expect(grantJobScopeViolation({ ...registerGrant, allowedCircuits: JSON.stringify(['attest']) }, { kind: 'registerDocument' }, registerCmd)).toMatch(/registerDocument.*allowedCircuits/);
+        // A workflow command names no circuit; its circuits are those of the action it was admitted as.
+        const workflow = { op: 'fieldPredicateWorkflow', contractAddress: 'abcdef01' };
+        const workflowGrant = { ...proofGrant, allowedCircuits: JSON.stringify(['anchorContentRoot', 'proveFieldPredicate']) };
+        expect(grantJobScopeViolation(workflowGrant, { kind: 'proveFieldPredicate' }, workflow)).toBeNull();
+        expect(grantJobScopeViolation({ ...workflowGrant, allowedCircuits: JSON.stringify(['proveFieldPredicate']) }, { kind: 'proveFieldPredicate' }, workflow)).toMatch(/anchorContentRoot.*allowedCircuits/);
+        const anchor = { op: 'anchorDocument', contractAddress: 'abcdef01' };
+        const anchorGrant = { ...grant, allowedActions: JSON.stringify(['attestAgentOutput']) };
+        expect(grantJobScopeViolation(anchorGrant, { kind: 'anchorDocument' }, anchor)).toBeNull();
+        expect(grantJobScopeViolation({ ...anchorGrant, allowedCircuits: JSON.stringify(['grantDisclosure']) }, { kind: 'anchorDocument' }, anchor)).toMatch(/attest.*allowedCircuits/);
     });
 
     it('circuitsOfRequest lists the server-side circuits of every grantable action', () => {
+        // A sponsoring action brings its circuits in the transaction, which the worker checks.
+        const sponsoring = ['sponsorFinalized', 'sponsorUnbound', 'sponsorSwap', 'sponsorTransfer'];
+        for (const action of AGENT_ALLOWLISTABLE_ACTIONS) {
+            if (sponsoring.includes(action)) expect(circuitsOfRequest(action, {}), action).toBeNull();
+            else expect(circuitsOfRequest(action, {}), action).toBeInstanceOf(Array);
+        }
         expect(circuitsOfRequest('proveClaims', {})).toEqual(expect.arrayContaining(['anchorContentRoot', 'proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison']));
         expect(circuitsOfRequest('proveDocumentDiff', {})).toEqual(expect.arrayContaining(['anchorContentRoot', 'proveDocumentComparison']));
         expect(circuitsOfRequest('revokeDisclosure', {})).toEqual(['revokeDisclosure']);
@@ -1561,25 +1560,9 @@ describe('agent grant circuit scope follows the action, not the request fields',
 });
 
 describe('agent grants: unshielded offers and value budgets', () => {
-    const handlers: Record<string, Function> = {};
-    const srv = { on(event: string, h: Function) { handlers[event] = h; } } as any;
-    const db = { run: mockDbRun };
+    const handlers = freshGrantHandlers();
     const N1 = 'ab'.repeat(32);
     const N2 = 'cd'.repeat(32);
-
-    beforeEach(() => {
-        __resetRateLimitersForTests();
-        for (const k of SPONSOR_POLICY_ENV) delete process.env[k];
-        __resetSponsorPolicyForTests();
-        vi.clearAllMocks();
-        mockDbRun.mockResolvedValue(null);
-        updateSetSpy.mockReturnValue({ where: updateWhereSpy });
-        updateWhereSpy.mockImplementation((w: any) => ({ __update: w }));
-        selectOneWhereSpy.mockImplementation((w: any) => ({ __select: w }));
-        insertEntriesSpy.mockImplementation((e: any) => ({ __insert: e }));
-        Object.keys(handlers).forEach(k => delete handlers[k]);
-        registerAgentGrantHandlers(srv, db);
-    });
 
     it('allowUnshieldedOffers needs a sponsor* action and is stored with its type list', async () => {
         const noRight = makeReq({ sessionId: 'sess-1', allowedActions: ['anchorDocument'], allowUnshieldedOffers: true });
@@ -1590,13 +1573,13 @@ describe('agent grants: unshielded offers and value budgets', () => {
         await handlers.createAgentGrant(listOnly);
         expect(listOnly.reject).toHaveBeenCalledWith(400, expect.stringMatching(/allowedUnshieldedTokenTypes needs allowUnshieldedOffers/));
 
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES = N1;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES', N1);
         mockDbRun.mockResolvedValueOnce(activeSessionRow());
         const req = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorUnbound'], allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: [`0x${N1.toUpperCase()}`] });
         const result = await handlers.createAgentGrant(req);
         expect(insertEntriesSpy).toHaveBeenCalledWith(expect.objectContaining({ allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: JSON.stringify([N1]) }));
         expect(result).toMatchObject({ allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: [N1] });
-        delete process.env.NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES', undefined);
 
         const outside = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorUnbound'], allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: [N2] });
         await handlers.createAgentGrant(outside);
@@ -1615,39 +1598,30 @@ describe('agent grants: unshielded offers and value budgets', () => {
 
     it('sponsorTransfer, burnFactoryToken and mintFactoryToken are grantable; a pool grant takes transfers but no mint', async () => {
         expect(AGENT_ALLOWLISTABLE_ACTIONS).toEqual(expect.arrayContaining(['sponsorTransfer', 'burnFactoryToken', 'mintFactoryToken']));
-        const PLATFORM_POOL_SENTINEL = '00000000-0000-0000-0000-706f6f6c0000';
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'pool-1';
-        try {
-            mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            const req = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorTransfer'], sponsorSessionId: PLATFORM_POOL_SENTINEL });
-            await handlers.createAgentGrant(req);
-            expect(req.reject).not.toHaveBeenCalled();
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'pool-1');
+        mockDbRun.mockResolvedValueOnce(activeSessionRow());
+        const req = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorTransfer'], sponsorSessionId: PLATFORM_POOL_SENTINEL });
+        await handlers.createAgentGrant(req);
+        expect(req.reject).not.toHaveBeenCalled();
 
-            // The pool pays fees and never signs for a caller, so a pool grant holds no action that signs with a platform wallet.
-            mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            const mint = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorTransfer', 'mintFactoryToken'], sponsorSessionId: PLATFORM_POOL_SENTINEL });
-            await handlers.createAgentGrant(mint);
-            expect(mint.reject).toHaveBeenCalledWith(400, expect.stringMatching(/cannot use the pool: mintFactoryToken$/));
-        } finally {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-        }
+        // The pool pays fees and never signs for a caller, so a pool grant holds no action that signs with a platform wallet.
+        mockDbRun.mockResolvedValueOnce(activeSessionRow());
+        const mint = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorTransfer', 'mintFactoryToken'], sponsorSessionId: PLATFORM_POOL_SENTINEL });
+        await handlers.createAgentGrant(mint);
+        expect(mint.reject).toHaveBeenCalledWith(400, expect.stringMatching(/cannot use the pool: mintFactoryToken$/));
     });
 
     it('a grant bound to a fee sponsor wallet holds only actions the sponsor pays for, none that act as that wallet', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sess-1';
-        try {
-            mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            const acting = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorUnbound', 'anchorDocument', 'mintFactoryToken'] });
-            await handlers.createAgentGrant(acting);
-            expect(acting.reject).toHaveBeenCalledWith(400, 'sessionId is a fee sponsor wallet, which only pays fees; a grant bound to it cannot allow: anchorDocument, mintFactoryToken');
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sess-1');
+        mockDbRun.mockResolvedValueOnce(activeSessionRow());
+        const acting = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorUnbound', 'anchorDocument', 'mintFactoryToken'] });
+        await handlers.createAgentGrant(acting);
+        expect(acting.reject).toHaveBeenCalledWith(400, 'sessionId is a fee sponsor wallet, which only pays fees; a grant bound to it cannot allow: anchorDocument, mintFactoryToken');
 
-            mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            const paying = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorUnbound', 'sponsorSwap', 'postSwapOffer'] });
-            await handlers.createAgentGrant(paying);
-            expect(paying.reject).not.toHaveBeenCalled();
-        } finally {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-        }
+        mockDbRun.mockResolvedValueOnce(activeSessionRow());
+        const paying = makeReq({ sessionId: 'sess-1', allowedActions: ['sponsorUnbound', 'sponsorSwap', 'postSwapOffer'] });
+        await handlers.createAgentGrant(paying);
+        expect(paying.reject).not.toHaveBeenCalled();
     });
 
     it('maxValuePerDay is validated and stored as a map; the usage view lists it', async () => {
@@ -1663,6 +1637,11 @@ describe('agent grants: unshielded offers and value budgets', () => {
         const result = await handlers.createAgentGrant(req);
         expect(insertEntriesSpy).toHaveBeenCalledWith(expect.objectContaining({ maxValuePerDay: JSON.stringify({ [N1]: '1000' }), valueUsedToday: null, valueWindow: null }));
         expect(result).toMatchObject({ maxValuePerDay: [{ tokenType: N1, amount: '1000' }] });
+
+        mockDbRun.mockResolvedValueOnce(grantRow({ maxValuePerDay: JSON.stringify({ [N1]: '1000' }), valueUsedToday: JSON.stringify({ [N1]: '250' }), valueWindow: TODAY }));
+        mockDbRun.mockResolvedValueOnce([]);
+        const usage = await handlers.getGrantUsage(makeReq({ grantId: 'grant-1' }, { event: 'getGrantUsage' }));
+        expect(usage.limits.valuePerDay).toEqual([{ tokenType: N1, max: '1000', used: '250', resetsAt: expect.any(String) }]);
     });
 
     it('consumeValueBudget takes from the day, refuses over the limit with 429 and ignores unlimited types', async () => {

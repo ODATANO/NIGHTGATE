@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import WebSocket from 'ws';
-import { loadMidnightSdk } from './sdk-loader';
+import { loadCompactRuntime, loadIndexerSdk } from './sdk-loader';
 import { configNumber } from '../utils/config';
 import { NightgateError, messageWithoutUrls } from '../utils/errors';
 import { indexerQuery } from '../utils/indexer-graphql';
@@ -30,7 +30,7 @@ function ledger9State(read: ContractStateRead): ContractStateRead['contractState
  *  A state written by ledger 8 cannot be decoded here. */
 export async function contractStateOf(read: ContractStateRead): Promise<ContractState> {
     const serialized = ledger9State(read);
-    const runtime = await import('@midnight-ntwrk/compact-runtime');
+    const runtime = await loadCompactRuntime();
     return serialized.deserialize({ v9: runtime.ContractState });
 }
 
@@ -136,9 +136,8 @@ export function buildPublicDataProvider(endpoints: IndexerEndpoints): Promise<Co
     let pending = providers.get(key);
     if (!pending) {
         pending = (async () => {
-            const sdk = await loadMidnightSdk();
-            // Node has no built-in WebSocket; pass `ws` explicitly.
-            return sdk.indexer.indexerPublicDataProvider(
+            const { indexerPublicDataProvider } = await loadIndexerSdk();
+            return indexerPublicDataProvider(
                 endpoints.indexerHttpUrl,
                 endpoints.indexerWsUrl,
                 WebSocket

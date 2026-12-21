@@ -1,15 +1,16 @@
-/**
- * Receipts: the instance signs what a landed sponsored swap or transfer did.
- * The key comes from the environment or is derived from the encryption key; the payload is canonical JSON.
- */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { canonicalJson, receiptForJob, receiptPublicKey, signReceipt, verifyReceipt } from '../../srv/submission/receipts';
+/** Receipts: the server signs what a landed sponsored swap or transfer did, over canonical JSON.
+ *  The key comes from the environment or is derived from the encryption key. */
+import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { canonicalJson, receiptForJob, receiptPublicKey, signReceipt } from '../../srv/submission/receipts';
+
+/** The check a holder of a receipt runs, as the client package ships it. */
+let verifyReceipt: typeof import('../../src/sdk/client').verifyReceipt;
+beforeAll(async () => { ({ verifyReceipt } = await import('../../src/sdk/client.mjs' as string)); });
 
 const SEED = '11'.repeat(32);
 
 describe('receipts', () => {
-    beforeEach(() => { process.env.NIGHTGATE_RECEIPT_SIGNING_KEY = SEED; });
-    afterEach(() => { delete process.env.NIGHTGATE_RECEIPT_SIGNING_KEY; });
+    beforeEach(() => { vi.stubEnv('NIGHTGATE_RECEIPT_SIGNING_KEY', SEED); });
 
     it('canonicalJson sorts keys at every level and drops undefined', () => {
         expect(canonicalJson({ b: 1, a: { d: [2, { z: 1, y: undefined }], c: 'x' } })).toBe('{"a":{"c":"x","d":[2,{"z":1}]},"b":1}');
@@ -30,9 +31,9 @@ describe('receipts', () => {
     });
 
     it('a malformed seed is refused; without one the key derives from the encryption key', () => {
-        process.env.NIGHTGATE_RECEIPT_SIGNING_KEY = 'nope';
+        vi.stubEnv('NIGHTGATE_RECEIPT_SIGNING_KEY', 'nope');
         expect(() => receiptPublicKey()).toThrow(/NIGHTGATE_RECEIPT_SIGNING_KEY must be 64 hex/);
-        delete process.env.NIGHTGATE_RECEIPT_SIGNING_KEY;
+        vi.stubEnv('NIGHTGATE_RECEIPT_SIGNING_KEY', undefined);
         const derived = receiptPublicKey().publicKey;
         expect(derived).toMatch(/^[0-9a-f]{64}$/);
         expect(derived).toBe(receiptPublicKey().publicKey);

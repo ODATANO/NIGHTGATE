@@ -1,35 +1,30 @@
-/**
- * Tests for src/shared/batch-segment-order.mts: deterministic segment
- * ordering for batched contract calls. Fake transactions stand in for the
- * ledger-v9 WASM objects; the contract under test is pure Map surgery plus
- * the proof-provider wrapper semantics.
- */
+/** src/shared/batch-segment-order.mts: the segment order of a batch and the proof-provider wrapper, on fake transactions. */
 
-import * as batchSegmentOrder from '../../src/shared/batch-segment-order.mjs';
-
-// The fakes stand in for ledger objects, so the module is used untyped here.
-const {
+import type { ProofProvider, UnprovenTx } from '@midnightntwrk/midnight-js-types';
+import {
     callSegments,
     BatchCausalityError,
     findCausalityViolation,
+    parseBatchCallStages,
     orderBatchSegments,
     withOrderedBatchSegments,
-    __unprovenTxCodecForTests
-} = batchSegmentOrder as any;
+    type IntentsTx
+} from '../../src/shared/batch-segment-order.mjs';
+import { useFakeTxCodec } from '../fixtures/fake-tx-codec';
 
-// A fake handle carries the transaction itself, so opening and sealing need no ledger.
-beforeAll(() => __unprovenTxCodecForTests.set({ open: (h: any) => h.tx, seal: (tx: any) => ({ era: 'v9', tx }) }));
-afterAll(() => __unprovenTxCodecForTests.set(undefined));
+useFakeTxCodec();
+
+/** A proof provider double. The wrapper only calls `proveTx`. */
+function prover<T extends { proveTx: (...args: any[]) => Promise<unknown> }>(double: T): T & Pick<ProofProvider, 'proveTx'> {
+    return double as T & Pick<ProofProvider, 'proveTx'>;
+}
 
 function intentFor(circuit: string | Uint8Array) {
     return { actions: [{ entryPoint: circuit }] };
 }
 
-/**
- * An intent whose call carries the given execution stages. `partitionTranscripts`
- * decides these by gas cost, so the same circuit is 'g' on a small contract
- * state and 'f' once it grows expensive.
- */
+/** An intent whose call has the given stages. `partitionTranscripts` picks them by gas cost,
+ *  so one circuit is 'g' on a small contract state and 'f' on a large one. */
 function stagedIntent(circuit: string, stages: 'g' | 'f' | 'gf') {
     return {
         actions: [{
@@ -47,12 +42,12 @@ function txWithIntents(entries: Array<[number, any]>) {
 describe('orderBatchSegments', () => {
     test('reassigns the existing segment ids, ascending, in call order', () => {
         const attest = intentFor('attest');
-        const bind = intentFor('bindPassport');
+        const bind = intentFor('bindDocument');
         const root = intentFor('anchorContentRoot');
         // Randomized: root got the smallest id, attest the largest.
         const tx = txWithIntents([[7, root], [23, attest], [11, bind]]);
 
-        const ordered = orderBatchSegments(tx, ['attest', 'bindPassport', 'anchorContentRoot']);
+        const ordered = orderBatchSegments(tx, ['attest', 'bindDocument', 'anchorContentRoot']);
 
         expect(ordered).toBe(true);
         // Same id set, reassigned: attest -> 7, bind -> 11, root -> 23.
@@ -63,21 +58,21 @@ describe('orderBatchSegments', () => {
     test('decodes Uint8Array entryPoints', () => {
         const enc = new TextEncoder();
         const attest = intentFor(enc.encode('attest'));
-        const bind = intentFor(enc.encode('bindPassport'));
-        const tx = txWithIntents([[9, bind], [4, attest]]);
+        const bind = intentFor(enc.encode('bindDocument'));
+        const tx = txWithIntents([[4, bind], [9, attest]]);
 
-        expect(orderBatchSegments(tx, ['attest', 'bindPassport'])).toBe(true);
+        expect(orderBatchSegments(tx, ['attest', 'bindDocument'])).toBe(true);
         expect(tx.intents.get(4)).toBe(attest);
         expect(tx.intents.get(9)).toBe(bind);
     });
 
     test('leaves unmatched intents (e.g. a foreign segment) untouched', () => {
         const attest = intentFor('attest');
-        const bind = intentFor('bindPassport');
+        const bind = intentFor('bindDocument');
         const foreign = intentFor('somethingElse');
         const tx = txWithIntents([[3, foreign], [8, bind], [5, attest]]);
 
-        expect(orderBatchSegments(tx, ['attest', 'bindPassport'])).toBe(true);
+        expect(orderBatchSegments(tx, ['attest', 'bindDocument'])).toBe(true);
         expect(tx.intents.get(3)).toBe(foreign); // untouched id
         expect(tx.intents.get(5)).toBe(attest);
         expect(tx.intents.get(8)).toBe(bind);
@@ -129,10 +124,10 @@ describe('orderBatchSegments', () => {
 
     test('segment ids that do not fit the calls fall back to matching by name', () => {
         const attest = intentFor('attest');
-        const bind = intentFor('bindPassport');
-        const tx = txWithIntents([[9, bind], [4, attest]]);
+        const bind = intentFor('bindDocument');
+        const tx = txWithIntents([[4, bind], [9, attest]]);
 
-        expect(orderBatchSegments(tx, ['attest', 'bindPassport'], { segmentIds: [9, NaN] })).toBe(true);
+        expect(orderBatchSegments(tx, ['attest', 'bindDocument'], { segmentIds: [9, NaN] })).toBe(true);
         expect(tx.intents.get(4)).toBe(attest);
         expect(tx.intents.get(9)).toBe(bind);
     });
@@ -142,7 +137,7 @@ describe('orderBatchSegments', () => {
         const tx = txWithIntents([[5, attest]]);
         const before = tx.intents;
 
-        expect(orderBatchSegments(tx, ['attest', 'bindPassport'])).toBe(false);
+        expect(orderBatchSegments(tx, ['attest', 'bindDocument'])).toBe(false);
         expect(tx.intents).toBe(before);
         expect(tx.intents.get(5)).toBe(attest);
     });
@@ -162,7 +157,7 @@ describe('findCausalityViolation', () => {
         const tx = txWithIntents([
             [10, stagedIntent('attest', 'f')],
             [20, stagedIntent('anchorContentRoot', 'g')],
-            [30, stagedIntent('bindPassport', 'g')]
+            [30, stagedIntent('bindDocument', 'g')]
         ]);
 
         const violation = findCausalityViolation(tx);
@@ -174,7 +169,7 @@ describe('findCausalityViolation', () => {
     test('accepts the same calls when the fallible one is LAST', () => {
         const tx = txWithIntents([
             [10, stagedIntent('anchorContentRoot', 'g')],
-            [20, stagedIntent('bindPassport', 'f')]
+            [20, stagedIntent('bindDocument', 'f')]
         ]);
         expect(findCausalityViolation(tx)).toBeNull();
     });
@@ -190,7 +185,7 @@ describe('findCausalityViolation', () => {
     test('a call carrying BOTH stages still starves a later guaranteed call', () => {
         const tx = txWithIntents([
             [10, stagedIntent('attest', 'gf')],
-            [20, stagedIntent('bindPassport', 'g')]
+            [20, stagedIntent('bindDocument', 'g')]
         ]);
         expect(findCausalityViolation(tx)).toMatch(/FALLIBLE/);
     });
@@ -199,14 +194,14 @@ describe('findCausalityViolation', () => {
         // Same calls, inserted the other way round: the fallible call ends up
         // LAST in apply order, so this batch is fine.
         const tx = txWithIntents([
-            [30, stagedIntent('bindPassport', 'f')],
+            [30, stagedIntent('bindDocument', 'f')],
             [10, stagedIntent('anchorContentRoot', 'g')]
         ]);
         expect(findCausalityViolation(tx)).toBeNull();
     });
 
     test('fails OPEN when the SDK exposes no transcripts', () => {
-        const tx = txWithIntents([[10, intentFor('attest')], [20, intentFor('bindPassport')]]);
+        const tx = txWithIntents([[10, intentFor('attest')], [20, intentFor('bindDocument')]]);
         expect(findCausalityViolation(tx)).toBeNull();
     });
 
@@ -220,19 +215,19 @@ describe('findCausalityViolation', () => {
 });
 
 /** Stands for the handle midnight-js hands to `proveTx` for a ledger 9 transaction. */
-const v9 = (tx: unknown) => ({ era: 'v9', tx });
+const v9 = (tx: unknown) => ({ era: 'v9', tx }) as unknown as UnprovenTx;
 
 describe('withOrderedBatchSegments', () => {
     test('reorders before delegating and passes all arguments through', async () => {
         const attest = intentFor('attest');
-        const bind = intentFor('bindPassport');
-        const tx = txWithIntents([[9, bind], [4, attest]]);
+        const bind = intentFor('bindDocument');
+        const tx = txWithIntents([[4, bind], [9, attest]]);
         const seen: any[] = [];
-        const provider = {
+        const provider = prover({
             proveTx: vi.fn(async (t: any, cfg: unknown) => { seen.push([t, cfg]); return 'proven'; })
-        };
+        });
 
-        const wrapped = withOrderedBatchSegments(provider, ['attest', 'bindPassport']);
+        const wrapped = withOrderedBatchSegments(provider, ['attest', 'bindDocument']);
         const out = await wrapped.proveTx(v9(tx), { zk: 'config' });
 
         expect(out).toBe('proven');
@@ -244,18 +239,18 @@ describe('withOrderedBatchSegments', () => {
     test('reports the order to its caller and writes nothing to the console', async () => {
         const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => { });
         try {
-            const provider = { proveTx: vi.fn(async () => 'proven') };
+            const provider = prover({ proveTx: vi.fn(async () => 'proven') });
             const reports: any[] = [];
-            const tx = txWithIntents([[9, intentFor('bindPassport')], [4, intentFor('attest')]]);
-            await withOrderedBatchSegments(provider, ['attest', 'bindPassport'], { report: (event: unknown) => reports.push(event) }).proveTx(v9(tx));
+            const tx = txWithIntents([[9, intentFor('bindDocument')], [4, intentFor('attest')]]);
+            await withOrderedBatchSegments(provider, ['attest', 'bindDocument'], { report: (event: unknown) => reports.push(event) }).proveTx(v9(tx));
             expect(reports).toHaveLength(1);
             expect(reports[0]).toMatchObject({ step: 'ordered', stageGrouped: false });
-            expect(reports[0].before).toMatch(/^bindPassport=9\S* attest=4/);
-            expect(reports[0].after).toMatch(/^attest=4\S* bindPassport=9/);
+            expect(reports[0].before).toMatch(/^bindDocument=9\S* attest=4/);
+            expect(reports[0].after).toMatch(/^attest=4\S* bindDocument=9/);
 
             // Without a callback the batch is ordered just the same, in silence.
-            const silent = txWithIntents([[9, intentFor('bindPassport')], [4, intentFor('attest')]]);
-            await withOrderedBatchSegments(provider, ['attest', 'bindPassport']).proveTx(v9(silent));
+            const silent = txWithIntents([[9, intentFor('bindDocument')], [4, intentFor('attest')]]);
+            await withOrderedBatchSegments(provider, ['attest', 'bindDocument']).proveTx(v9(silent));
             expect(provider.proveTx).toHaveBeenCalledTimes(2);
             expect(consoleLog).not.toHaveBeenCalled();
         } finally {
@@ -265,15 +260,15 @@ describe('withOrderedBatchSegments', () => {
 
     test('the preflight sees the ordered transaction and its error stops the proof', async () => {
         const attest = intentFor('attest');
-        const bind = intentFor('bindPassport');
-        const tx = txWithIntents([[9, bind], [4, attest]]);
-        const provider = { proveTx: vi.fn(async () => 'proven') };
+        const bind = intentFor('bindDocument');
+        const tx = txWithIntents([[4, bind], [9, attest]]);
+        const provider = prover({ proveTx: vi.fn(async () => 'proven') });
         const preflight = vi.fn(async (t: any) => {
             expect(t.intents.get(4)).toBe(attest);
             throw new Error('runs out of gas on the ledger');
         });
 
-        const wrapped = withOrderedBatchSegments(provider, ['attest', 'bindPassport'], {}, preflight);
+        const wrapped = withOrderedBatchSegments(provider, ['attest', 'bindDocument'], {}, preflight);
 
         await expect(wrapped.proveTx(v9(tx))).rejects.toThrow(/runs out of gas/);
         expect(preflight).toHaveBeenCalledTimes(1);
@@ -282,7 +277,7 @@ describe('withOrderedBatchSegments', () => {
 
     test('a throwing intents surface aborts BEFORE proving (fail-closed)', async () => {
         const evil = { get intents() { throw new Error('wasm boundary says no'); } };
-        const provider = { proveTx: vi.fn(async (_tx: unknown) => 'proven') };
+        const provider = prover({ proveTx: vi.fn(async (_tx: unknown) => 'proven') });
 
         const wrapped = withOrderedBatchSegments(provider, ['a', 'b']);
 
@@ -292,7 +287,7 @@ describe('withOrderedBatchSegments', () => {
     });
 
     test('an intent mismatch aborts BEFORE proving (fail-closed)', async () => {
-        const provider = { proveTx: vi.fn(async () => 'ok') };
+        const provider = prover({ proveTx: vi.fn(async () => 'ok') });
         const wrapped = withOrderedBatchSegments(provider, ['a', 'b']);
 
         await expect(wrapped.proveTx(v9(txWithIntents([[1, intentFor('a')]]))))
@@ -301,7 +296,7 @@ describe('withOrderedBatchSegments', () => {
     });
 
     test('a causality violation aborts BEFORE proving (no proof, no submit)', async () => {
-        const provider = { proveTx: vi.fn(async () => 'proven') };
+        const provider = prover({ proveTx: vi.fn(async () => 'proven') });
         const tx = txWithIntents([
             [20, stagedIntent('anchorContentRoot', 'g')],
             [10, stagedIntent('attest', 'f')]
@@ -315,7 +310,7 @@ describe('withOrderedBatchSegments', () => {
     });
 
     test('a batch whose calls are all guaranteed proves normally', async () => {
-        const provider = { proveTx: vi.fn(async () => 'proven') };
+        const provider = prover({ proveTx: vi.fn(async () => 'proven') });
         const tx = txWithIntents([
             [20, stagedIntent('anchorContentRoot', 'g')],
             [10, stagedIntent('attest', 'g')]
@@ -328,7 +323,7 @@ describe('withOrderedBatchSegments', () => {
     });
 
     test('single-call batches skip ordering and delegate', async () => {
-        const provider = { proveTx: vi.fn(async () => 'ok') };
+        const provider = prover({ proveTx: vi.fn(async () => 'ok') });
         const wrapped = withOrderedBatchSegments(provider, ['a']);
 
         await expect(wrapped.proveTx(v9(txWithIntents([[1, intentFor('a')]])))).resolves.toBe('ok');
@@ -336,14 +331,14 @@ describe('withOrderedBatchSegments', () => {
     });
 
     test('a ledger 8 payload is refused before proving', async () => {
-        const provider = { proveTx: vi.fn(async () => 'proven') };
-        await expect(withOrderedBatchSegments(provider, ['a', 'b']).proveTx({ era: 'v8', tx: {} }))
+        const provider = prover({ proveTx: vi.fn(async () => 'proven') });
+        await expect(withOrderedBatchSegments(provider, ['a', 'b']).proveTx({ era: 'v8', tx: {} } as unknown as UnprovenTx))
             .rejects.toThrow(/expected a ledger 9 transaction/);
         expect(provider.proveTx).not.toHaveBeenCalled();
     });
 
     test('preserves the rest of the provider surface via the prototype chain', () => {
-        const provider = { proveTx: async () => 'x', somethingElse: () => 42 };
+        const provider = prover({ proveTx: async () => 'x', somethingElse: () => 42 });
         const wrapped = withOrderedBatchSegments(provider, ['a', 'b']);
         expect(wrapped.somethingElse()).toBe(42);
         expect(wrapped.proveTx).not.toBe(provider.proveTx);
@@ -363,7 +358,7 @@ describe('orderBatchSegments with independentCalls: stage grouping', () => {
     const applyOrder = (tx: any) => Array.from(tx.intents.entries()).sort((a: any, b: any) => a[0] - b[0]).map((e: any) => e[1]);
 
     test('g,g,f,g,f in call order is refused; grouped it is guaranteed-first and passes', () => {
-        const { tx, names, intents } = cart(['g', 'g', 'f', 'g', 'f']);
+        const { tx, names } = cart(['g', 'g', 'f', 'g', 'f']);
         expect(orderBatchSegments(tx, names)).toBe(true);
         expect(findCausalityViolation(tx)).toMatch(/FALLIBLE/);
 
@@ -372,7 +367,6 @@ describe('orderBatchSegments with independentCalls: stage grouping', () => {
         expect(findCausalityViolation(tx2)).toBeNull();
         // membership, predicate#1, predicate#3 (all g) first, then #2 and #4 (f), call order within a group
         expect(applyOrder(tx2)).toEqual([intents2[0], intents2[1], intents2[3], intents2[2], intents2[4]]);
-        void intents;
     });
 
     test('g,g,g,f,g grouped: the single fallible claim moves last', () => {
@@ -419,7 +413,7 @@ describe('orderBatchSegments with independentCalls: stage grouping', () => {
 
 describe('withOrderedBatchSegments: grouping and the structured refusal', () => {
     test('independentCalls turns a refused cart into a proven one', async () => {
-        const provider = { proveTx: vi.fn(async () => 'proven') };
+        const provider = prover({ proveTx: vi.fn(async () => 'proven') });
         const names = ['proveFieldMembership', 'proveFieldPredicate', 'proveFieldPredicate'];
         // Same-named calls are picked in map-encounter order: the fallible
         // predicate comes first, so call order yields g,f,g (refused).
@@ -432,7 +426,7 @@ describe('withOrderedBatchSegments: grouping and the structured refusal', () => 
     });
 
     test('the refusal carries code + per-call stages, in the error and in the message', async () => {
-        const provider = { proveTx: vi.fn(async () => 'proven') };
+        const provider = prover({ proveTx: vi.fn(async () => 'proven') });
         const tx = txWithIntents([[20, stagedIntent('anchorContentRoot', 'g')], [10, stagedIntent('attest', 'f')]]);
         let err: any;
         try { await withOrderedBatchSegments(provider, ['attest', 'anchorContentRoot']).proveTx(v9(tx)); } catch (e) { err = e; }
@@ -447,10 +441,20 @@ describe('withOrderedBatchSegments: grouping and the structured refusal', () => 
     });
 });
 
+describe('parseBatchCallStages', () => {
+    it('reads the call list back out of a message, also one an SDK wrapped, and stops at the first other word', () => {
+        const calls = [{ name: 'attest', segId: 1158, stages: 'f:6.04G' }, { name: 'anchorContentRoot', segId: 1159, stages: 'g:5.3G' }];
+        const own = new BatchCausalityError("batch [attest+anchorContentRoot] violates the ledger's causality constraint: x. Stages in apply order: attest=1158[f:6.04G] anchorContentRoot=1159[g:5.3G]", calls);
+        expect(parseBatchCallStages("Unexpected error submitting scoped transaction 'batch': " + own.message)).toEqual(calls);
+        expect(parseBatchCallStages('Stages in apply order: attest=1158[f:6.04G] then more text')).toEqual([calls[0]]);
+        expect(parseBatchCallStages('nothing here')).toEqual([]);
+    });
+});
+
 describe('callSegments', () => {
     const tx = (entries: Array<[number, string | null]>) => ({
         intents: new Map(entries.map(([seg, name]) => [seg, { actions: name ? [{ entryPoint: name, guaranteedTranscript: {} }] : [] }]))
-    });
+    }) as unknown as IntentsTx;
     it('groups call names by segment and skips intents without a call', () => {
         const segs = callSegments(tx([[2, 'bindDocument'], [1, 'attest'], [3, null]]));
         expect(segs).toEqual([{ segment: 1, calls: ['attest'] }, { segment: 2, calls: ['bindDocument'] }]);

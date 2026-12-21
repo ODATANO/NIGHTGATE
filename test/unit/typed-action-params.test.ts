@@ -1,23 +1,30 @@
-/**
- * The proof actions take their inputs as typed OData parameters. CAP checks the
- * shapes before any handler runs: arrays, element types, enum values, ranges,
- * the hex format inside structured types and the parameter names themselves.
- */
+/** Typed parameters and answer formats on the booted services. CAP refuses wrong types, enum values, ranges, formats and
+ *  parameter names before any handler. A few bounds come from the handler, and some tests check the model itself. */
+import { randomUUID } from 'node:crypto';
 import cds from '@sap/cds';
+import { useBasicAuth } from '../fixtures/basic-auth';
 import { bech32m } from '@scure/base';
 import { VALID_NIGHTGATE_NETWORKS, VALID_GRANTEE_BINDINGS } from '../../srv/utils/nightgate-config';
+import { jobRows } from '../fixtures/job-rows';
+import { seedBlock } from '../fixtures/chain-rows';
+import { BackgroundJobs } from '#cds-models/midnight';
 
-(cds as any).env.requires.auth = {
-    kind: 'basic',
-    impl: '@odatano/cap-auth',
-    users: { operator: { password: 'op-secret', roles: [] } }
-};
+useBasicAuth({ operator: { password: 'op-secret', roles: [] } });
 const cap = cds.test(__dirname + '/../..');
+// The booted service loads the compiled modules through require, so a test registers its contracts there.
+const contractRegistry: typeof import('../../srv/submission/contract-registry') = require('../../srv/submission/contract-registry');
+const { getNightgateConfig }: typeof import('../../srv/utils/nightgate-config') = require('../../srv/utils/nightgate-config');
 const API = '/odata/v4/midnight';
 const AUTH = { auth: { username: 'operator', password: 'op-secret' }, validateStatus: () => true };
 const H = (c: string) => c.repeat(64);
+/** A proveFieldPredicate body that passes every check before the handler, with `over` merged in. */
+const predicateBody = (over: Record<string, unknown>) => ({
+    payloadHash: H('a'), fieldKey: H('b'), value: '1', fieldSalt: H('c'), threshold: '5', predicate: 'lessOrEqual',
+    siblings: [H('1'), H('2'), H('3'), H('4')], dirs: [true, false, true, false],
+    sessionId: '00000000-0000-4000-8000-000000000001', contractAddress: H('d'), ...over
+});
 
-describe('typed action parameters are validated by CAP', () => {
+describe('typed parameters and answer formats of the model', () => {
     test.each([
         ['prepareMembershipSet', { allowedValues: 'EEA,CH' }, 'ASSERT_ARRAY', 'allowedValues'],
         ['prepareMembershipSet', { allowedValues: ['EEA', 2] }, 'ASSERT_DATA_TYPE', 'allowedValues[1]'],
@@ -47,7 +54,13 @@ describe('typed action parameters are validated by CAP', () => {
         ['anchorDocument', { storageRef: 's3://' + 'x'.repeat(500) }, 'storageRef'],
         ['attestAgentOutput', { storageRef: 's3://' + 'x'.repeat(500) }, 'storageRef'],
         ['proveFieldPredicate', { unit: 'u'.repeat(51) }, 'unit'],
-        ['proveClaims', { claims: [{ predicate: 'lessOrEqual', unit: 'u'.repeat(51) }] }, 'claims[0]/unit']
+        ['proveClaims', { claims: [{ predicate: 'lessOrEqual', unit: 'u'.repeat(51) }] }, 'claims[0]/unit'],
+        ['connectWallet', { viewingKey: H('a'), label: 'x'.repeat(101) }, 'label'],
+        ['createAgentGrant', { label: 'x'.repeat(101) }, 'label'],
+        ['updateAgentGrant', { grantId: randomUUID(), label: 'x'.repeat(101) }, 'label'],
+        ['createAgentGrants', { count: 2, labels: ['a', 'x'.repeat(101)] }, 'labels[1]'],
+        // The stem leaves room for the number of the 50th grant.
+        ['createAgentGrants', { count: 2, label: 'x'.repeat(98) }, 'label']
     ])('%s refuses a text longer than its column with 400 on %s', async (action, body, target) => {
         const r = await cap.axios.post(`${API}/${action}`, body, AUTH);
         expect(r.status).toBe(400);
@@ -162,14 +175,11 @@ describe('typed action parameters are validated by CAP', () => {
     test('a block height and a block time arrive as text, from a table and from a function', async () => {
         const db = await cds.connect.to('db');
         const now = new Date().toISOString();
-        const blockId = cds.utils.uuid();
-        await db.run(cds.ql.INSERT.into('midnight.Blocks').entries({
-            ID: blockId, hash: H('7'), height: 4242, protocolVersion: 1, timestamp: 1700000000, createdAt: now, modifiedAt: now
-        }));
+        await seedBlock(db, 4242, { hash: H('7'), timestamp: 1700000000 });
         const jobId = cds.utils.uuid();
-        await db.run(cds.ql.INSERT.into('midnight.BackgroundJobs').entries({
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({
             ID: jobId, kind: 'sendToken', sessionId: 'int64-form', status: 'succeeded', requestedBy: 'operator', blockHeight: 4242, createdAt: now, modifiedAt: now
-        }));
+        })));
         const block = (await cap.axios.get(`${API}/Blocks?$filter=height eq 4242`, AUTH)).data.value[0];
         expect([block.height, block.timestamp, block.protocolVersion]).toEqual(['4242', '1700000000', 1]);
         const job = (await cap.axios.get(`${API}/getJobStatus(jobId='${jobId}')`, AUTH)).data;
@@ -218,13 +228,8 @@ describe('typed action parameters are validated by CAP', () => {
     });
 
     test('a threshold and a numeric value are decimal text: a JSON number and a text that is no decimal are refused', async () => {
-        const body = (over: Record<string, unknown>) => ({
-            payloadHash: H('a'), fieldKey: H('b'), value: '1', fieldSalt: H('c'), threshold: '5', predicate: 'lessOrEqual',
-            siblings: [H('1'), H('2'), H('3'), H('4')], dirs: [true, false, true, false],
-            sessionId: '00000000-0000-4000-8000-000000000001', contractAddress: H('d'), ...over
-        });
         const refusal = async (over: Record<string, unknown>) => {
-            const r = await cap.axios.post(`${API}/proveFieldPredicate`, body(over), AUTH);
+            const r = await cap.axios.post(`${API}/proveFieldPredicate`, predicateBody(over), AUTH);
             return [r.status, r.data.error?.code, r.data.error?.target];
         };
         expect(await refusal({ threshold: 5 })).toEqual([400, 'ASSERT_DATA_TYPE', 'threshold']);
@@ -244,19 +249,20 @@ describe('typed action parameters are validated by CAP', () => {
         // Text in a URL is quoted. A bare number there is no text.
         const bare = await fn('5');
         expect([bare.status, bare.data.error?.target]).toEqual([400, 'threshold']);
+
+        const action = (threshold: string) => cap.axios.post(`${API}/proveFieldPredicate`, predicateBody({ threshold }), AUTH);
+        const actionAbove = await action('18446744073709551616');
+        expect([actionAbove.status, actionAbove.data.error?.message]).toEqual([400, 'threshold exceeds Uint<64>']);
+        const actionLargest = await action('18446744073709551615');
+        expect(JSON.stringify(actionLargest.data)).not.toMatch(/threshold/);
     });
 
     test('an instant a caller sends is a timestamp: UNIX seconds and the former name are refused', async () => {
-        const body = (over: Record<string, unknown>) => ({
-            payloadHash: H('a'), fieldKey: H('b'), value: '1', fieldSalt: H('c'), threshold: '5', predicate: 'lessOrEqual',
-            siblings: [H('1'), H('2'), H('3'), H('4')], dirs: [true, false, true, false],
-            sessionId: '00000000-0000-4000-8000-000000000001', contractAddress: H('d'), ...over
-        });
-        const seconds = await cap.axios.post(`${API}/proveFieldPredicate`, body({ validUntil: 1_900_000_000 }), AUTH);
+        const seconds = await cap.axios.post(`${API}/proveFieldPredicate`, predicateBody({ validUntil: 1_900_000_000 }), AUTH);
         expect([seconds.status, seconds.data.error?.code, seconds.data.error?.target]).toEqual([400, 'ASSERT_DATA_TYPE', 'validUntil']);
-        const past = await cap.axios.post(`${API}/proveFieldPredicate`, body({ validUntil: '2020-01-01T00:00:00Z' }), AUTH);
+        const past = await cap.axios.post(`${API}/proveFieldPredicate`, predicateBody({ validUntil: '2020-01-01T00:00:00Z' }), AUTH);
         expect([past.status, past.data.error?.message]).toEqual([400, 'validUntil must lie at least a minute in the future']);
-        const farAhead = await cap.axios.post(`${API}/proveFieldPredicate`, body({ validUntil: new Date(Date.now() + 6 * 365 * 86_400_000).toISOString() }), AUTH);
+        const farAhead = await cap.axios.post(`${API}/proveFieldPredicate`, predicateBody({ validUntil: new Date(Date.now() + 6 * 365 * 86_400_000).toISOString() }), AUTH);
         expect([farAhead.status, farAhead.data.error?.message]).toEqual([400, 'validUntil may lie at most five years ahead; the vault refuses longer claims']);
 
         const send = { sessionId: '00000000-0000-4000-8000-000000000001', receiverAddress: `mn_addr_preview1${'q'.repeat(50)}`, amount: '1' };
@@ -306,16 +312,71 @@ describe('typed action parameters are validated by CAP', () => {
         expect(await refusal(`${API}/listSwapOffers(limit=0)`)).toEqual([400, 'ASSERT_RANGE', 'limit']);
         expect(await refusal('/odata/v4/midnight-indexer/getReorgHistory(limit=5000)')).toEqual([400, 'ASSERT_RANGE', 'limit']);
         expect(await refusal('/odata/v4/midnight-indexer/getReorgHistory(limit=0)')).toEqual([400, 'ASSERT_RANGE', 'limit']);
+        expect(await refusal(`${API}/listSwapOffers(waitMs=25001)`)).toEqual([400, 'ASSERT_RANGE', 'waitMs']);
+        expect(await refusal(`${API}/listSwapOffers(waitMs=-1)`)).toEqual([400, 'ASSERT_RANGE', 'waitMs']);
+        expect(await refusal(`${API}/getJobStatus(jobId=${randomUUID()},waitMs=25001)`)).toEqual([400, 'ASSERT_RANGE', 'waitMs']);
         const inRange = await cap.axios.get('/odata/v4/midnight-indexer/getReorgHistory(limit=100)', AUTH);
         expect(inRange.status).toBe(200);
     });
 
     test('the hex format of a list item is checked by CAP', async () => {
-        const r = await cap.axios.post(`${API}/proveFieldPredicate`, {
-            payloadHash: H('a'), fieldKey: H('b'), value: '1', fieldSalt: H('c'), threshold: '5', predicate: 'lessOrEqual',
-            siblings: [H('1'), H('2'), H('3'), 'short'], dirs: [true, false, true, false],
-            sessionId: '00000000-0000-4000-8000-000000000001', contractAddress: H('d')
-        }, AUTH);
+        const r = await cap.axios.post(`${API}/proveFieldPredicate`, predicateBody({ siblings: [H('1'), H('2'), H('3'), 'short'] }), AUTH);
         expect([r.status, r.data.error.code, r.data.error.target]).toEqual([400, 'ASSERT_FORMAT', 'siblings[3]']);
+    });
+
+    test('the opening prepareDocumentProof answers passes back unchanged, with its null values', async () => {
+        contractRegistry.loadRegistryFromConfig(getNightgateConfig());
+        onTestFinished(() => contractRegistry.clearRegistry());
+        const prepare = async (document: Record<string, unknown>) => {
+            const r = await cap.axios.post(`${API}/prepareDocumentProof`, {
+                document, proofFields: [{ field: 'name', kind: 'bytes' }, { field: 'age' }, { field: 'city', kind: 'bytes' }]
+            }, AUTH);
+            expect(r.status).toBe(200);
+            return r.data;
+        };
+        const a = await prepare({ name: 'Alice', age: 30 });
+        const b = await prepare({ name: 'Alice', age: 31 });
+        // A bytes slot has no value, a number slot no digest, the absent slot neither: each one is null.
+        expect(a.opening.slots.slice(0, 3)).toEqual([
+            expect.objectContaining({ present: true, value: null }), expect.objectContaining({ present: true, valueDigest: null }),
+            { present: false, value: null, valueDigest: null }
+        ]);
+        const session = '00000000-0000-4000-8000-000000000001';
+        const pair = { schema: a.schema, openingA: a.opening, openingB: b.opening };
+        // Past the input checks the server looks up the session, which does not exist.
+        const integrity = await cap.axios.post(`${API}/proveDocumentIntegrity`, {
+            payloadHashA: a.payloadHash, payloadHashB: b.payloadHash, allowedMask: 2, ...pair, sessionId: session, contractAddress: H('d')
+        }, AUTH);
+        expect([integrity.status, integrity.data.error?.code]).toEqual([404, 'SESSION_NOT_FOUND']);
+        const claims = await cap.axios.post(`${API}/proveClaims`, {
+            payloadHash: a.payloadHash, sessionId: session, contractAddress: H('d'),
+            claims: [{ predicate: 'documentIntegrity', payloadHashB: b.payloadHash, attesterIdB: null, allowedMask: 2, ...pair }]
+        }, AUTH);
+        expect([claims.status, claims.data.error?.code]).toEqual([404, 'SESSION_NOT_FOUND']);
+    });
+
+    test('a batch over its call limit names the limit', async () => {
+        const claim = { predicate: 'lessOrEqual', fieldKey: H('b'), value: '1', threshold: '5', salt: H('c'), siblings: [H('1'), H('2'), H('3'), H('4')], dirs: [true, false, true, false] };
+        const claims = (n: number, over: Record<string, unknown> = {}) => cap.axios.post(`${API}/proveClaims`, {
+            payloadHash: H('a'), sessionId: '00000000-0000-4000-8000-000000000001', contractAddress: H('d'), claims: Array(n).fill(claim), ...over
+        }, AUTH);
+        const nine = await claims(9);
+        expect([nine.status, nine.data.error?.message]).toEqual([400, 'claims supports at most 8 entries per batch']);
+        const withRoot = await claims(8, { contentRoot: H('e'), schemaId: H('f') });
+        expect([withRoot.status, withRoot.data.error?.message]).toEqual([400, 'claims supports at most 7 entries per batch (the contentRoot anchor occupies one of the 8 call slots)']);
+
+        const batch = (calls: string) => cap.axios.post(`${API}/submitContractCallBatch`, {
+            contractAddress: H('d'), contractName: 'attestation-vault', sessionId: '00000000-0000-4000-8000-000000000001', calls
+        }, AUTH);
+        const call = { circuit: 'attest', args: [] };
+        for (const [calls, message] of [
+            [JSON.stringify(Array(9).fill(call)), 'calls supports at most 8 entries per batch'],
+            ['[]', 'calls must be a non-empty JSON array'],
+            ['{}', 'calls must be a non-empty JSON array'],
+            ['[1', 'calls must be valid JSON']
+        ]) {
+            const r = await batch(calls);
+            expect([r.status, r.data.error?.message], calls).toEqual([400, message]);
+        }
     });
 });

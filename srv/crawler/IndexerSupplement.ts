@@ -5,17 +5,18 @@
 import cds from '@sap/cds';
 import {
     createIndexerClient, type IndexerClient, type SupplementBlock,
-    type SupplementTransaction, type SupplementLedgerEvent, type SupplementDustEvent
+    type SupplementTransaction, type SupplementLedgerEvent
 } from './indexer-supplement';
 import { readCapBinary, capBinaryInput } from './cap-binary';
 import {
     DEFAULT_CONTRACT_STATE_POLICY, digestOfBase64, keepsStateHistory, upsertCurrentState,
     type ContractStatePolicy
 } from './contract-state';
-import { advancePassCursor, blocksInRange, readPassWindow, windowIsEmpty, writeInGeneration, PassPause, type PassPosition } from './cursor-pass';
+import { advancePassCursor, blocksInRange, pairInOrder, readPassWindow, runPassLoop, windowIsEmpty, writeInGeneration, PassPause, type PassPosition } from './cursor-pass';
 import { affectedRows, type DbRunner, type Row } from '../utils/db-types';
+import { errorMessage } from '../utils/errors';
 import { isIndexerRateLimit } from '../utils/indexer-graphql';
-import { Blocks, Transactions, TransactionResults, TransactionSegments, TransactionFees, ContractActions, ContractBalances, UnshieldedUtxos, ZswapLedgerEvents, DustLedgerEvents, type Block, type Transaction, type ContractAction, type TransactionResult } from '#cds-models/midnight';
+import { Blocks, Transactions, TransactionResults, TransactionSegments, TransactionFees, ContractActions, ContractBalances, UnshieldedUtxos, ZswapLedgerEvents, DustLedgerEvents, type DustLedgerEvent, type ZswapLedgerEvent, type Block, type Transaction, type ContractAction, type TransactionResult } from '#cds-models/midnight';
 
 import { bareHex } from '../utils/hex-patterns';
 
@@ -38,7 +39,7 @@ export interface IndexerSupplementConfig {
 
 /** First wait after a 403 or 429. Doubles with each refusal, up to RATE_LIMIT_MAX_MS. */
 export const RATE_LIMIT_BACKOFF_MS = 60_000;
-export const RATE_LIMIT_MAX_MS = 15 * 60_000;
+const RATE_LIMIT_MAX_MS = 15 * 60_000;
 
 export interface SupplementRunResult {
     blocks: number;
@@ -54,6 +55,32 @@ export interface SupplementRunResult {
 const EMPTY_RUN: SupplementRunResult = {
     blocks: 0, transactions: 0, fees: 0, segments: 0, balances: 0, zswapEvents: 0, dustEvents: 0, dustFlags: 0
 };
+
+/** The columns the zswap and the dust event rows share. */
+function eventRow(transactionId: string, event: SupplementLedgerEvent) {
+    return {
+        ID: cds.utils.uuid(),
+        eventId: event.eventId,
+        maxId: event.maxId,
+        raw: event.raw == null ? null : capBinaryInput(event.raw),
+        transaction_ID: transactionId
+    };
+}
+
+/** Replaces the stored ledger events of one transaction with `rows`. */
+async function replaceEvents(dbTx: DbRunner, entity: typeof ZswapLedgerEvents, transactionId: string, rows: Partial<ZswapLedgerEvent>[]): Promise<number>;
+async function replaceEvents(dbTx: DbRunner, entity: typeof DustLedgerEvents, transactionId: string, rows: Partial<DustLedgerEvent>[]): Promise<number>;
+async function replaceEvents(
+    dbTx: DbRunner,
+    entity: typeof ZswapLedgerEvents | typeof DustLedgerEvents,
+    transactionId: string,
+    rows: Partial<ZswapLedgerEvent | DustLedgerEvent>[]
+): Promise<number> {
+    await dbTx.run(DELETE.from(entity).where({ transaction_ID: transactionId }));
+    if (rows.length === 0) return 0;
+    await dbTx.run(INSERT.into(entity).entries(rows));
+    return rows.length;
+}
 
 export class IndexerSupplement {
     private db!: cds.DatabaseService;
@@ -84,27 +111,23 @@ export class IndexerSupplement {
         if (this.running) return;
         this.running = true;
         this.stopping = false;
-        this.loop = (async () => {
-            while (this.running) {
-                let delay: number;
-                try {
-                    const progressed = (await this.runOnce()).blocks;
-                    this.refusals = 0;
-                    delay = progressed > 0 ? this.config.intervalMs : this.config.intervalMs * 4;
-                } catch (err) {
-                    if (isIndexerRateLimit(err)) {
-                        // The indexer blocks the whole host IP and every retry extends the block, so wait minutes.
-                        this.refusals += 1;
-                        delay = Math.min(RATE_LIMIT_BACKOFF_MS * 2 ** (this.refusals - 1), RATE_LIMIT_MAX_MS);
-                        log.warn(`indexer supplement refused (${(err as Error).message}); backing off ${Math.round(delay / 1000)} s`);
-                    } else {
-                        log.warn(`indexer supplement pass failed: ${(err as Error).message}`);
-                        delay = this.config.intervalMs * 4;
-                    }
+        this.loop = runPassLoop(this.pause, () => this.running, async () => {
+            try {
+                const progressed = (await this.runOnce()).blocks;
+                this.refusals = 0;
+                return progressed > 0 ? this.config.intervalMs : this.config.intervalMs * 4;
+            } catch (err) {
+                if (!isIndexerRateLimit(err)) {
+                    log.warn(`indexer supplement pass failed: ${errorMessage(err)}`);
+                    return this.config.intervalMs * 4;
                 }
-                await this.pause.sleep(delay);
+                // The indexer blocks the whole host IP and every retry extends the block, so wait minutes.
+                this.refusals += 1;
+                const delay = Math.min(RATE_LIMIT_BACKOFF_MS * 2 ** (this.refusals - 1), RATE_LIMIT_MAX_MS);
+                log.warn(`indexer supplement refused (${errorMessage(err)}); backing off ${Math.round(delay / 1000)} s`);
+                return delay;
             }
-        })();
+        });
     }
 
     async stop(): Promise<void> {
@@ -210,21 +233,26 @@ export class IndexerSupplement {
         if (transactions.length === 0) return result;
 
         const hashes = transactions.map(t => t.txHash);
-        const rows: Transaction[] = await this.db.run(
-            SELECT.from(Transactions).columns('ID', 'txHash').where({ txHash: { in: hashes } })
+        const rows: Array<Pick<Transaction, 'ID' | 'txHash' | 'indexInBlock'>> = await this.db.run(
+            SELECT.from(Transactions).columns('ID', 'txHash', 'indexInBlock').where({ txHash: { in: hashes } })
         ) || [];
-        const byHash = new Map<string, string>(rows.map(r => [String(r.txHash), String(r.ID)]));
+        const byHash = new Map(rows.map(r => [String(r.txHash), r]));
+        // Written in the block's own order, because the state written last is the contract's current one.
+        const stored = transactions.flatMap((tx) => {
+            const row = byHash.get(tx.txHash);
+            return row ? [{ tx, transactionId: row.ID, index: Number(row.indexInBlock) }] : [];
+        }).sort((a, b) => a.index - b.index);
 
-        for (const tx of transactions) {
-            const transactionId = byHash.get(tx.txHash);
-            if (!transactionId) continue;
+        for (const { tx, transactionId } of stored) {
             result.transactions++;
             const written = await writeInGeneration(this.db, start, PASS, async (dbTx) => {
                 result.fees += await this.applyFee(dbTx, transactionId, tx);
                 result.segments += await this.applySegments(dbTx, transactionId, tx);
                 result.balances += await this.applyContractState(dbTx, transactionId, height, tx);
-                result.zswapEvents += await this.replaceZswapEvents(dbTx, transactionId, tx.zswapEvents);
-                result.dustEvents += await this.replaceDustEvents(dbTx, transactionId, tx.dustEvents);
+                result.zswapEvents += await replaceEvents(dbTx, ZswapLedgerEvents, transactionId,
+                    tx.zswapEvents.map(event => eventRow(transactionId, event)));
+                result.dustEvents += await replaceEvents(dbTx, DustLedgerEvents, transactionId,
+                    tx.dustEvents.map(event => ({ ...eventRow(transactionId, event), eventType: event.eventType, dustOutputNonce: event.dustOutputNonce })));
                 result.dustFlags += await this.applyDustFlags(dbTx, tx);
             });
             if (!written) return null;
@@ -271,108 +299,52 @@ export class IndexerSupplement {
         // Two calls on one contract have different states, so actions are paired in order,
         // and only if both sides have the same count. After a partial success the counts differ,
         // and no state is better than a wrong one.
-        const ours = new Map<string, ContractAction[]>();
-        for (const action of actions) {
-            const key = `${action.contractAddress}:${action.actionType}`;
-            const list = ours.get(key) ?? [];
-            list.push(action);
-            ours.set(key, list);
-        }
-        const theirs = new Map<string, typeof tx.contractActions>();
-        for (const declared of tx.contractActions) {
-            const key = `${declared.address}:${declared.actionType}`;
-            const list = theirs.get(key) ?? [];
-            list.push(declared);
-            theirs.set(key, list);
-        }
+        const pairs = pairInOrder(
+            actions, tx.contractActions,
+            action => `${action.contractAddress}:${action.actionType}`,
+            declared => `${declared.address}:${declared.actionType}`,
+            (key, mine, reported) => log.debug(`transaction ${transactionId}: ${mine} indexed ${key} action(s) against ${reported} reported; state not assigned`)
+        );
+        // Written in the order of the actions, because the state written last is the contract's current one.
+        pairs.sort((a, b) => Number(a.mine.actionIndex) - Number(b.mine.actionIndex));
 
         let balances = 0;
-        for (const [key, mine] of ours) {
-            const matched = theirs.get(key);
-            if (!matched || matched.length !== mine.length) {
-                if (matched) {
-                    log.debug(
-                        `transaction ${transactionId}: ${mine.length} indexed ${key} action(s) against ` +
-                        `${matched.length} reported; state not assigned`
-                    );
-                }
-                continue;
+        for (const { mine: action, theirs: match } of pairs) {
+            const state = digestOfBase64(match.state);
+            const zswapState = digestOfBase64(match.zswapState);
+            const keep = keepsStateHistory(this.config.contractState ?? DEFAULT_CONTRACT_STATE_POLICY, action.contractAddress, action.actionType);
+            await dbTx.run(UPDATE.entity(ContractActions)
+                .set({
+                    state: keep && match.state != null ? capBinaryInput(match.state) : null,
+                    zswapState: keep && match.zswapState != null ? capBinaryInput(match.zswapState) : null,
+                    stateHash: state.hash,
+                    stateSize: state.size,
+                    zswapStateHash: zswapState.hash,
+                    zswapStateSize: zswapState.size
+                })
+                .where({ ID: action.ID }));
+            if (match.state != null && action.contractAddress) {
+                await upsertCurrentState(dbTx, {
+                    contractAddress: action.contractAddress,
+                    height,
+                    state: match.state,
+                    zswapState: match.zswapState,
+                    stateHash: state.hash,
+                    zswapStateHash: zswapState.hash,
+                    contractActionId: action.ID
+                });
             }
-            for (let i = 0; i < mine.length; i++) {
-                const action = mine[i];
-                const match = matched[i];
-                const state = digestOfBase64(match.state);
-                const zswapState = digestOfBase64(match.zswapState);
-                const keep = keepsStateHistory(this.config.contractState ?? DEFAULT_CONTRACT_STATE_POLICY, action.contractAddress, action.actionType);
-                await dbTx.run(UPDATE.entity(ContractActions)
-                    .set({
-                        state: keep && match.state != null ? capBinaryInput(match.state) : null,
-                        zswapState: keep && match.zswapState != null ? capBinaryInput(match.zswapState) : null,
-                        stateHash: state.hash,
-                        stateSize: state.size,
-                        zswapStateHash: zswapState.hash,
-                        zswapStateSize: zswapState.size
-                    })
-                    .where({ ID: action.ID }));
-                if (match.state != null && action.contractAddress) {
-                    await upsertCurrentState(dbTx, {
-                        contractAddress: action.contractAddress,
-                        height,
-                        state: match.state,
-                        zswapState: match.zswapState,
-                        stateHash: state.hash,
-                        zswapStateHash: zswapState.hash,
-                        contractActionId: action.ID
-                    });
-                }
-                await dbTx.run(DELETE.from(ContractBalances).where({ contractAction_ID: action.ID }));
-                if (match.balances.length === 0) continue;
-                await dbTx.run(INSERT.into(ContractBalances).entries(match.balances.map(balance => ({
-                    ID: cds.utils.uuid(),
-                    tokenType: balance.tokenType,
-                    amount: balance.amount,
-                    contractAction_ID: action.ID
-                }))));
-                balances += match.balances.length;
-            }
+            await dbTx.run(DELETE.from(ContractBalances).where({ contractAction_ID: action.ID }));
+            if (match.balances.length === 0) continue;
+            await dbTx.run(INSERT.into(ContractBalances).entries(match.balances.map(balance => ({
+                ID: cds.utils.uuid(),
+                tokenType: balance.tokenType,
+                amount: balance.amount,
+                contractAction_ID: action.ID
+            }))));
+            balances += match.balances.length;
         }
         return balances;
-    }
-
-    private async replaceZswapEvents(
-        dbTx: DbRunner,
-        transactionId: string,
-        events: SupplementLedgerEvent[]
-    ): Promise<number> {
-        await dbTx.run(DELETE.from(ZswapLedgerEvents).where({ transaction_ID: transactionId }));
-        if (events.length === 0) return 0;
-        await dbTx.run(INSERT.into(ZswapLedgerEvents).entries(events.map(event => ({
-            ID: cds.utils.uuid(),
-            eventId: event.eventId,
-            maxId: event.maxId,
-            raw: event.raw == null ? null : capBinaryInput(event.raw),
-            transaction_ID: transactionId
-        }))));
-        return events.length;
-    }
-
-    private async replaceDustEvents(
-        dbTx: DbRunner,
-        transactionId: string,
-        events: SupplementDustEvent[]
-    ): Promise<number> {
-        await dbTx.run(DELETE.from(DustLedgerEvents).where({ transaction_ID: transactionId }));
-        if (events.length === 0) return 0;
-        await dbTx.run(INSERT.into(DustLedgerEvents).entries(events.map(event => ({
-            ID: cds.utils.uuid(),
-            eventId: event.eventId,
-            maxId: event.maxId,
-            raw: event.raw == null ? null : capBinaryInput(event.raw),
-            eventType: event.eventType,
-            dustOutputNonce: event.dustOutputNonce,
-            transaction_ID: transactionId
-        }))));
-        return events.length;
     }
 
     /** DUST registration applies to the address, so the flag can turn on after the UTXO was created. */
@@ -400,14 +372,13 @@ export class IndexerSupplement {
         const cap = this.config.maxBlocksPerSecond ?? 0;
         if (cap <= 0) return;
         const wait = this.lastRequestAt + 1000 / cap - this.now();
-        if (wait > 0) await this.pause.sleep(wait);
+        if (wait > 0 && !this.stopping) await this.pause.sleep(wait);
         this.lastRequestAt = this.now();
     }
 
     private now(): number {
         return Date.now();
     }
-
 
     private setCursor(expected: PassPosition, height: number): Promise<boolean> {
         return advancePassCursor(this.db, 'lastSupplementedHeight', expected, height, PASS);

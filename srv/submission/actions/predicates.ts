@@ -1,812 +1,351 @@
 // Actions that prove facts about document fields, and comparisons between two documents.
-// SPDX-License-Identifier: Apache-2.0
-import cds from '@sap/cds';
-import { type NightgateNetwork, VALID_NIGHTGATE_NETWORKS } from '../../utils/nightgate-config';
+import cds, { type ActionRequest } from '@sap/cds';
+import { isNightgateNetwork } from '../../utils/nightgate-config';
 import { startJob } from '../background-jobs';
-import { vaultRef, UINT64_MAX, vaultDims, parsePredicate, coerceMask, liveProviderConfigured, type ClaimPredicate } from '../verify-state';
-import { blake2b256Hex, PureCircuitsUnavailableError } from '../document-proof';
-import { membershipPathFor, SET_DEPTH } from '../set-root';
+import { vaultRef, vaultDims, parsePredicate, coerceMask, liveProviderConfigured, runVerify } from '../verify-state';
+import type { SetPureCircuits } from '../set-root';
 import { PredicateAttestations, type PredicateAttestation } from '#cds-models/midnight';
-import { startJobWithRows, readUnsignedArg, VALUE_EXCEEDS, parseValidUntil, resolveClaimValidUntil, SchemaSlotWire, OpeningWire, parseInclusionPath, inclusionPathOrThrow, type InclusionPath, validateSchemaSlots, validateOpening, isVacuousMask, parseDocPairInputs, facadeConfigFromEnv, recordedNetworkId, artifactDigestOrNull, rejectIfMainnetBlocked, runSubmission, landedOnChain } from './common';
+import {
+    startJobWithRows, parseValidUntil, resolveClaimValidUntil, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, landedOnChain,
+    invalidArgument, readRequestInput, type ContractCommandV1, type BatchClaimTerms, type BatchClaimCommand, type FieldClaim
+} from './common';
+import {
+    ACTION_PARAMS, batchEntryParams, readHash, readFieldClaim, readNumericTerms, readExpectedDigest, readMembershipTerms, membershipSet,
+    readDocumentPair, readAllowedMask, readDiffCount, claimColumns, claimRow, type ClaimFields, type ClaimOwner, type MembershipTerms
+} from './claim-terms';
 import type { SubmissionContext } from './context';
-import { HEX64_ANY_CASE_RE } from '../../utils/hex-patterns';
-import { proveDocumentDiff, proveDocumentIntegrity, proveFieldEquality, proveFieldMembership, proveFieldPredicate, proveClaims, verifyPredicateAttestation, type IssuedClaim } from '#cds-models/NightgateService';
+import { proveDocumentDiff, proveDocumentIntegrity, proveFieldEquality, proveFieldMembership, proveFieldPredicate, proveClaims, verifyPredicateAttestation, type BatchClaim, type IssuedClaim } from '#cds-models/NightgateService';
 import { checkRateClass } from '../../utils/rate-classes';
+import { MAX_BATCH_CALLS } from '../../../src/shared/batch-call-scope.mjs';
 
 const { INSERT, SELECT } = cds.ql;
+
+/** A checked batch claim. A membership claim may name its set by the raw list, which becomes the set before the job starts. */
+type ParsedClaim = Exclude<BatchClaimTerms, { predicate: 'setMembership' }> | (FieldClaim & { predicate: 'setMembership' } & MembershipTerms);
+
+type VaultDims = ReturnType<typeof vaultDims>;
+
+type SingleProveKind = 'proveFieldPredicate' | 'proveFieldEquality' | 'proveFieldMembership' | 'proveDocumentIntegrity' | 'proveDocumentDiff';
+
+/** What a single prove action stores with its job, apart from the row id and the fee sponsor. */
+type ClaimJobParts = { request: Record<string, unknown>; idempotencyPayload: Record<string, unknown>; command: ContractCommandV1 };
+
+function readValidUntil(raw: unknown): number | undefined {
+    const { validUntil, error } = parseValidUntil(raw);
+    if (error) throw invalidArgument(error);
+    return validUntil;
+}
+
+/** The wallet session a claim job runs on and the vault it writes to. */
+function readTarget(data: { sessionId?: string | null; contractAddress?: string | null; contractName?: string | null }) {
+    if (!data.sessionId) throw invalidArgument('sessionId is required');
+    if (!data.contractAddress) throw invalidArgument('contractAddress is required');
+    return { sessionId: data.sessionId, contractAddress: data.contractAddress, compiledRef: vaultRef(data.contractName) };
+}
+
+type FieldActionInput = {
+    validUntil?: unknown; payloadHash?: string | null; fieldKey?: string | null; fieldSalt?: string | null; siblings?: unknown; dirs?: unknown;
+    contentRoot?: string | null; schemaId?: string | null; sessionId?: string | null; contractAddress?: string | null; contractName?: string | null;
+};
+
+/** The inputs every single prove action on one field checks the same way. */
+function readFieldAction(data: FieldActionInput) {
+    const validUntil = readValidUntil(data.validUntil);
+    const payloadHash = readHash(data.payloadHash, 'payloadHash');
+    const field = readFieldClaim({ fieldKey: data.fieldKey, salt: data.fieldSalt, siblings: data.siblings, dirs: data.dirs },
+        vaultDims(data.contractName).depth, ACTION_PARAMS, 'fieldSalt');
+    if (data.contentRoot && !data.schemaId) throw invalidArgument('schemaId is required when contentRoot is supplied (anchorContentRoot anchors both)');
+    return { validUntil, payloadHash, field, ...readTarget(data) };
+}
+
+type PairActionInput = {
+    validUntil?: unknown; payloadHashA?: string | null; payloadHashB?: string | null; attesterIdB?: string | null; schema?: unknown;
+    openingA?: unknown; openingB?: unknown; contentRootA?: string | null; contentRootB?: string | null; schemaId?: string | null;
+    sessionId?: string | null; contractAddress?: string | null; contractName?: string | null;
+};
+
+/** The inputs both single prove actions on two documents check the same way. */
+function readPairAction(data: PairActionInput) {
+    const validUntil = readValidUntil(data.validUntil);
+    const payloadHashA = readHash(data.payloadHashA, 'payloadHashA');
+    const dims = vaultDims(data.contractName);
+    const pair = readDocumentPair(data, payloadHashA, 'payloadHashA', dims.width, ACTION_PARAMS);
+    if ((data.contentRootA || data.contentRootB) && !data.schemaId) {
+        throw invalidArgument('schemaId is required when anchoring a content root (anchorContentRoot anchors both)');
+    }
+    return { validUntil, payloadHashA, pair, dims, ...readTarget(data) };
+}
+
+/** One entry of proveClaims, checked as the single action of its predicate checks its inputs. */
+function readBatchClaim(entry: BatchClaim, i: number, payloadHash: string, dims: VaultDims): ParsedClaim {
+    const p = batchEntryParams(i);
+    if (!entry || typeof entry !== 'object') throw invalidArgument(`claims[${i}] must be an object`);
+    const parsed = parsePredicate(entry.predicate);
+    if (!parsed) throw invalidArgument(`${p.name('predicate')} must be 'lessOrEqual', 'greaterOrEqual', 'bytesEquality', 'setMembership', 'documentIntegrity' or 'documentDiff'`);
+    if (parsed.kind === 'integrity' || parsed.kind === 'diff') {
+        // A contentRoot sent with the batch belongs to document A. Document B's root must already be on-chain.
+        const pair = readDocumentPair(entry, payloadHash, 'payloadHash', dims.width, p);
+        if (parsed.kind === 'integrity') return { ...pair, predicate: parsed.predicate, allowedMask: readAllowedMask(entry.allowedMask, pair.schema, dims, p) };
+        return { ...pair, predicate: parsed.predicate, k: readDiffCount(entry.k, dims.width, p) };
+    }
+    const field = readFieldClaim(entry, dims.depth, p, 'salt');
+    if (parsed.kind === 'equality') return { ...field, predicate: parsed.predicate, expectedDigest: readExpectedDigest(entry, p) };
+    if (parsed.kind === 'membership') return { ...field, predicate: parsed.predicate, ...readMembershipTerms(entry, p) };
+    return { ...field, ...readNumericTerms(entry, parsed, p) };
+}
+
+function claimOwner(req: ActionRequest<unknown, unknown>, target: ReturnType<typeof readTarget>, payloadHash: string, attesterId: string): ClaimOwner {
+    return {
+        payloadHash, attesterId, contractAddress: target.contractAddress, contractName: target.compiledRef,
+        userId: req.user?.id ?? null, sessionId: target.sessionId
+    };
+}
 
 export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'db' | 'walletFactory' | 'contractResolver' | 'pureCircuitsLoader' | 'verifyPredicateViaState' | 'resolveAttester' | 'resolveSponsorForRequest'>): void {
     const { srv, db, walletFactory, contractResolver, pureCircuitsLoader, verifyPredicateViaState, resolveAttester, resolveSponsorForRequest } = ctx;
 
-    srv.on(proveFieldPredicate, async (req) => {
-        const data = req.data;
+    /** The mainnet switch and the prove rate class, for one claim. */
+    function admitClaim(req: ActionRequest<unknown, unknown>, sessionId: string): boolean {
+        if (rejectIfMainnetBlocked(req)) return false;
+        return checkRateClass('prove', sessionId, req);
+    }
 
-        const { validUntil: validUntilArg, error: validUntilError } = parseValidUntil(data.validUntil);
-        if (validUntilError) return req.reject(400, validUntilError);
-
-        if (!data.payloadHash) return req.reject(400, 'payloadHash is required');
-        if (!data.fieldKey) return req.reject(400, 'fieldKey is required');
-        const valueBig = readUnsignedArg(data.value, 'value', UINT64_MAX, VALUE_EXCEEDS);
-        if (typeof valueBig === 'string') return req.reject(400, valueBig);
-        if (!data.fieldSalt) {
-            return req.reject(400, 'fieldSalt is required (v4 salted leaves; prepareDocumentProof returns it per field)');
-        }
-
-        const thresholdBig = readUnsignedArg(data.threshold, 'threshold', UINT64_MAX, VALUE_EXCEEDS);
-        if (typeof thresholdBig === 'string') return req.reject(400, thresholdBig);
-
-        const parsedPredicate = parsePredicate(data.predicate);
-        if (!parsedPredicate || parsedPredicate.kind !== 'numeric') {
-            return req.reject(400, "predicate must be 'lessOrEqual' or 'greaterOrEqual' (use proveFieldEquality / proveFieldMembership for the bytes kinds)");
-        }
-        const op = parsedPredicate.opCode!;
-
-        const { depth } = vaultDims(data.contractName);
-        const path = parseInclusionPath(req, data.siblings, data.dirs, depth, { siblings: 'siblings', dirs: 'dirs' });
-        if (!path) return;
-        const { siblings, dirs: dirsBool } = path;
-
-        if (data.contentRoot && !data.schemaId) {
-            return req.reject(400, 'schemaId is required when contentRoot is supplied (anchorContentRoot anchors both)');
-        }
-        if (!data.sessionId) return req.reject(400, 'sessionId is required');
-        const contractAddress = data.contractAddress;
-        if (!contractAddress) return req.reject(400, 'contractAddress is required');
-
-        const compiledRef = vaultRef(data.contractName);
-
-        if (rejectIfMainnetBlocked(req)) return;
-        if (!checkRateClass('prove', data.sessionId, req)) return;
-
-        const attesterId = await resolveAttester(req, data.sessionId, data.attesterId, Boolean(data.contentRoot));
-        if (!attesterId) return;
-        const predicateAttestationId = cds.utils.uuid();
-        const insertedAt = new Date().toISOString();
-        const insertRows = INSERT.into(PredicateAttestations).entries({
-            ID: predicateAttestationId,
-            payloadHash: data.payloadHash.toLowerCase(),
-            attesterId,
-            contractAddress,
-            predicate: parsedPredicate.predicate,
-            op,
-            threshold: thresholdBig.toString(),
-            unit: data.unit ?? null,
-            // The verify functions need it to look up the claim on-chain.
-            fieldKey: data.fieldKey.toLowerCase(),
-            network: recordedNetworkId(),
-            contractName: compiledRef,
-            artifactDigest: artifactDigestOrNull(compiledRef),
-            provenTxHash: null,
-            provenAt: null,
-            userId: req.user?.id ?? null,
-            sessionId: data.sessionId,
-            createdAt: insertedAt,
-            modifiedAt: insertedAt
-        });
-
+    /** Writes the row of one claim and starts its job. A repeated request answers the row of the first job. */
+    function startClaimJob(
+        req: ActionRequest<unknown, unknown>, kind: SingleProveKind, target: ReturnType<typeof readTarget>,
+        data: { idempotencyKey?: string | null; sponsorSessionId?: string | null },
+        row: ReturnType<typeof claimRow>, parts: (feeSponsor: string | undefined) => ClaimJobParts
+    ) {
         return runSubmission(req, async () => {
-            const facadeCfg = facadeConfigFromEnv();
-            await contractResolver(compiledRef);
-            await walletFactory({ sessionId: data.sessionId!, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
-            const sponsor = await resolveSponsorForRequest(req, data.sponsorSessionId);
-
-            const job = await startJobWithRows(db, PredicateAttestations, [predicateAttestationId], insertRows, () => startJob({
-                kind: 'proveFieldPredicate',
-                sessionId: data.sessionId!,
+            const facadeConfig = facadeConfigFromEnv();
+            await contractResolver(target.compiledRef);
+            await walletFactory({ sessionId: target.sessionId, db, facadeConfig, expectedUserId: req.user?.id });
+            const feeSponsor = (await resolveSponsorForRequest(req, data.sponsorSessionId))?.sponsorSessionId;
+            const { request, idempotencyPayload, command } = parts(feeSponsor);
+            const job = await startJobWithRows(db, PredicateAttestations, [row.ID], INSERT.into(PredicateAttestations).entries(row), () => startJob({
+                kind,
+                sessionId: target.sessionId,
                 idempotencyKey: data.idempotencyKey,
-                request: {
-                    payloadHash: data.payloadHash!.toLowerCase(),
-                    attesterId,
-                    fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress,
-                    predicate: data.predicate,
-                    threshold: thresholdBig.toString(),
-                    predicateAttestationId,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                idempotencyPayload: {
-                    payloadHash: data.payloadHash!.toLowerCase(), attesterId, fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress, predicate: data.predicate,
-                    threshold: thresholdBig.toString(), unit: data.unit ?? null, value: data.value, fieldSalt: data.fieldSalt,
-                    contentRoot: data.contentRoot, schemaId: data.schemaId, siblings, dirs: dirsBool,
-                    validUntil: validUntilArg ?? null,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
+                request: { ...request, predicateAttestationId: row.ID, feeSponsor: feeSponsor ?? null },
+                idempotencyPayload: { ...idempotencyPayload, feeSponsor: feeSponsor ?? null },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID,
                 commandVersion: 1,
                 encryptCommand: true,
-                command: {
-                    op: 'fieldPredicateWorkflow', predicateAttestationId, validUntil: resolveClaimValidUntil(validUntilArg),
-                    payloadHash: data.payloadHash!.toLowerCase(), attesterId, fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress!, contractName: compiledRef,
-                    predicate: data.predicate!, threshold: thresholdBig.toString(), opCode: op,
-                    unit: data.unit, value: valueBig.toString(), salt: data.fieldSalt!.toLowerCase(),
-                    siblings: siblings.map(s => s.toLowerCase()),
-                    dirs: dirsBool, contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(),
-                    sponsorSessionId: sponsor?.sponsorSessionId
-                }
+                command
             }));
-
-            const stablePredicateId = job.originalRequest?.predicateAttestationId ?? predicateAttestationId;
-            return { jobId: job.jobId, status: job.status, predicateAttestationId: stablePredicateId };
+            return { jobId: job.jobId, status: job.status, predicateAttestationId: job.originalRequest?.predicateAttestationId ?? row.ID };
         });
+    }
+
+    srv.on(proveFieldPredicate, async (req) => {
+        const data = req.data;
+        const input = await readRequestInput(req, () => {
+            const parsed = parsePredicate(data.predicate);
+            if (parsed?.kind !== 'numeric') {
+                throw invalidArgument("predicate must be 'lessOrEqual' or 'greaterOrEqual' (use proveFieldEquality / proveFieldMembership for the bytes kinds)");
+            }
+            const action = readFieldAction(data);
+            return { ...action, terms: { ...action.field, ...readNumericTerms(data, parsed, ACTION_PARAMS) } };
+        });
+        if (!input || !admitClaim(req, input.sessionId)) return;
+        const { terms, payloadHash } = input;
+
+        const attesterId = await resolveAttester(req, input.sessionId, data.attesterId, Boolean(data.contentRoot));
+        if (!attesterId) return;
+        const row = claimRow(cds.utils.uuid(), terms, claimOwner(req, input, payloadHash, attesterId), new Date().toISOString());
+        return startClaimJob(req, 'proveFieldPredicate', input, data, row, (feeSponsor) => ({
+            request: { payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, predicate: data.predicate, threshold: terms.threshold },
+            idempotencyPayload: {
+                payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, predicate: data.predicate,
+                threshold: terms.threshold, unit: data.unit ?? null, value: data.value, fieldSalt: data.fieldSalt,
+                contentRoot: data.contentRoot, schemaId: data.schemaId, siblings: terms.siblings, dirs: terms.dirs,
+                validUntil: input.validUntil ?? null
+            },
+            command: {
+                op: 'fieldPredicateWorkflow', predicateAttestationId: row.ID, validUntil: resolveClaimValidUntil(input.validUntil),
+                payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, contractName: input.compiledRef,
+                predicate: terms.predicate, threshold: terms.threshold, opCode: terms.opCode, unit: terms.unit, value: terms.value, salt: terms.salt,
+                siblings: terms.siblings, dirs: terms.dirs, contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(),
+                sponsorSessionId: feeSponsor
+            } satisfies ContractCommandV1
+        }));
     });
 
     srv.on(proveFieldEquality, async (req) => {
         const data = req.data;
-
-        const { validUntil: validUntilArg, error: validUntilError } = parseValidUntil(data.validUntil);
-        if (validUntilError) return req.reject(400, validUntilError);
-
-        if (!data.payloadHash) return req.reject(400, 'payloadHash is required');
-        if (!data.fieldKey) return req.reject(400, 'fieldKey is required');
-
-        const hasValue = typeof data.expectedValue === 'string' && data.expectedValue.length > 0;
-        const hasDigest = typeof data.expectedDigest === 'string' && data.expectedDigest.length > 0;
-        if (hasValue === hasDigest) return req.reject(400, 'pass exactly one of expectedValue / expectedDigest');
-        // Hash the exact string, untrimmed, the same way prepareDocumentProof hashes text fields.
-        const expectedDigest = hasDigest ? data.expectedDigest!.toLowerCase() : blake2b256Hex(data.expectedValue!);
-        if (!data.fieldSalt) {
-            return req.reject(400, 'fieldSalt is required (v4 salted leaves; prepareDocumentProof returns it per field)');
-        }
-
-        const path = parseInclusionPath(req, data.siblings, data.dirs, vaultDims(data.contractName).depth, { siblings: 'siblings', dirs: 'dirs' });
-        if (!path) return;
-        if (data.contentRoot && !data.schemaId) {
-            return req.reject(400, 'schemaId is required when contentRoot is supplied (anchorContentRoot anchors both)');
-        }
-        if (!data.sessionId) return req.reject(400, 'sessionId is required');
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
-
-        const compiledRef = vaultRef(data.contractName);
-
-        if (rejectIfMainnetBlocked(req)) return;
-        if (!checkRateClass('prove', data.sessionId, req)) return;
+        const input = await readRequestInput(req, () => {
+            const action = readFieldAction(data);
+            return { ...action, terms: { ...action.field, predicate: 'bytesEquality' as const, expectedDigest: readExpectedDigest(data, ACTION_PARAMS) } };
+        });
+        if (!input || !admitClaim(req, input.sessionId)) return;
+        const { terms, payloadHash } = input;
 
         // No operator or threshold here. The claim is the expected digest itself.
-        const attesterId = await resolveAttester(req, data.sessionId, data.attesterId, Boolean(data.contentRoot));
+        const attesterId = await resolveAttester(req, input.sessionId, data.attesterId, Boolean(data.contentRoot));
         if (!attesterId) return;
-        const predicateAttestationId = cds.utils.uuid();
-        const insertedAt = new Date().toISOString();
-        const insertRows = INSERT.into(PredicateAttestations).entries({
-            ID: predicateAttestationId,
-            payloadHash: data.payloadHash.toLowerCase(),
-            attesterId,
-            contractAddress: data.contractAddress,
-            predicate: 'bytesEquality',
-            op: null,
-            threshold: null,
-            unit: null,
-            fieldKey: data.fieldKey.toLowerCase(),
-            expectedDigest,
-            network: recordedNetworkId(),
-            contractName: compiledRef,
-            artifactDigest: artifactDigestOrNull(compiledRef),
-            provenTxHash: null,
-            provenAt: null,
-            userId: req.user?.id ?? null,
-            sessionId: data.sessionId,
-            createdAt: insertedAt,
-            modifiedAt: insertedAt
-        });
-
-        return runSubmission(req, async () => {
-            const facadeCfg = facadeConfigFromEnv();
-            await contractResolver(compiledRef);
-            await walletFactory({ sessionId: data.sessionId!, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
-            const sponsor = await resolveSponsorForRequest(req, data.sponsorSessionId);
-
-            const job = await startJobWithRows(db, PredicateAttestations, [predicateAttestationId], insertRows, () => startJob({
-                kind: 'proveFieldEquality',
-                sessionId: data.sessionId!,
-                idempotencyKey: data.idempotencyKey,
-                request: {
-                    payloadHash: data.payloadHash!.toLowerCase(),
-                    attesterId,
-                    fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress,
-                    predicate: 'bytesEquality',
-                    expectedDigest,
-                    predicateAttestationId,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                idempotencyPayload: {
-                    payloadHash: data.payloadHash!.toLowerCase(), attesterId, fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress, predicate: 'bytesEquality',
-                    expectedDigest, fieldSalt: data.fieldSalt,
-                    contentRoot: data.contentRoot, schemaId: data.schemaId,
-                    siblings: path.siblings, dirs: path.dirs,
-                    validUntil: validUntilArg ?? null,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                requestedBy: req.user?.id,
-                grantId: req.agentGrant?.ID,
-                commandVersion: 1,
-                encryptCommand: true,
-                command: {
-                    op: 'fieldEqualityWorkflow', predicateAttestationId, validUntil: resolveClaimValidUntil(validUntilArg),
-                    payloadHash: data.payloadHash!.toLowerCase(), attesterId, fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress!, contractName: compiledRef,
-                    expectedDigest, salt: data.fieldSalt!.toLowerCase(), siblings: path.siblings, dirs: path.dirs,
-                    contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(),
-                    sponsorSessionId: sponsor?.sponsorSessionId
-                }
-            }));
-
-            const stablePredicateId = job.originalRequest?.predicateAttestationId ?? predicateAttestationId;
-            return { jobId: job.jobId, status: job.status, predicateAttestationId: stablePredicateId };
-        });
+        const row = claimRow(cds.utils.uuid(), terms, claimOwner(req, input, payloadHash, attesterId), new Date().toISOString());
+        return startClaimJob(req, 'proveFieldEquality', input, data, row, (feeSponsor) => ({
+            request: { payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, predicate: terms.predicate, expectedDigest: terms.expectedDigest },
+            idempotencyPayload: {
+                payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, predicate: terms.predicate,
+                expectedDigest: terms.expectedDigest, fieldSalt: data.fieldSalt, contentRoot: data.contentRoot, schemaId: data.schemaId,
+                siblings: terms.siblings, dirs: terms.dirs, validUntil: input.validUntil ?? null
+            },
+            command: {
+                op: 'fieldEqualityWorkflow', predicateAttestationId: row.ID, validUntil: resolveClaimValidUntil(input.validUntil),
+                payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, contractName: input.compiledRef,
+                expectedDigest: terms.expectedDigest, salt: terms.salt, siblings: terms.siblings, dirs: terms.dirs,
+                contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(), sponsorSessionId: feeSponsor
+            } satisfies ContractCommandV1
+        }));
     });
 
     srv.on(proveFieldMembership, async (req) => {
         const data = req.data;
-
-        const { validUntil: validUntilArg, error: validUntilError } = parseValidUntil(data.validUntil);
-        if (validUntilError) return req.reject(400, validUntilError);
-
-        if (!data.payloadHash) return req.reject(400, 'payloadHash is required');
-        if (!data.fieldKey) return req.reject(400, 'fieldKey is required');
-
-        const hasValue = typeof data.value === 'string' && data.value.length > 0;
-        const hasDigest = typeof data.valueDigest === 'string' && data.valueDigest.length > 0;
-        if (hasValue === hasDigest) return req.reject(400, 'pass exactly one of value / valueDigest');
-        const valueDigest = hasDigest ? data.valueDigest!.toLowerCase() : blake2b256Hex(data.value!);
-        if (!data.fieldSalt) {
-            return req.reject(400, 'fieldSalt is required (v4 salted leaves; prepareDocumentProof returns it per field)');
-        }
-
-        const hasList = Array.isArray(data.allowedValues) && data.allowedValues.length > 0;
-        const hasSetPath = !!(data.setRoot || data.setSiblings || data.setDirs);
-        if (hasList && hasSetPath) {
-            return req.reject(400, 'pass either allowedValues or setRoot + setSiblings + setDirs, not both');
-        }
-        if (!hasList && !(data.setRoot && data.setSiblings && data.setDirs)) {
-            return req.reject(400, 'allowedValues or setRoot + setSiblings + setDirs is required');
-        }
-
-        const path = parseInclusionPath(req, data.siblings, data.dirs, vaultDims(data.contractName).depth, { siblings: 'siblings', dirs: 'dirs' });
-        if (!path) return;
-        if (data.contentRoot && !data.schemaId) {
-            return req.reject(400, 'schemaId is required when contentRoot is supplied (anchorContentRoot anchors both)');
-        }
-        if (!data.sessionId) return req.reject(400, 'sessionId is required');
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
-
-        const compiledRef = vaultRef(data.contractName);
-
-        // Build the set before the rate limit check, so a value missing from the list costs no budget.
-        let setRoot: string;
-        let setSiblings: string[];
-        let setDirs: boolean[];
-        if (hasList) {
-            const allowed = data.allowedValues!;
-            if (allowed.some(v => typeof v !== 'string' || v.length === 0)) {
-                return req.reject(400, 'allowedValues entries must be non-empty strings');
-            }
-            // Every entry is hashed before duplicates are removed, so limit the raw list size.
-            if (allowed.length > 1024) {
-                return req.reject(400, 'allowedValues supports at most 1024 raw entries (64 distinct values)');
-            }
-            let pure;
-            try {
-                pure = await pureCircuitsLoader(compiledRef);
-            } catch (err) {
-                if (err instanceof PureCircuitsUnavailableError) return req.reject(404, err.message);
-                throw err;
-            }
-            let member;
-            try {
-                member = membershipPathFor(allowed, valueDigest, pure);
-            } catch (err) {
-                return req.reject(400, (err as Error).message);
-            }
-            if (!member) return req.reject(400, 'value is not in the allowed list');
-            setRoot = member.setRoot;
-            setSiblings = member.setSiblings;
-            setDirs = member.setDirs;
-        } else {
-            const setPath = parseInclusionPath(req, data.setSiblings, data.setDirs, SET_DEPTH, { siblings: 'setSiblings', dirs: 'setDirs' });
-            if (!setPath) return;
-            setRoot = data.setRoot!.toLowerCase();
-            setSiblings = setPath.siblings;
-            setDirs = setPath.dirs;
-        }
-
-        if (rejectIfMainnetBlocked(req)) return;
-        if (!checkRateClass('prove', data.sessionId, req)) return;
+        // The set is built before the rate class counts, so a value missing from the list costs no budget.
+        const input = await readRequestInput(req, async () => {
+            const action = readFieldAction(data);
+            const membership = readMembershipTerms(data, ACTION_PARAMS);
+            const set = await membershipSet(membership, () => pureCircuitsLoader(action.compiledRef), ACTION_PARAMS);
+            return { ...action, terms: { ...action.field, predicate: 'setMembership' as const, valueDigest: membership.valueDigest, ...set } };
+        });
+        if (!input || !admitClaim(req, input.sessionId)) return;
+        const { terms, payloadHash } = input;
+        const { valueDigest } = terms;
 
         // Only the set root is public. The value digest and the paths stay private proof inputs.
-        const attesterId = await resolveAttester(req, data.sessionId, data.attesterId, Boolean(data.contentRoot));
+        const attesterId = await resolveAttester(req, input.sessionId, data.attesterId, Boolean(data.contentRoot));
         if (!attesterId) return;
-        const predicateAttestationId = cds.utils.uuid();
-        const insertedAt = new Date().toISOString();
-        const insertRows = INSERT.into(PredicateAttestations).entries({
-            ID: predicateAttestationId,
-            payloadHash: data.payloadHash.toLowerCase(),
-            attesterId,
-            contractAddress: data.contractAddress,
-            predicate: 'setMembership',
-            op: null,
-            threshold: null,
-            unit: null,
-            fieldKey: data.fieldKey.toLowerCase(),
-            setRoot,
-            network: recordedNetworkId(),
-            contractName: compiledRef,
-            artifactDigest: artifactDigestOrNull(compiledRef),
-            provenTxHash: null,
-            provenAt: null,
-            userId: req.user?.id ?? null,
-            sessionId: data.sessionId,
-            createdAt: insertedAt,
-            modifiedAt: insertedAt
-        });
-
-        return runSubmission(req, async () => {
-            const facadeCfg = facadeConfigFromEnv();
-            await contractResolver(compiledRef);
-            await walletFactory({ sessionId: data.sessionId!, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
-            const sponsor = await resolveSponsorForRequest(req, data.sponsorSessionId);
-
-            const job = await startJobWithRows(db, PredicateAttestations, [predicateAttestationId], insertRows, () => startJob({
-                kind: 'proveFieldMembership',
-                sessionId: data.sessionId!,
-                idempotencyKey: data.idempotencyKey,
-                request: {
-                    payloadHash: data.payloadHash!.toLowerCase(),
-                    attesterId,
-                    fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress,
-                    predicate: 'setMembership',
-                    setRoot,
-                    predicateAttestationId,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                idempotencyPayload: {
-                    payloadHash: data.payloadHash!.toLowerCase(), attesterId, fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress, predicate: 'setMembership',
-                    setRoot, valueDigest, fieldSalt: data.fieldSalt,
-                    contentRoot: data.contentRoot, schemaId: data.schemaId,
-                    siblings: path.siblings, dirs: path.dirs,
-                    validUntil: validUntilArg ?? null,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                requestedBy: req.user?.id,
-                grantId: req.agentGrant?.ID,
-                commandVersion: 1,
-                encryptCommand: true,
-                command: {
-                    op: 'fieldMembershipWorkflow', predicateAttestationId, validUntil: resolveClaimValidUntil(validUntilArg),
-                    payloadHash: data.payloadHash!.toLowerCase(), attesterId, fieldKey: data.fieldKey!.toLowerCase(),
-                    contractAddress: data.contractAddress!, contractName: compiledRef,
-                    setRoot, valueDigest, salt: data.fieldSalt!.toLowerCase(),
-                    siblings: path.siblings, dirs: path.dirs,
-                    setSiblings, setDirs,
-                    contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(),
-                    sponsorSessionId: sponsor?.sponsorSessionId
-                }
-            }));
-
-            const stablePredicateId = job.originalRequest?.predicateAttestationId ?? predicateAttestationId;
-            return { jobId: job.jobId, status: job.status, predicateAttestationId: stablePredicateId };
-        });
+        const row = claimRow(cds.utils.uuid(), terms, claimOwner(req, input, payloadHash, attesterId), new Date().toISOString());
+        return startClaimJob(req, 'proveFieldMembership', input, data, row, (feeSponsor) => ({
+            request: { payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, predicate: terms.predicate, setRoot: terms.setRoot },
+            idempotencyPayload: {
+                payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, predicate: terms.predicate,
+                setRoot: terms.setRoot, valueDigest, fieldSalt: data.fieldSalt, contentRoot: data.contentRoot, schemaId: data.schemaId,
+                siblings: terms.siblings, dirs: terms.dirs, validUntil: input.validUntil ?? null
+            },
+            command: {
+                op: 'fieldMembershipWorkflow', predicateAttestationId: row.ID, validUntil: resolveClaimValidUntil(input.validUntil),
+                payloadHash, attesterId, fieldKey: terms.fieldKey, contractAddress: input.contractAddress, contractName: input.compiledRef,
+                setRoot: terms.setRoot, valueDigest, salt: terms.salt, siblings: terms.siblings, dirs: terms.dirs,
+                setSiblings: terms.setSiblings, setDirs: terms.setDirs,
+                contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(), sponsorSessionId: feeSponsor
+            } satisfies ContractCommandV1
+        }));
     });
 
     srv.on(proveDocumentIntegrity, async (req) => {
         const data = req.data;
-
-        const { validUntil: validUntilArg, error: validUntilError } = parseValidUntil(data.validUntil);
-        if (validUntilError) return req.reject(400, validUntilError);
-
-        if (!data.payloadHashA) return req.reject(400, 'payloadHashA is required');
-        if (!data.payloadHashB) return req.reject(400, 'payloadHashB is required');
-        if (data.payloadHashA.toLowerCase() === data.payloadHashB.toLowerCase()) {
-            return req.reject(400, 'payloadHashA and payloadHashB must differ (a document is trivially unchanged against itself)');
-        }
-        const { width: intWidth, maxMask } = vaultDims(data.contractName);
-        if (data.allowedMask === undefined || data.allowedMask === null) return req.reject(400, 'allowedMask is required');
-        const allowedMask = coerceMask(data.allowedMask);
-        if (allowedMask === null || allowedMask < 0 || allowedMask > maxMask) {
-            return req.reject(400, `allowedMask must be an integer in 0..${maxMask} (packed ${intWidth}-bit slot mask)`);
-        }
-        if (allowedMask === maxMask) {
-            return req.reject(400, `allowedMask ${maxMask} permits every slot to differ; the claim would be vacuous`);
-        }
-        const docPair = parseDocPairInputs(req, data.schema, data.openingA, data.openingB, intWidth);
-        if (!docPair) return;
-        if (isVacuousMask(allowedMask, docPair.schema)) {
-            return req.reject(400, 'allowedMask frees every real (non-padding) schema slot; the claim would be vacuous');
-        }
-        if ((data.contentRootA || data.contentRootB) && !data.schemaId) {
-            return req.reject(400, 'schemaId is required when anchoring a content root (anchorContentRoot anchors both)');
-        }
-        if (!data.sessionId) return req.reject(400, 'sessionId is required');
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
-
-        const compiledRef = vaultRef(data.contractName);
-
-        if (rejectIfMainnetBlocked(req)) return;
-        if (!checkRateClass('prove', data.sessionId, req)) return;
+        const input = await readRequestInput(req, () => {
+            const action = readPairAction(data);
+            return { ...action, allowedMask: readAllowedMask(data.allowedMask, action.pair.schema, action.dims, ACTION_PARAMS) };
+        });
+        if (!input || !admitClaim(req, input.sessionId)) return;
+        const { payloadHashA, pair, allowedMask } = input;
 
         // Document A is stored in the payloadHash column.
-        const attesterIdA = await resolveAttester(req, data.sessionId, data.attesterIdA, Boolean(data.contentRootA));
+        const attesterIdA = await resolveAttester(req, input.sessionId, data.attesterIdA, Boolean(data.contentRootA));
         if (!attesterIdA) return;
-        const attesterIdB = await resolveAttester(req, data.sessionId, data.attesterIdB ?? attesterIdA, Boolean(data.contentRootB));
+        const attesterIdB = await resolveAttester(req, input.sessionId, pair.attesterIdB ?? attesterIdA, Boolean(data.contentRootB));
         if (!attesterIdB) return;
-        const predicateAttestationId = cds.utils.uuid();
-        const insertedAt = new Date().toISOString();
-        const insertRows = INSERT.into(PredicateAttestations).entries({
-            ID: predicateAttestationId,
-            payloadHash: data.payloadHashA.toLowerCase(),
-            attesterId: attesterIdA,
-            contractAddress: data.contractAddress,
-            predicate: 'documentIntegrity',
-            op: null,
-            threshold: null,
-            unit: null,
-            fieldKey: null,
-            expectedDigest: null,
-            setRoot: null,
-            payloadHashB: data.payloadHashB.toLowerCase(),
-            attesterIdB,
-            allowedMask,
-            network: recordedNetworkId(),
-            contractName: compiledRef,
-            artifactDigest: artifactDigestOrNull(compiledRef),
-            provenTxHash: null,
-            provenAt: null,
-            userId: req.user?.id ?? null,
-            sessionId: data.sessionId,
-            createdAt: insertedAt,
-            modifiedAt: insertedAt
-        });
-
-        return runSubmission(req, async () => {
-            const facadeCfg = facadeConfigFromEnv();
-            await contractResolver(compiledRef);
-            await walletFactory({ sessionId: data.sessionId!, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
-            const sponsor = await resolveSponsorForRequest(req, data.sponsorSessionId);
-
-            const job = await startJobWithRows(db, PredicateAttestations, [predicateAttestationId], insertRows, () => startJob({
-                kind: 'proveDocumentIntegrity',
-                sessionId: data.sessionId!,
-                idempotencyKey: data.idempotencyKey,
-                request: {
-                    payloadHashA: data.payloadHashA!.toLowerCase(),
-                    payloadHashB: data.payloadHashB!.toLowerCase(),
-                    attesterIdA, attesterIdB,
-                    contractAddress: data.contractAddress,
-                    predicate: 'documentIntegrity',
-                    allowedMask,
-                    predicateAttestationId,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                idempotencyPayload: {
-                    payloadHashA: data.payloadHashA!.toLowerCase(), payloadHashB: data.payloadHashB!.toLowerCase(), attesterIdA, attesterIdB,
-                    contractAddress: data.contractAddress, predicate: 'documentIntegrity',
-                    allowedMask,
-                    schema: docPair.schema, openingA: docPair.openingA, openingB: docPair.openingB,
-                    contentRootA: data.contentRootA?.toLowerCase() ?? null,
-                    contentRootB: data.contentRootB?.toLowerCase() ?? null,
-                    schemaId: data.schemaId?.toLowerCase() ?? null,
-                    validUntil: validUntilArg ?? null,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                requestedBy: req.user?.id,
-                grantId: req.agentGrant?.ID,
-                commandVersion: 1,
-                encryptCommand: true,
-                command: {
-                    op: 'documentIntegrityWorkflow', predicateAttestationId, validUntil: resolveClaimValidUntil(validUntilArg),
-                    payloadHashA: data.payloadHashA!.toLowerCase(), payloadHashB: data.payloadHashB!.toLowerCase(), attesterIdA, attesterIdB,
-                    contractAddress: data.contractAddress!, contractName: compiledRef,
-                    allowedMask,
-                    schema: docPair.schema, openingA: docPair.openingA, openingB: docPair.openingB,
-                    contentRootA: data.contentRootA?.toLowerCase(),
-                    contentRootB: data.contentRootB?.toLowerCase(),
-                    schemaId: data.schemaId?.toLowerCase(),
-                    sponsorSessionId: sponsor?.sponsorSessionId
-                }
-            }));
-
-            const stablePredicateId = job.originalRequest?.predicateAttestationId ?? predicateAttestationId;
-            return { jobId: job.jobId, status: job.status, predicateAttestationId: stablePredicateId };
-        });
+        const terms = { ...pair, attesterIdB, predicate: 'documentIntegrity' as const, allowedMask };
+        const row = claimRow(cds.utils.uuid(), terms, claimOwner(req, input, payloadHashA, attesterIdA), new Date().toISOString());
+        return startClaimJob(req, 'proveDocumentIntegrity', input, data, row, (feeSponsor) => ({
+            request: {
+                payloadHashA, payloadHashB: pair.payloadHashB, attesterIdA, attesterIdB, contractAddress: input.contractAddress,
+                predicate: terms.predicate, allowedMask
+            },
+            idempotencyPayload: {
+                payloadHashA, payloadHashB: pair.payloadHashB, attesterIdA, attesterIdB, contractAddress: input.contractAddress,
+                predicate: terms.predicate, allowedMask, schema: pair.schema, openingA: pair.openingA, openingB: pair.openingB,
+                contentRootA: data.contentRootA?.toLowerCase() ?? null, contentRootB: data.contentRootB?.toLowerCase() ?? null,
+                schemaId: data.schemaId?.toLowerCase() ?? null, validUntil: input.validUntil ?? null
+            },
+            command: {
+                op: 'documentIntegrityWorkflow', predicateAttestationId: row.ID, validUntil: resolveClaimValidUntil(input.validUntil),
+                payloadHashA, payloadHashB: pair.payloadHashB, attesterIdA, attesterIdB,
+                contractAddress: input.contractAddress, contractName: input.compiledRef, allowedMask,
+                schema: pair.schema, openingA: pair.openingA, openingB: pair.openingB,
+                contentRootA: data.contentRootA?.toLowerCase(), contentRootB: data.contentRootB?.toLowerCase(),
+                schemaId: data.schemaId?.toLowerCase(), sponsorSessionId: feeSponsor
+            } satisfies ContractCommandV1
+        }));
     });
 
     srv.on(proveDocumentDiff, async (req) => {
         const data = req.data;
+        const input = await readRequestInput(req, () => {
+            const action = readPairAction(data);
+            return { ...action, k: readDiffCount(data.k, action.dims.width, ACTION_PARAMS) };
+        });
+        if (!input || !admitClaim(req, input.sessionId)) return;
+        const { payloadHashA, pair, k } = input;
 
-        const { validUntil: validUntilArg, error: validUntilError } = parseValidUntil(data.validUntil);
-        if (validUntilError) return req.reject(400, validUntilError);
-
-        if (!data.payloadHashA) return req.reject(400, 'payloadHashA is required');
-        if (!data.payloadHashB) return req.reject(400, 'payloadHashB is required');
-        if (data.payloadHashA.toLowerCase() === data.payloadHashB.toLowerCase()) {
-            return req.reject(400, 'payloadHashA and payloadHashB must differ (a document has no differences against itself)');
-        }
-        const { width: diffWidth } = vaultDims(data.contractName);
-        if (data.k === undefined || data.k === null) return req.reject(400, 'k is required');
-        if (!Number.isInteger(data.k) || data.k < 1 || data.k > diffWidth) {
-            return req.reject(400, `k must be an integer in 1..${diffWidth} (minimum differing slots)`);
-        }
-        const docPair = parseDocPairInputs(req, data.schema, data.openingA, data.openingB, diffWidth);
-        if (!docPair) return;
-        if ((data.contentRootA || data.contentRootB) && !data.schemaId) {
-            return req.reject(400, 'schemaId is required when anchoring a content root (anchorContentRoot anchors both)');
-        }
-        if (!data.sessionId) return req.reject(400, 'sessionId is required');
-        if (!data.contractAddress) return req.reject(400, 'contractAddress is required');
-
-        const compiledRef = vaultRef(data.contractName);
-
-        if (rejectIfMainnetBlocked(req)) return;
-        if (!checkRateClass('prove', data.sessionId, req)) return;
-
-        const attesterIdA = await resolveAttester(req, data.sessionId, data.attesterIdA, Boolean(data.contentRootA));
+        const attesterIdA = await resolveAttester(req, input.sessionId, data.attesterIdA, Boolean(data.contentRootA));
         if (!attesterIdA) return;
-        const attesterIdB = await resolveAttester(req, data.sessionId, data.attesterIdB ?? attesterIdA, Boolean(data.contentRootB));
+        const attesterIdB = await resolveAttester(req, input.sessionId, pair.attesterIdB ?? attesterIdA, Boolean(data.contentRootB));
         if (!attesterIdB) return;
-        const predicateAttestationId = cds.utils.uuid();
-        const insertedAt = new Date().toISOString();
-        const insertRows = INSERT.into(PredicateAttestations).entries({
-            ID: predicateAttestationId,
-            payloadHash: data.payloadHashA.toLowerCase(),
-            attesterId: attesterIdA,
-            contractAddress: data.contractAddress,
-            predicate: 'documentDiff',
-            op: null,
-            threshold: null,
-            k: data.k,
-            unit: null,
-            fieldKey: null,
-            expectedDigest: null,
-            setRoot: null,
-            payloadHashB: data.payloadHashB.toLowerCase(),
-            attesterIdB,
-            allowedMask: null,
-            network: recordedNetworkId(),
-            contractName: compiledRef,
-            artifactDigest: artifactDigestOrNull(compiledRef),
-            provenTxHash: null,
-            provenAt: null,
-            userId: req.user?.id ?? null,
-            sessionId: data.sessionId,
-            createdAt: insertedAt,
-            modifiedAt: insertedAt
-        });
-
-        return runSubmission(req, async () => {
-            const facadeCfg = facadeConfigFromEnv();
-            await contractResolver(compiledRef);
-            await walletFactory({ sessionId: data.sessionId!, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
-            const sponsor = await resolveSponsorForRequest(req, data.sponsorSessionId);
-
-            const job = await startJobWithRows(db, PredicateAttestations, [predicateAttestationId], insertRows, () => startJob({
-                kind: 'proveDocumentDiff',
-                sessionId: data.sessionId!,
-                idempotencyKey: data.idempotencyKey,
-                request: {
-                    payloadHashA: data.payloadHashA!.toLowerCase(),
-                    payloadHashB: data.payloadHashB!.toLowerCase(),
-                    attesterIdA, attesterIdB,
-                    contractAddress: data.contractAddress,
-                    predicate: 'documentDiff',
-                    k: data.k,
-                    predicateAttestationId,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                idempotencyPayload: {
-                    payloadHashA: data.payloadHashA!.toLowerCase(), payloadHashB: data.payloadHashB!.toLowerCase(), attesterIdA, attesterIdB,
-                    contractAddress: data.contractAddress, predicate: 'documentDiff',
-                    k: data.k,
-                    schema: docPair.schema, openingA: docPair.openingA, openingB: docPair.openingB,
-                    contentRootA: data.contentRootA?.toLowerCase() ?? null,
-                    contentRootB: data.contentRootB?.toLowerCase() ?? null,
-                    schemaId: data.schemaId?.toLowerCase() ?? null,
-                    validUntil: validUntilArg ?? null,
-                    feeSponsor: sponsor?.sponsorSessionId ?? null
-                },
-                requestedBy: req.user?.id,
-                grantId: req.agentGrant?.ID,
-                commandVersion: 1,
-                encryptCommand: true,
-                command: {
-                    op: 'documentDiffWorkflow', predicateAttestationId, validUntil: resolveClaimValidUntil(validUntilArg),
-                    payloadHashA: data.payloadHashA!.toLowerCase(), payloadHashB: data.payloadHashB!.toLowerCase(), attesterIdA, attesterIdB,
-                    contractAddress: data.contractAddress!, contractName: compiledRef,
-                    k: data.k!,
-                    schema: docPair.schema, openingA: docPair.openingA, openingB: docPair.openingB,
-                    contentRootA: data.contentRootA?.toLowerCase(),
-                    contentRootB: data.contentRootB?.toLowerCase(),
-                    schemaId: data.schemaId?.toLowerCase(),
-                    sponsorSessionId: sponsor?.sponsorSessionId
-                }
-            }));
-
-            const stablePredicateId = job.originalRequest?.predicateAttestationId ?? predicateAttestationId;
-            return { jobId: job.jobId, status: job.status, predicateAttestationId: stablePredicateId };
-        });
+        const terms = { ...pair, attesterIdB, predicate: 'documentDiff' as const, k };
+        const row = claimRow(cds.utils.uuid(), terms, claimOwner(req, input, payloadHashA, attesterIdA), new Date().toISOString());
+        return startClaimJob(req, 'proveDocumentDiff', input, data, row, (feeSponsor) => ({
+            request: {
+                payloadHashA, payloadHashB: pair.payloadHashB, attesterIdA, attesterIdB, contractAddress: input.contractAddress,
+                predicate: terms.predicate, k
+            },
+            idempotencyPayload: {
+                payloadHashA, payloadHashB: pair.payloadHashB, attesterIdA, attesterIdB, contractAddress: input.contractAddress,
+                predicate: terms.predicate, k, schema: pair.schema, openingA: pair.openingA, openingB: pair.openingB,
+                contentRootA: data.contentRootA?.toLowerCase() ?? null, contentRootB: data.contentRootB?.toLowerCase() ?? null,
+                schemaId: data.schemaId?.toLowerCase() ?? null, validUntil: input.validUntil ?? null
+            },
+            command: {
+                op: 'documentDiffWorkflow', predicateAttestationId: row.ID, validUntil: resolveClaimValidUntil(input.validUntil),
+                payloadHashA, payloadHashB: pair.payloadHashB, attesterIdA, attesterIdB,
+                contractAddress: input.contractAddress, contractName: input.compiledRef, k,
+                schema: pair.schema, openingA: pair.openingA, openingB: pair.openingB,
+                contentRootA: data.contentRootA?.toLowerCase(), contentRootB: data.contentRootB?.toLowerCase(),
+                schemaId: data.schemaId?.toLowerCase(), sponsorSessionId: feeSponsor
+            } satisfies ContractCommandV1
+        }));
     });
 
     srv.on(proveClaims, async (req) => {
         const data = req.data;
-
-        const { validUntil: validUntilArg, error: validUntilError } = parseValidUntil(data.validUntil);
-        if (validUntilError) return req.reject(400, validUntilError);
-
-        if (!data.payloadHash) return req.reject(400, 'payloadHash is required');
-        if (data.contentRoot && !data.schemaId) {
-            return req.reject(400, 'schemaId is required when contentRoot is supplied (anchorContentRoot anchors both)');
-        }
-        if (!data.sessionId) return req.reject(400, 'sessionId is required');
-        const contractAddress = data.contractAddress;
-        if (!contractAddress) return req.reject(400, 'contractAddress is required');
-        if (!data.claims?.length) return req.reject(400, 'claims is required');
-
-        // At most 8 calls per transaction. Storing the contentRoot in the same batch uses one of them.
-        const maxClaims = data.contentRoot ? 7 : 8;
-        // `allowedValues` is the raw list of a membership claim, before the set is built.
-        // Document comparisons have no fieldKey or path. Document A is the batch payloadHash.
-        interface BatchClaim {
-            fieldKey?: string; siblings?: string[]; dirs?: boolean[];
-            predicate: ClaimPredicate; unit?: string;
-            value?: string; threshold?: string; opCode?: number;
-            expectedDigest?: string;
-            setRoot?: string; valueDigest?: string; setSiblings?: string[]; setDirs?: boolean[];
-            allowedValues?: string[];
-            salt?: string;
-            payloadHashB?: string; attesterIdB?: string; allowedMask?: number; k?: number;
-            schema?: SchemaSlotWire[]; openingA?: OpeningWire; openingB?: OpeningWire;
-        }
-        const parsePath = (sibs: unknown, ds: unknown, i: number, depth: number, sibName: string, dirName: string): InclusionPath =>
-            inclusionPathOrThrow(sibs, ds, depth, { siblings: `claims[${i}].${sibName}`, dirs: `claims[${i}].${dirName}` });
-        const { width: batchWidth, depth: batchDepth, maxMask: batchMaxMask } = vaultDims(data.contractName);
-        let claims: BatchClaim[];
-        try {
-            const v = data.claims;
-            if (v.length > maxClaims) {
-                return req.reject(400, `claims supports at most ${maxClaims} entries per batch` + (data.contentRoot ? ' (the contentRoot anchor occupies one of the 8 call slots)' : ''));
+        const input = await readRequestInput(req, () => {
+            const validUntil = readValidUntil(data.validUntil);
+            const payloadHash = readHash(data.payloadHash, 'payloadHash');
+            if (data.contentRoot && !data.schemaId) throw invalidArgument('schemaId is required when contentRoot is supplied (anchorContentRoot anchors both)');
+            const target = readTarget(data);
+            if (!data.claims?.length) throw invalidArgument('claims is required');
+            // Storing the contentRoot in the same transaction uses one of its calls.
+            const maxClaims = data.contentRoot ? MAX_BATCH_CALLS - 1 : MAX_BATCH_CALLS;
+            if (data.claims.length > maxClaims) {
+                throw invalidArgument(`claims supports at most ${maxClaims} entries per batch` + (data.contentRoot ? ` (the contentRoot anchor occupies one of the ${MAX_BATCH_CALLS} call slots)` : ''));
             }
-            claims = v.map((entry, i): BatchClaim => {
-                if (!entry || typeof entry !== 'object') throw new Error(`claims[${i}] must be an object`);
-                const parsed = parsePredicate(entry.predicate);
-                if (!parsed) throw new Error(`claims[${i}].predicate must be 'lessOrEqual', 'greaterOrEqual', 'bytesEquality', 'setMembership', 'documentIntegrity' or 'documentDiff'`);
-
-                if (parsed.kind === 'integrity' || parsed.kind === 'diff') {
-                    // A contentRoot sent with the batch belongs to document A. Document B's root must already be on-chain.
-                    if (typeof entry.payloadHashB !== 'string' || !HEX64_ANY_CASE_RE.test(entry.payloadHashB)) {
-                        throw new Error(`claims[${i}].payloadHashB must be 64 hex chars (32 bytes)`);
-                    }
-                    const payloadHashB = entry.payloadHashB.toLowerCase();
-                    if (entry.attesterIdB !== undefined && (typeof entry.attesterIdB !== 'string' || !HEX64_ANY_CASE_RE.test(entry.attesterIdB))) {
-                        throw new Error(`claims[${i}].attesterIdB must be 64 hex chars (32 bytes)`);
-                    }
-                    const attesterIdB = typeof entry.attesterIdB === 'string' ? entry.attesterIdB.toLowerCase() : undefined;
-                    if (payloadHashB === data.payloadHash!.toLowerCase()) {
-                        throw new Error(`claims[${i}].payloadHashB must differ from the batch payloadHash`);
-                    }
-                    const schema = validateSchemaSlots(entry.schema, `claims[${i}].schema`, batchWidth);
-                    const openingA = validateOpening(entry.openingA, `claims[${i}].openingA`, batchWidth);
-                    const openingB = validateOpening(entry.openingB, `claims[${i}].openingB`, batchWidth);
-                    if (parsed.kind === 'integrity') {
-                        const allowedMask = entry.allowedMask === undefined || entry.allowedMask === null ? null : coerceMask(entry.allowedMask);
-                        if (allowedMask === null || allowedMask < 0 || allowedMask > batchMaxMask) {
-                            throw new Error(`claims[${i}].allowedMask must be an integer in 0..${batchMaxMask}`);
-                        }
-                        if (allowedMask === batchMaxMask) {
-                            throw new Error(`claims[${i}].allowedMask ${batchMaxMask} permits every slot to differ; the claim would be vacuous`);
-                        }
-                        if (isVacuousMask(allowedMask, schema)) {
-                            throw new Error(`claims[${i}].allowedMask frees every real (non-padding) schema slot; the claim would be vacuous`);
-                        }
-                        return {
-                            predicate: 'documentIntegrity', payloadHashB, attesterIdB, allowedMask,
-                            schema, openingA, openingB
-                        };
-                    }
-                    const k = entry.k;
-                    if (k === null || k === undefined || !Number.isInteger(k) || k < 1 || k > batchWidth) {
-                        throw new Error(`claims[${i}].k must be an integer in 1..${batchWidth}`);
-                    }
-                    return {
-                        predicate: 'documentDiff', payloadHashB, attesterIdB, k,
-                        schema, openingA, openingB
-                    };
-                }
-
-                if (typeof entry.fieldKey !== 'string' || !HEX64_ANY_CASE_RE.test(entry.fieldKey)) {
-                    throw new Error(`claims[${i}].fieldKey must be 64 hex chars (32 bytes)`);
-                }
-                const contentPath = parsePath(entry.siblings, entry.dirs, i, batchDepth, 'siblings', 'dirs');
-                if (typeof entry.salt !== 'string' || !HEX64_ANY_CASE_RE.test(entry.salt)) {
-                    throw new Error(`claims[${i}].salt must be 64 hex chars (32 bytes; v4 salted leaves)`);
-                }
-                const base = {
-                    fieldKey: entry.fieldKey.toLowerCase(),
-                    salt: entry.salt.toLowerCase(),
-                    siblings: contentPath.siblings,
-                    dirs: contentPath.dirs,
-                    predicate: parsed.predicate,
-                    unit: typeof entry.unit === 'string' && entry.unit.length > 0 ? entry.unit : undefined
-                };
-
-                if (parsed.kind === 'equality') {
-                    const expectedValue = typeof entry.expectedValue === 'string' && entry.expectedValue.length > 0 ? entry.expectedValue : null;
-                    const expectedDigest = typeof entry.expectedDigest === 'string' && entry.expectedDigest.length > 0 ? entry.expectedDigest : null;
-                    if ((expectedValue === null) === (expectedDigest === null)) throw new Error(`claims[${i}]: pass exactly one of expectedValue / expectedDigest`);
-                    if (expectedDigest !== null && !HEX64_ANY_CASE_RE.test(expectedDigest)) throw new Error(`claims[${i}].expectedDigest must be 64 hex chars (32 bytes)`);
-                    return { ...base, expectedDigest: expectedDigest !== null ? expectedDigest.toLowerCase() : blake2b256Hex(expectedValue!) };
-                }
-
-                if (parsed.kind === 'membership') {
-                    const value = typeof entry.value === 'string' && entry.value.length > 0 ? entry.value : null;
-                    const digest = typeof entry.valueDigest === 'string' && entry.valueDigest.length > 0 ? entry.valueDigest : null;
-                    if ((value === null) === (digest === null)) throw new Error(`claims[${i}]: pass exactly one of value / valueDigest`);
-                    if (digest !== null && !HEX64_ANY_CASE_RE.test(digest)) throw new Error(`claims[${i}].valueDigest must be 64 hex chars (32 bytes)`);
-                    const valueDigest = digest !== null ? digest.toLowerCase() : blake2b256Hex(value!);
-                    const hasAllowed = Array.isArray(entry.allowedValues);
-                    const hasSetPath = !!(entry.setRoot || entry.setSiblings || entry.setDirs);
-                    if (hasAllowed && hasSetPath) throw new Error(`claims[${i}]: pass either allowedValues or setRoot + setSiblings + setDirs, not both`);
-                    if (hasAllowed) {
-                        if ((entry.allowedValues as unknown[]).length === 0 || (entry.allowedValues as unknown[]).some(x => typeof x !== 'string' || x.length === 0)) {
-                            throw new Error(`claims[${i}].allowedValues must be a non-empty array of non-empty strings`);
-                        }
-                        if ((entry.allowedValues as unknown[]).length > 1024) {
-                            throw new Error(`claims[${i}].allowedValues supports at most 1024 raw entries (64 distinct values)`);
-                        }
-                        return { ...base, valueDigest, allowedValues: entry.allowedValues as string[] };
-                    }
-                    if (!(entry.setRoot && entry.setSiblings && entry.setDirs)) {
-                        throw new Error(`claims[${i}]: allowedValues or setRoot + setSiblings + setDirs is required`);
-                    }
-                    if (typeof entry.setRoot !== 'string' || !HEX64_ANY_CASE_RE.test(entry.setRoot)) throw new Error(`claims[${i}].setRoot must be 64 hex chars (32 bytes)`);
-                    const setPath = parsePath(entry.setSiblings, entry.setDirs, i, SET_DEPTH, 'setSiblings', 'setDirs');
-                    return { ...base, valueDigest, setRoot: entry.setRoot.toLowerCase(), setSiblings: setPath.siblings, setDirs: setPath.dirs };
-                }
-
-                const valueBig = readUnsignedArg(entry.value, `claims[${i}].value`, UINT64_MAX, VALUE_EXCEEDS);
-                if (typeof valueBig === 'string') throw new Error(valueBig);
-                const thresholdBig = readUnsignedArg(entry.threshold, `claims[${i}].threshold`, UINT64_MAX, VALUE_EXCEEDS);
-                if (typeof thresholdBig === 'string') throw new Error(thresholdBig);
-                return { ...base, value: valueBig.toString(), threshold: thresholdBig.toString(), opCode: parsed.opCode! };
-            });
-        } catch (e: unknown) {
-            return req.reject(400, e instanceof Error && /^claims\[/.test(e.message) ? e.message : 'claims entries must match the predicate\'s inputs');
-        }
-
-        const compiledRef = vaultRef(data.contractName);
+            const dims = vaultDims(data.contractName);
+            return { validUntil, payloadHash, ...target, parsedClaims: data.claims.map((entry, i) => readBatchClaim(entry, i, payloadHash, dims)) };
+        });
+        if (!input) return;
+        const { payloadHash, compiledRef } = input;
 
         // Build the sets first. Duplicate removal needs the set root, and a value
         // missing from the list must not count against the rate limit.
-        if (claims.some(c => c.allowedValues)) {
-            let pure;
-            try {
-                pure = await pureCircuitsLoader(compiledRef);
-            } catch (err) {
-                if (err instanceof PureCircuitsUnavailableError) return req.reject(404, err.message);
-                throw err;
+        let pure: Promise<SetPureCircuits> | undefined;
+        const loadPure = () => (pure ??= pureCircuitsLoader(compiledRef));
+        const claims = await readRequestInput(req, async () => {
+            const built: BatchClaimTerms[] = [];
+            for (const [i, c] of input.parsedClaims.entries()) {
+                if (c.predicate !== 'setMembership') { built.push(c); continue; }
+                const set = await membershipSet(c, loadPure, batchEntryParams(i));
+                built.push({ fieldKey: c.fieldKey, salt: c.salt, siblings: c.siblings, dirs: c.dirs, predicate: c.predicate, valueDigest: c.valueDigest, ...set });
             }
-            for (let i = 0; i < claims.length; i++) {
-                const c = claims[i];
-                if (!c.allowedValues) continue;
-                let member;
-                try {
-                    member = membershipPathFor(c.allowedValues, c.valueDigest!, pure);
-                } catch (err) {
-                    return req.reject(400, `claims[${i}]: ${(err as Error).message}`);
-                }
-                if (!member) return req.reject(400, `claims[${i}]: value is not in the allowed list`);
-                c.setRoot = member.setRoot;
-                c.setSiblings = member.setSiblings;
-                c.setDirs = member.setDirs;
-                delete c.allowedValues;
-            }
-        }
+            return built;
+        });
+        if (!claims) return;
 
         if (rejectIfMainnetBlocked(req)) return;
-        const attesterId = await resolveAttester(req, data.sessionId, data.attesterId, Boolean(data.contentRoot));
+        const attesterId = await resolveAttester(req, input.sessionId, data.attesterId, Boolean(data.contentRoot));
         if (!attesterId) return;
         // A comparison without `attesterIdB` reads document B under the batch attester. Naming it makes equal claims equal.
         for (const c of claims) {
@@ -816,7 +355,7 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
         // Drop duplicate claims. Proving one twice only costs time.
         // The tuple has the same fields as the claim stored on-chain.
         const seenTuples = new Set<string>();
-        const uniqueClaims: BatchClaim[] = [];
+        const uniqueClaims: BatchClaimTerms[] = [];
         for (const c of claims) {
             const tuple = c.predicate === 'bytesEquality' ? `${c.fieldKey}|eq|${c.expectedDigest}`
                 : c.predicate === 'setMembership' ? `${c.fieldKey}|set|${c.setRoot}`
@@ -830,84 +369,53 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
         const droppedDuplicates = claims.length - uniqueClaims.length;
 
         // Each claim counts against the rate limit, so a batch cannot bypass it.
-        if (!checkRateClass('prove', data.sessionId, req, uniqueClaims.length)) return;
+        if (!checkRateClass('prove', input.sessionId, req, uniqueClaims.length)) return;
 
         const insertedAt = new Date().toISOString();
-        const rowedClaims = uniqueClaims.map(c => ({ ...c, predicateAttestationId: cds.utils.uuid() }));
-        const insertRows = INSERT.into(PredicateAttestations).entries(rowedClaims.map(c => ({
-            ID: c.predicateAttestationId,
-            payloadHash: data.payloadHash!.toLowerCase(),
-            attesterId,
-            contractAddress,
-            predicate: c.predicate,
-            op: c.opCode ?? null,
-            threshold: c.threshold ?? null,
-            k: c.predicate === 'documentDiff' ? c.k ?? null : null,
-            unit: c.unit ?? null,
-            fieldKey: c.fieldKey ?? null,
-            expectedDigest: c.expectedDigest ?? null,
-            setRoot: c.setRoot ?? null,
-            payloadHashB: c.payloadHashB ?? null,
-            attesterIdB: c.attesterIdB ?? null,
-            allowedMask: c.allowedMask ?? null,
-            network: recordedNetworkId(),
-            contractName: compiledRef,
-            artifactDigest: artifactDigestOrNull(compiledRef),
-            provenTxHash: null,
-            provenAt: null,
-            userId: req.user?.id ?? null,
-            sessionId: data.sessionId,
-            createdAt: insertedAt,
-            modifiedAt: insertedAt
-        })));
+        const rowedClaims: BatchClaimCommand[] = uniqueClaims.map(c => ({ ...c, predicateAttestationId: cds.utils.uuid() }));
+        const owner = claimOwner(req, input, payloadHash, attesterId);
+        const insertRows = INSERT.into(PredicateAttestations).entries(rowedClaims.map(c => claimRow(c.predicateAttestationId, c, owner, insertedAt)));
 
         return runSubmission(req, async () => {
             const facadeCfg = facadeConfigFromEnv();
             await contractResolver(compiledRef);
-            await walletFactory({ sessionId: data.sessionId!, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
+            await walletFactory({ sessionId: input.sessionId, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
             const sponsor = await resolveSponsorForRequest(req, data.sponsorSessionId);
 
-            // Each claim lists every field; the ones its predicate does not use are null.
             const publicClaims = rowedClaims.map((c): IssuedClaim => {
-                const is = (p: string) => c.predicate === p;
-                const numeric = !['bytesEquality', 'setMembership', 'documentIntegrity', 'documentDiff'].includes(c.predicate);
-                return {
-                    predicateAttestationId: c.predicateAttestationId, fieldKey: c.fieldKey ?? null, predicate: c.predicate,
-                    threshold: numeric ? c.threshold ?? null : null, unit: numeric ? c.unit ?? null : null,
-                    expectedDigest: is('bytesEquality') ? c.expectedDigest ?? null : null,
-                    setRoot: is('setMembership') ? c.setRoot ?? null : null,
-                    payloadHashB: is('documentIntegrity') || is('documentDiff') ? c.payloadHashB ?? null : null,
-                    allowedMask: is('documentIntegrity') ? c.allowedMask ?? null : null,
-                    k: is('documentDiff') ? c.k ?? null : null
-                };
+                const { fieldKey, threshold, unit, expectedDigest, setRoot, payloadHashB, allowedMask, k } = claimColumns(c);
+                return { predicateAttestationId: c.predicateAttestationId, fieldKey, predicate: c.predicate, threshold, unit, expectedDigest, setRoot, payloadHashB, allowedMask, k };
             });
             const job = await startJobWithRows(db, PredicateAttestations, rowedClaims.map(c => c.predicateAttestationId), insertRows, () => startJob({
                 kind: 'proveClaims',
-                sessionId: data.sessionId!,
+                sessionId: input.sessionId,
                 idempotencyKey: data.idempotencyKey,
                 request: {
-                    payloadHash: data.payloadHash!.toLowerCase(),
+                    payloadHash,
                     attesterId,
-                    contractAddress: data.contractAddress,
+                    contractAddress: input.contractAddress,
                     claimCount: rowedClaims.length,
                     claims: publicClaims,
                     feeSponsor: sponsor?.sponsorSessionId ?? null
                 },
                 idempotencyPayload: {
-                    payloadHash: data.payloadHash!.toLowerCase(),
+                    payloadHash,
                     attesterId,
-                    contractAddress: data.contractAddress,
+                    contractAddress: input.contractAddress,
                     contentRoot: data.contentRoot?.toLowerCase() ?? null,
                     schemaId: data.schemaId?.toLowerCase() ?? null,
-                    claims: uniqueClaims.map(c => ({
-                        fieldKey: c.fieldKey, predicate: c.predicate, threshold: c.threshold, unit: c.unit ?? null,
-                        value: c.value, expectedDigest: c.expectedDigest,
-                        setRoot: c.setRoot, valueDigest: c.valueDigest,
-                        salt: c.salt, siblings: c.siblings, dirs: c.dirs,
-                        payloadHashB: c.payloadHashB, attesterIdB: c.attesterIdB === attesterId ? undefined : c.attesterIdB, allowedMask: c.allowedMask, k: c.k,
-                        schema: c.schema, openingA: c.openingA, openingB: c.openingB
-                    })),
-                    validUntil: validUntilArg ?? null,
+                    claims: uniqueClaims.map((claim) => {
+                        const c: ClaimFields = claim;
+                        return {
+                            fieldKey: c.fieldKey, predicate: c.predicate, threshold: c.threshold, unit: c.unit ?? null,
+                            value: c.value, expectedDigest: c.expectedDigest,
+                            setRoot: c.setRoot, valueDigest: c.valueDigest,
+                            salt: c.salt, siblings: c.siblings, dirs: c.dirs,
+                            payloadHashB: c.payloadHashB, attesterIdB: c.attesterIdB === attesterId ? undefined : c.attesterIdB, allowedMask: c.allowedMask, k: c.k,
+                            schema: c.schema, openingA: c.openingA, openingB: c.openingB
+                        };
+                    }),
+                    validUntil: input.validUntil ?? null,
                     feeSponsor: sponsor?.sponsorSessionId ?? null
                 },
                 requestedBy: req.user?.id,
@@ -915,25 +423,15 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
                 commandVersion: 1,
                 encryptCommand: true,
                 command: {
-                    op: 'fieldPredicateBatchWorkflow', validUntil: resolveClaimValidUntil(validUntilArg),
-                    payloadHash: data.payloadHash!.toLowerCase(),
+                    op: 'fieldPredicateBatchWorkflow', validUntil: resolveClaimValidUntil(input.validUntil),
+                    payloadHash,
                     attesterId,
-                    contractAddress: data.contractAddress!,
+                    contractAddress: input.contractAddress,
                     contractName: compiledRef,
                     contentRoot: data.contentRoot?.toLowerCase(), schemaId: data.schemaId?.toLowerCase(),
-                    claims: rowedClaims.map(c => ({
-                        predicateAttestationId: c.predicateAttestationId,
-                        fieldKey: c.fieldKey, predicate: c.predicate, threshold: c.threshold,
-                        opCode: c.opCode, unit: c.unit, value: c.value,
-                        expectedDigest: c.expectedDigest,
-                        setRoot: c.setRoot, valueDigest: c.valueDigest,
-                        setSiblings: c.setSiblings, setDirs: c.setDirs,
-                        salt: c.salt, siblings: c.siblings, dirs: c.dirs,
-                        payloadHashB: c.payloadHashB, attesterIdB: c.attesterIdB, allowedMask: c.allowedMask, k: c.k,
-                        schema: c.schema, openingA: c.openingA, openingB: c.openingB
-                    })),
+                    claims: rowedClaims,
                     sponsorSessionId: sponsor?.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             }));
 
             // A repeated request reuses the first job and returns its rows.
@@ -966,14 +464,13 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
             included = await landedOnChain(db, row.provenTxHash);
         }
 
-        const rowNetwork = row.network && (VALID_NIGHTGATE_NETWORKS as readonly string[]).includes(row.network)
-            ? row.network as NightgateNetwork
-            : undefined;
+        const rowNetwork = isNightgateNetwork(row.network) ? row.network : undefined;
         let stateChecked = false;
         let current = false;
         if (liveProviderConfigured(rowNetwork) && row.contractAddress && row.payloadHash) {
-            stateChecked = true;
-            current = await verifyPredicateViaState(row);
+            const reading = await runVerify(req, () => verifyPredicateViaState(row));
+            stateChecked = reading !== null;
+            current = reading === true;
         }
 
         // A field the predicate does not use is null, never 0 or empty text: both would read as a claim.

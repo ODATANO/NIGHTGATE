@@ -1,19 +1,19 @@
-import cds from '@sap/cds';
-import type { ActionRequest } from '@sap/cds';
+import cds, { type ActionRequest } from '@sap/cds';
 
 import { registerWalletSessionHandlers, startSessionCleanup } from './sessions/wallet-sessions';
 import { attachAgentGrantEnforcement, registerAgentGrantHandlers, awaitAgentPrincipal } from './sessions/agent-grants';
 import { attachRuntimeGate, attachReadLimits } from './utils/runtime-gate';
 import { attachIndexedReads } from './utils/indexed-reads';
 import { attachHexInput } from './utils/hex-input';
-import { attachInt64Results } from './utils/numbers';
+import { attachExactNumberAnswers } from './utils/numbers';
 import { registerSubmissionHandlers } from './submission/handlers';
 import { registerDocumentProofHandlers } from './submission/document-proof';
 import { receiptForJob } from './submission/receipts';
 import { getJobById, runWithoutAmbientTx } from './submission/background-jobs';
+import { MAX_REQUEUES } from './submission/job-store';
 import { jobResultObject } from './submission/job-json';
 import { storedChainSegments } from './submission/job-reconciliation';
-import { LONG_POLL_MAX_MS, holdUntil, waiterPool } from './utils/long-poll';
+import { holdUntil, waiterPool } from './utils/long-poll';
 import { contractStateAt, ledgerParametersAt, IndexerBudgetExhausted, IndexerBehind, IndexerUnavailable, type ContractStateFetcher, type FetchedContractState, type LedgerParametersFetcher } from './crawler/contract-state';
 import { fetchContractState, fetchLedgerParameters } from './crawler/indexer-supplement';
 import { normalizeIdentifier } from './crawler/transaction-identifiers';
@@ -24,25 +24,27 @@ import { parseExtrinsicCall } from './utils/scale';
 import { getNightgateConfig, resolveNightgateRuntimeConfig } from './utils/nightgate-config';
 import { RateLimiter } from './utils/rate-limiter';
 import { configNumber } from './utils/config';
-import { bareHex } from './utils/hex-patterns';
+import { bareHex, HEX_RE } from './utils/hex-patterns';
 import { rejectRateLimited } from './utils/rate-classes';
 import { Blocks, Transactions, TransactionIdentifiers, TransactionResults, TransactionSegments, type TransactionResult, type TransactionSegment, type Transaction as IndexedTransaction, type BackgroundJob } from '#cds-models/midnight';
 import { normalizeHttpError } from './utils/http-errors';
-import { messageWithoutUrls } from './utils/errors';
 import { getJobStatus, Block, ContractState, Transaction, Transactions as ServedTransactions } from '#cds-models/NightgateService';
 import { narrowRead } from './utils/request-types';
+
+type JobStatusAnswer = NonNullable<Awaited<ReturnType<typeof getJobStatus>>>;
 
 // One limit for all callers of this server, because an indexer may block the host's IP after too many requests.
 let stateAtLimiter: RateLimiter | null = null;
 const stateAtIndexerLimiter = (): RateLimiter =>
     (stateAtLimiter ??= new RateLimiter({ windowMs: 1000, maxRequests: configNumber('NIGHTGATE_STATE_AT_INDEXER_RATE') }));
 
-// Equal requests share one indexer read. A state at a fixed height is kept briefly; the newest state never is.
-const STATE_AT_CACHE_MS = 5_000;
 /** Limit and skip of a list function. The model checks their ranges, at most 5000 rows per call. */
 function listPage(data: { limit?: number | null; skip?: number | null }, defaultLimit: number): { limit: number; skip: number } {
     return { limit: data.limit ?? defaultLimit, skip: data.skip ?? 0 };
 }
+
+// Equal requests share one indexer read. A state at a fixed height is kept briefly; the newest state never is.
+const STATE_AT_CACHE_MS = 5_000;
 const stateAtInFlight = new Map<string, Promise<FetchedContractState | null>>();
 const stateAtCache = new Map<string, { at: number; value: FetchedContractState }>();
 
@@ -116,7 +118,7 @@ async function indexedTxIdOf(db: cds.DatabaseService, txHash: string | null | un
 /** The ledger hash of a job stored with its identifier alone, from the local index. Null when the index does not have the transaction. */
 async function indexedHashOf(db: cds.DatabaseService, txId: string | null | undefined): Promise<string | null> {
     const value = normalizeIdentifier(String(txId ?? ''));
-    if (!value || !/^[0-9a-f]+$/.test(value)) return null;
+    if (!HEX_RE.test(value)) return null;
     return (await locateByTxId(db, value))?.txHash ?? null;
 }
 
@@ -128,6 +130,15 @@ function indexerUrls(): string[] {
 // Parameters change rarely, and a build on outdated ones is refused without a fee. So a short cache spares the indexer budget.
 const PARAMETERS_CACHE_MS = 30_000;
 const parametersCache = new Map<string, { at: number; value: string }>();
+
+/** Test seam: a full indexer budget and no kept answers. */
+export function __resetIndexerReadsForTests(): void {
+    stateAtLimiter?.reset();
+    stateAtCache.clear();
+    parametersCache.clear();
+    finalStates.clear();
+    finalStateBytes = 0;
+}
 
 /** Counts against the same budget as a state read. Only a database without stored parameters asks. */
 function fetchLedgerParametersFromIndexers(): LedgerParametersFetcher {
@@ -150,7 +161,7 @@ function fetchLedgerParametersFromIndexers(): LedgerParametersFetcher {
                 lastError = err;
             }
         }
-        throw new IndexerUnavailable(lastError ?? new Error('no indexer configured'));
+        throw new IndexerUnavailable(`the ledger parameters at ${height == null ? 'the chain tip' : `height ${height}`}`, lastError ?? new Error('no indexer configured'));
     };
 }
 
@@ -165,7 +176,8 @@ function fetchContractStateFromIndexers(db: cds.DatabaseService): ContractStateF
                 lastError = err;
             }
         }
-        throw new IndexerUnavailable(lastError ?? new Error('no indexer configured'));
+        const what = height == null ? `the newest state of contract ${address}` : `the state of contract ${address} at height ${height}`;
+        throw new IndexerUnavailable(what, lastError ?? new Error('no indexer configured'));
     };
     return async (address, height) => {
         const key = `${address}:${height ?? 'newest'}`;
@@ -195,20 +207,14 @@ function fetchContractStateFromIndexers(db: cds.DatabaseService): ContractStateF
     };
 }
 
-/** Answers a used-up indexer budget with 429 and a failed indexer with 502. Any other error is rethrown. */
-function rejectIndexerFailure(req: ActionRequest<unknown, unknown>, err: unknown, what: string) {
-    if (err instanceof IndexerBudgetExhausted) {
-        const limiter = stateAtIndexerLimiter();
-        return rejectRateLimited(req, {
-            name: 'indexer-budget', limit: limiter.maxRequests,
-            windowSeconds: limiter.windowMs / 1000, retryAfterMs: err.retryAfterMs
-        });
-    }
-    if (!(err instanceof IndexerUnavailable)) throw err;
-    // CAP hides 5xx messages in production. The indexer's error stays visible, with URLs removed because they can carry keys.
-    const cause = messageWithoutUrls(err, '<indexer>');
-    const upstream = { status: 502, code: 'BAD_GATEWAY', message: `indexer could not serve ${what}: ${cause}`, $sanitize: false };
-    return req.reject(upstream);
+/** Answers a used-up indexer budget with the one 429, its headers and its count. Any other error is rethrown. */
+function rejectIndexerBudget(req: ActionRequest<unknown, unknown>, err: unknown) {
+    if (!(err instanceof IndexerBudgetExhausted)) throw err;
+    const limiter = stateAtIndexerLimiter();
+    return rejectRateLimited(req, {
+        name: 'indexer-budget', limit: limiter.maxRequests,
+        windowSeconds: limiter.windowMs / 1000, retryAfterMs: err.retryAfterMs
+    });
 }
 
 export default class NightgateService extends cds.ApplicationService {
@@ -226,15 +232,7 @@ export default class NightgateService extends cds.ApplicationService {
         attachReadLimits(this, ['byHash', 'byTxId', 'ledgerTransaction', 'stateAt', 'ledgerParametersAt'], ['getJobStatus']);
         attachHexInput(this);
         attachIndexedReads(this, ['Blocks', 'Transactions', 'TransactionResults', 'TransactionFees', 'ContractActions', 'DustLedgerEvents']);
-        attachInt64Results(this);
-
-        this.on('READ', 'Blocks', async (req) => {
-            return await this.db.run(req.query) || [];
-        });
-
-        this.on('READ', 'Transactions', async (req) => {
-            return await this.db.run(req.query) || [];
-        });
+        attachExactNumberAnswers(this);
 
         this.on(Transaction.actions.byHash, 'Transactions', async (req) => {
             const { hash } = req.data;
@@ -275,18 +273,10 @@ export default class NightgateService extends cds.ApplicationService {
                 cds.ql.SELECT.one.from(Transactions).columns('raw', 'extrinsicHash').where`extrinsicHash = ${hash} or txHash = ${hash}`.orderBy('blockHeight desc', 'indexInBlock desc')
             );
             const raw = row ? await readCapBinary(row.raw) : null;
-            const call = raw ? parseExtrinsicCall('0x' + raw.toString('hex')) : null;
+            const call = raw ? parseExtrinsicCall(raw) : null;
             const payload = call ? extractLedgerPayload(call.buf, call.argsOffset) : null;
             if (!payload) return req.reject(404, `no indexed ledger transaction for ${hash}`);
             return { extrinsicHash: row?.extrinsicHash ?? null, ledgerTransaction: Buffer.from(payload).toString('base64') };
-        });
-
-        this.on('READ', 'ContractActions', async (req) => {
-            return await this.db.run(req.query) || [];
-        });
-
-        this.on('READ', 'ContractStates', async (req) => {
-            return await this.db.run(req.query) || [];
         });
 
         this.on(ContractState.actions.stateAt, 'ContractStates', async (req) => {
@@ -306,10 +296,8 @@ export default class NightgateService extends cds.ApplicationService {
                     // The cached answer predates the newest action. A retry must ask the indexer again.
                     stateAtCache.delete(`${err.address}:${err.height}`);
                     forgetFinalState(`${err.address}:${err.height}`);
-                    const behind = { status: 503, code: 'UNAVAILABLE', message: err.message, $sanitize: false };
-                    return req.reject(behind);
                 }
-                return rejectIndexerFailure(req, err, `the contract state at ${height == null ? 'its newest state' : `height ${height}`}`);
+                return rejectIndexerBudget(req, err);
             }
         });
 
@@ -324,12 +312,8 @@ export default class NightgateService extends cds.ApplicationService {
                 if (!snapshot) return req.reject(404, `no ledger parameters known at ${at == null ? 'the chain tip' : `height ${at}`}`);
                 return snapshot;
             } catch (err) {
-                return rejectIndexerFailure(req, err, `the ledger parameters at ${at == null ? 'the chain tip' : `height ${at}`}`);
+                return rejectIndexerBudget(req, err);
             }
-        });
-
-        this.on('READ', 'UnshieldedUtxos', async (req) => {
-            return await this.db.run(req.query) || [];
         });
 
         // A caller reads only its own rows. An admin reads all of them.
@@ -353,9 +337,6 @@ export default class NightgateService extends cds.ApplicationService {
         this.on(getJobStatus, async (req) => {
             const { jobId, sessionId, waitMs, untilChain } = req.data;
             if (!jobId) return req.reject(400, 'jobId is required');
-            if (waitMs != null && !(Number.isInteger(waitMs) && waitMs >= 0 && waitMs <= LONG_POLL_MAX_MS)) {
-                return req.reject(400, `waitMs must be an integer from 0 to ${LONG_POLL_MAX_MS}`);
-            }
 
             let job = await readJob(jobId);
             if (!job || (sessionId && job.sessionId !== sessionId)) {
@@ -383,7 +364,7 @@ export default class NightgateService extends cds.ApplicationService {
             }
             const txHash = job.txHash ?? await indexedHashOf(this.db, job.txId);
 
-            return {
+            const answer: JobStatusAnswer = {
                 jobId: job.ID,
                 kind: job.kind,
                 status: job.status,
@@ -391,7 +372,7 @@ export default class NightgateService extends cds.ApplicationService {
                 errorCode: job.errorCode,
                 errorMessage: job.errorMessage,
                 attempt: job.attempt,
-                maxAttempts: job.maxAttempts,
+                maxAttempts: MAX_REQUEUES + 1,
                 submissionId: job.submissionId,
                 txId: job.txId ?? await indexedTxIdOf(this.db, txHash),
                 txHash,
@@ -400,13 +381,14 @@ export default class NightgateService extends cds.ApplicationService {
                 blockHeight: job.blockHeight ?? null,
                 blockHash: job.blockHash ?? null,
                 chainSegments: storedChainSegments(job.chainSegments) ?? [],
-                queuedAt: job.queuedAt ?? job.createdAt,
+                queuedAt: job.queuedAt,
                 externalExecutionAt: job.externalExecutionAt,
                 submittedAt: job.submittedAt,
                 startedAt: job.startedAt,
                 finishedAt: job.finishedAt,
                 receipt: receiptForJob(job, txHash, String(resolveNightgateRuntimeConfig(getNightgateConfig()).network))
             };
+            return answer;
         });
 
         this._cleanupTimer = startSessionCleanup(this.db);

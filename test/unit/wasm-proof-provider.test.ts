@@ -1,10 +1,5 @@
-/**
- * Tests for srv/midnight/wasm-proof-provider.ts: the in-process replacement
- * for midnight-js's httpClientProofProvider under NIGHTGATE_PROVING_MODE=wasm.
- * The ESM SDK modules are stubbed at the import seam (same policy as every
- * other suite); the real zkir/ledger path is exercised by the live e2e
- * (npm run wasm-contract:e2e with a dead proof-server URL).
- */
+/** srv/midnight/wasm-proof-provider.ts, the in-process proof provider of NIGHTGATE_PROVING_MODE=wasm. The SDK modules are stubbed.
+ *  `npm run wasm-contract:e2e` with a dead proof server URL runs the real path. */
 
 const provingProvider = vi.hoisted(() => (vi.fn((..._args: any[]) => ({ check: vi.fn(async () => ['checked']), prove: vi.fn(async () => 'proof') }))));
 vi.mock('@midnightntwrk/zkir-v2', () => ({
@@ -49,20 +44,20 @@ beforeEach(() => {
     provingProvider.mockClear();
     createLedger9ProofProvider.mockClear();
     zkConfigToProvingKeyMaterial.mockClear();
-    fallbackLookupKey.mockClear();
+    fallbackLookupKey.mockReset();
     fallbackGetParams.mockClear();
-    delete process.env.NIGHTGATE_PROVING_MODE;
+    vi.stubEnv('NIGHTGATE_PROVING_MODE', undefined);
 });
 
 describe('isWasmProvingMode', () => {
     it('is false by default and for server', () => {
         expect(isWasmProvingMode()).toBe(false);
-        process.env.NIGHTGATE_PROVING_MODE = 'server';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'server');
         expect(isWasmProvingMode()).toBe(false);
     });
 
     it('is true for wasm (case/whitespace tolerant)', () => {
-        process.env.NIGHTGATE_PROVING_MODE = ' WASM ';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', ' WASM ');
         expect(isWasmProvingMode()).toBe(true);
     });
 });
@@ -142,6 +137,5 @@ describe('buildWasmProofProvider: the zkir runtime follows the circuit file', ()
         await runtime.prove(new Uint8Array(1), 'midnight/dust/spend', 1n);
         expect(v2Runtime.prove).toHaveBeenCalledWith(expect.any(Uint8Array), 'midnight/dust/spend', 1n);
         expect(v3Runtime.prove).not.toHaveBeenCalled();
-        fallbackLookupKey.mockImplementation((async () => ({ fallback: true })) as any);
     });
 });

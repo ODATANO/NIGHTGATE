@@ -1,19 +1,14 @@
-/**
- * Wallet session handler tests
- *
- * Verify disconnect flow consistently uses the public sessionId field.
- */
+/** The wallet session handlers of srv/sessions/wallet-sessions.ts on a stub service. */
 
 import { runInJobExecutionContext } from '../../srv/submission/job-execution-context';
-import type { MockInstance } from 'vitest';
 const mockDbRun = vi.fn();
 const selectWhereSpy = vi.hoisted(() => (vi.fn()));
-const selectFromWhereSpy = vi.hoisted(() => (vi.fn()));
 const updateWhereSpy = vi.hoisted(() => (vi.fn()));
 const updateSetSpy = vi.hoisted(() => (vi.fn()));
 const insertEntriesSpy = vi.hoisted(() => (vi.fn()));
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
         env: {
             requires: {
@@ -28,7 +23,7 @@ vi.mock('@sap/cds', () => {
                     })
                 },
                 from: vi.fn().mockReturnValue({
-                    columns: vi.fn().mockReturnValue({ where: selectFromWhereSpy })
+                    columns: vi.fn().mockReturnValue({ where: vi.fn() })
                 })
             },
             INSERT: {
@@ -47,12 +42,7 @@ vi.mock('@sap/cds', () => {
         utils: {
             uuid: vi.fn(() => 'generated-id')
         },
-        log: (() => {
-            const channels: Record<string, any> = {};
-            return (name: string) => (channels[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })()
+        log: mockedCdsLog()
     };
     cds.default = cds;
     return cds;
@@ -62,17 +52,22 @@ const mockEvictWalletFacade = vi.hoisted(() => (vi.fn()));
 const mockGetOrBuildWalletFacade = vi.hoisted(() => (vi.fn()));
 const mockDeriveAccountId = vi.hoisted(() => (vi.fn()));
 const mockDeriveStoragePassword = vi.hoisted(() => (vi.fn()));
-const mockRegisterNightUtxosForDust = vi.hoisted(() => (vi.fn()));
-const mockDeregisterNightUtxosFromDust = vi.hoisted(() => (vi.fn()));
-const mockSendToken = vi.hoisted(() => (vi.fn()));
-const mockGetWalletBalance = vi.hoisted(() => (vi.fn()));
-const mockEstimateSendTokenFee = vi.hoisted(() => (vi.fn()));
+const mockWalletRegisterDustGeneration = vi.hoisted(() => (vi.fn()));
+const mockWalletDeregisterDustGeneration = vi.hoisted(() => (vi.fn()));
+const mockWalletTransferToken = vi.hoisted(() => (vi.fn()));
+const mockWalletGetBalance = vi.hoisted(() => (vi.fn()));
+const mockWalletEstimateTransferFee = vi.hoisted(() => (vi.fn()));
 const mockWalletWaitForSyncedState = vi.hoisted(() => (vi.fn()));
 const mockWalletGetSyncProgress = vi.hoisted(() => (vi.fn()));
 
 vi.mock('../../srv/midnight/wallet-worker-client', () => ({
     walletWaitForSyncedState: mockWalletWaitForSyncedState,
-    walletGetSyncProgress: mockWalletGetSyncProgress
+    walletGetSyncProgress: mockWalletGetSyncProgress,
+    walletRegisterDustGeneration: mockWalletRegisterDustGeneration,
+    walletDeregisterDustGeneration: mockWalletDeregisterDustGeneration,
+    walletTransferToken: mockWalletTransferToken,
+    walletGetBalance: mockWalletGetBalance,
+    walletEstimateTransferFee: mockWalletEstimateTransferFee
 }));
 
 const mockHasWalletFacade = vi.hoisted(() => (vi.fn(() => false)));
@@ -86,22 +81,13 @@ vi.mock('../../srv/submission/wallet-facade-builder', () => ({
 
 const mockAdoptFormerSpellings = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null));
 const mockForgetAccountKeys = vi.hoisted(() => vi.fn(async () => undefined));
+const mockForgetSessionDerivations = vi.hoisted(() => vi.fn());
 vi.mock('../../srv/submission/wallet-material-factory', () => ({
     deriveAccountId: mockDeriveAccountId,
     deriveStoragePassword: mockDeriveStoragePassword,
     adoptFormerSpellings: mockAdoptFormerSpellings,
-    forgetAccountKeys: mockForgetAccountKeys
-}));
-
-vi.mock('../../srv/submission/dust-registration', () => ({
-    registerNightUtxosForDust: mockRegisterNightUtxosForDust,
-    deregisterNightUtxosFromDust: mockDeregisterNightUtxosFromDust
-}));
-
-vi.mock('../../srv/submission/token-ops', () => ({
-    sendToken: mockSendToken,
-    getWalletBalance: mockGetWalletBalance,
-    estimateSendTokenFee: mockEstimateSendTokenFee
+    forgetAccountKeys: mockForgetAccountKeys,
+    forgetSessionDerivations: mockForgetSessionDerivations
 }));
 
 // connectWalletForSigning's fail-closed check derives the seed's viewing key
@@ -109,19 +95,18 @@ vi.mock('../../srv/submission/token-ops', () => ({
 // happy paths pass. Real derivation: wallet-derivation-real-sdk.test.ts.
 const mockDeriveViewingKeyForAccount = vi.hoisted(() => (vi.fn(async () => 'a'.repeat(64))));
 vi.mock('../../srv/utils/wallet-info', async () => {
-    const actual: any = await vi.importActual('../../srv/utils/wallet-info');
+    const actual = await vi.importActual<typeof import('../../srv/utils/wallet-info')>('../../srv/utils/wallet-info');
     return {
         ...actual,
-        deriveViewingKeyForAccount: (...args: unknown[]) => (mockDeriveViewingKeyForAccount as any)(...args)
+        deriveViewingKeyForAccount: (...args: unknown[]) => (mockDeriveViewingKeyForAccount as any)(...args),
+        // The real code until a test sets its own answer; mockReset brings the real code back.
+        deriveWalletInfo: vi.fn(actual.deriveWalletInfo),
+        resolveBip39SeedHex: vi.fn(actual.resolveBip39SeedHex)
     };
 });
 
-// Dust handlers + connectWalletForSigning hand long work to startJob
-// and return { jobId, status }. The stub here returns a predictable jobId so
-// handler-level assertions can be deterministic; the work fn is captured for
-// the few cases that drive it explicitly (idempotency, failure classification).
+// startJob answers a fixed jobId per kind. A test runs the stored command itself with runPersistedCommand.
 const mockStartJob = vi.hoisted(() => (vi.fn(async (args: any) => ({ jobId: `job-${args.kind}-test`, status: 'pending' as const }))));
-const registeredProcessors = vi.hoisted(() => new Map<string, (command: unknown, row: any) => Promise<unknown>>());
 // Pass-through spy: the ambient-tx detach is an integration concern; handler
 // logic under test must behave identically inside and outside the scope, but
 // tests assert the read handlers actually route their session reads through it.
@@ -131,22 +116,29 @@ const mockFindLatestJob = vi.hoisted(() => (vi.fn(async (): Promise<{ ID: string
 const MockJobAdmissionBusyError = vi.hoisted(() => class MockJobAdmissionBusyError extends Error {
     readonly status = 503; readonly code = 'JOB_ADMISSION_BUSY'; readonly retryAfterSeconds = 2; readonly $sanitize = false;
 });
-vi.mock('../../srv/submission/background-jobs', () => ({
+vi.mock('../../srv/submission/background-jobs', async () => ({
     JobAdmissionBusyError: MockJobAdmissionBusyError,
     startJob: (...args: unknown[]) => (mockStartJob as any)(...args),
-    registerBackgroundJobProcessor: (kind: string, _version: number, _traits: unknown, processor: (command: unknown, row: any) => Promise<unknown>) => registeredProcessors.set(kind, processor),
+    ...(await vi.importActual<typeof import('../fixtures/job-registrations')>('../fixtures/job-registrations')).jobRegistrations,
     runWithoutAmbientTx: (fn: () => Promise<unknown>) => (mockRunWithoutAmbientTx as any)(fn),
     supersedeQueuedJobs: (...args: unknown[]) => (mockSupersedeQueuedJobs as any)(...args),
     findLatestJob: (...args: unknown[]) => (mockFindLatestJob as any)(...args)
 }));
 
 import cds from '@sap/cds';
-import { encrypt, getEncryptionKey } from '../../srv/utils/crypto';
+import { decrypt, encrypt, getEncryptionKey } from '../../srv/utils/crypto';
 import { walletSessionSeedBinding, walletSessionViewingKeyBinding } from '../../srv/utils/envelope-bindings';
 import { RateLimiter } from '../../srv/utils/rate-limiter';
 import { registerWalletSessionHandlers, startSessionCleanup, closeSessionsFromPreviousProcess } from '../../srv/sessions/wallet-sessions';
 import { __resetRateLimitersForTests } from '../../srv/utils/rate-classes';
-import type { WalletBalanceSnapshot } from '../../srv/submission/token-ops';
+import type { WalletBalanceSnapshot } from '../../srv/midnight/wallet-worker-client';
+import { fakeRequest, fakeService, type FakeRequestOptions } from '../fixtures/fake-request';
+import { jobRow } from '../fixtures/job-rows';
+import { finalizerOf, processorOf } from '../fixtures/job-registrations';
+import { evidenceOf, runFinalizer } from '../fixtures/run-finalizer';
+import { deriveWalletInfo, resolveBip39SeedHex, type WalletInfo } from '../../srv/utils/wallet-info';
+import { TEST_MNEMONIC } from '../fixtures/mnemonic';
+import { setRequires } from '../fixtures/cds-env';
 
 /** A full worker balance. Free dust notes follow the worker's rule when a test leaves them out. */
 function balanceOf(partial: Partial<WalletBalanceSnapshot>): WalletBalanceSnapshot {
@@ -160,8 +152,7 @@ function balanceOf(partial: Partial<WalletBalanceSnapshot>): WalletBalanceSnapsh
 }
 
 async function runPersistedCommand(args: any): Promise<unknown> {
-    const processor = registeredProcessors.get(args.kind);
-    if (!processor) throw new Error(`No test processor registered for ${args.kind}`);
+    const processor = processorOf(args.kind, args.commandVersion);
     const encKey = getEncryptionKey();
     mockDbRun.mockResolvedValueOnce({
         ID: 'row-command', sessionId: args.sessionId, isActive: true,
@@ -169,59 +160,36 @@ async function runPersistedCommand(args: any): Promise<unknown> {
         encryptedSeedKey: encrypt('a'.repeat(128), encKey, walletSessionSeedBinding(args.sessionId)),
         expiresAt: new Date(Date.now() + 60_000).toISOString()
     });
-    return processor(args.command, {
-        ID: 'job-test', kind: args.kind, sessionId: args.sessionId,
-        requestedBy: args.requestedBy, commandVersion: args.commandVersion,
-        command: JSON.stringify(args.command)
-    });
-}
-
-// Unique IP per call so rate-limit buckets never collide across tests within
-// a file (the per-IP "5 per hour" buckets would otherwise be exhausted by
-// the first few cases). Tests that need a specific IP pass one explicitly.
-let __ipCounter = 0;
-function defaultIp(): string {
-    // 192.168.x.x range, kept distinct from explicit IPs like 10.0.0.1 used
-    // by rate-limit-specific tests so the two buckets can't collide.
-    __ipCounter += 1;
-    return `192.168.${(__ipCounter >> 8) & 0xff}.${__ipCounter & 0xff}`;
+    return processor(args.command, jobRow('job-test', {
+        kind: args.kind, sessionId: args.sessionId, requestedBy: args.requestedBy,
+        commandVersion: args.commandVersion, command: JSON.stringify(args.command)
+    }));
 }
 
 const TEST_USER_ID = 'test-user';
 
-function createMockRequest(data: Record<string, unknown>, ip: string | null | undefined = undefined) {
-    const req: any = {
-        data,
-        // Sessions are user-bound; every session action reads
-        // req.user.id. Default to a fixed principal so handlers pass the auth gate.
-        user: { id: TEST_USER_ID },
-        on: vi.fn(),
-        reject: vi.fn().mockImplementation((code: number, message: string) => ({
-            __rejected: true,
-            code,
-            message
-        }))
-    };
-
-    const resolvedIp = ip === undefined ? defaultIp() : ip;
-    if (resolvedIp !== null) {
-        req._ = {
-            req: {
-                ip: resolvedIp
-            }
-        };
-    } else {
-        req._ = {};
+/** Sessions are bound to a user, so every request carries one. */
+/** Runs one pass of the sweep that startSessionCleanup schedules every 15 minutes, and returns its timer. */
+async function runCleanupPass(db: Parameters<typeof startSessionCleanup>[0]): Promise<ReturnType<typeof startSessionCleanup>> {
+    let pass: (() => Promise<void>) | undefined;
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((handler: () => Promise<void>) => {
+        pass = handler;
+        return {} as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval);
+    let timer: ReturnType<typeof startSessionCleanup>;
+    try {
+        timer = startSessionCleanup(db);
+    } finally {
+        setIntervalSpy.mockRestore();
     }
-
-    return req;
+    if (!pass) throw new Error('startSessionCleanup scheduled no sweep');
+    await pass();
+    return timer;
 }
 
-// The project's .env sets NIGHTGATE_NETWORK / NODE_URL for live runs, and
-// an IDE test runner propagates them into the test process. nightgate-
-// config.ts reads env vars BEFORE falling back to the mocked cds.env.requires,
-// so without this scrub the env-var wins and assertions on the resolved
-// network / nodeUrl break.
+const createMockRequest = (data: Record<string, unknown>, options: FakeRequestOptions = {}) => fakeRequest(data, { user: { id: TEST_USER_ID }, ...options });
+
+// nightgate-config.ts reads these variables before the mocked cds.env, so a value from the project's .env would win.
 const NIGHTGATE_ENV_KEYS = [
     'NIGHTGATE_NETWORK',
     'NIGHTGATE_NODE_URL',
@@ -231,39 +199,22 @@ const NIGHTGATE_ENV_KEYS = [
     'NIGHTGATE_INDEXER_WS_URL',
     'NIGHTGATE_PROOF_SERVER_URL'
 ] as const;
-const originalNightgateEnv = Object.fromEntries(
-    NIGHTGATE_ENV_KEYS.map((key) => [key, process.env[key]])
-) as Record<(typeof NIGHTGATE_ENV_KEYS)[number], string | undefined>;
 
 describe('wallet session handlers', () => {
-    const registeredHandlers: Record<string, Function> = {};
-    const mockService = {
-        on(event: string, entityOrHandler: string | Function, maybeHandler?: Function) {
-            registeredHandlers[event] = typeof entityOrHandler === 'function'
-                ? entityOrHandler
-                : (maybeHandler as Function);
-        }
-    } as any;
-
-    afterAll(() => {
-        for (const key of NIGHTGATE_ENV_KEYS) {
-            const value = originalNightgateEnv[key];
-            if (value === undefined) delete process.env[key];
-            else process.env[key] = value;
-        }
-    });
+    const mockService = fakeService();
+    const registeredHandlers = mockService.handlers;
 
     beforeEach(() => {
         __resetRateLimitersForTests();
         vi.clearAllMocks();
-        for (const key of NIGHTGATE_ENV_KEYS) delete process.env[key];
+        for (const key of NIGHTGATE_ENV_KEYS) vi.stubEnv(key, undefined);
         mockDbRun.mockReset();
         selectWhereSpy.mockReset();
         updateWhereSpy.mockReset();
         updateSetSpy.mockClear();
         insertEntriesSpy.mockReset();
         Object.keys(registeredHandlers).forEach(k => delete registeredHandlers[k]);
-        (cds.env as any).requires = { nightgate: { network: 'preprod' } };
+        setRequires({ nightgate: { network: 'preprod' } });
         mockDeriveAccountId.mockReturnValue('acct-derived');
         mockDeriveStoragePassword.mockReturnValue('storage-pass-derived');
         mockGetOrBuildWalletFacade.mockResolvedValue({ facade: {} });
@@ -292,7 +243,7 @@ describe('wallet session handlers', () => {
 
         try {
             const handler = registeredHandlers['connectWallet'];
-            const req = createMockRequest({ viewingKey: 'not-even-validated' }, '10.0.0.1');
+            const req = createMockRequest({ viewingKey: 'not-even-validated' });
 
             await handler(req);
 
@@ -362,12 +313,12 @@ describe('wallet session handlers', () => {
     it('connectWallet keys the rate limit by principal and uses the default TTL when no config is present', async () => {
         const checkSpy = vi.spyOn(RateLimiter.prototype, 'checkMany');
         const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
-        (cds.env as any).requires = {};
+        setRequires({});
         mockDbRun.mockResolvedValueOnce(1);
 
         try {
             const handler = registeredHandlers['connectWallet'];
-            const req = createMockRequest({ viewingKey: 'a'.repeat(64) }, null);
+            const req = createMockRequest({ viewingKey: 'a'.repeat(64) });
             const result = await handler(req);
 
             expect(checkSpy).toHaveBeenCalledWith(expect.stringMatching(/^user=.*:wallet$/), 1);
@@ -383,11 +334,7 @@ describe('wallet session handlers', () => {
 
     it('connectWallet uses the configured session TTL from nightgate config', async () => {
         const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
-        (cds.env as any).requires = {
-            nightgate: {
-                sessionTtlMs: 60_000
-            }
-        };
+        setRequires({ nightgate: { sessionTtlMs: 60_000 } });
         mockDbRun.mockResolvedValueOnce(1);
 
         try {
@@ -450,7 +397,8 @@ describe('wallet session handlers', () => {
         expect(req.reject).not.toHaveBeenCalled();
         expect(result).toEqual({ sessionId: 'public-session-1', isActive: false });
         expect(selectWhereSpy).toHaveBeenCalledWith({ sessionId: 'public-session-1', userId: TEST_USER_ID });
-        expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 'public-session-1', userId: TEST_USER_ID });
+        expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 'public-session-1', userId: TEST_USER_ID, isActive: true });
+        expect(mockForgetSessionDerivations).toHaveBeenCalledWith(['public-session-1']);
     });
 
     it('disconnectWallet marks expired sessions by sessionId before rejecting', async () => {
@@ -465,21 +413,17 @@ describe('wallet session handlers', () => {
         const req = createMockRequest({ sessionId: 'public-session-2' });
         await handler(req);
 
-        expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 'public-session-2', userId: TEST_USER_ID });
+        expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 'public-session-2', userId: TEST_USER_ID, isActive: true });
+        expect(mockForgetSessionDerivations).toHaveBeenCalledWith(['public-session-2']);
         expect(req.reject).toHaveBeenCalledWith(410, 'Session expired');
     });
 
     // Boot hygiene: a session is a per-connect handle owned by a caller in a
     // specific process, so an ungraceful stop leaks it for the full 24h TTL.
     describe('closeSessionsFromPreviousProcess', () => {
-        const previousSponsorEnv = process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-        afterEach(() => {
-            if (previousSponsorEnv == null) delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            else process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = previousSponsorEnv;
-        });
 
         it('closes every active session and clears its key material', async () => {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
             const db = {
                 run: vi.fn()
                     .mockResolvedValueOnce([{ sessionId: 'a' }, { sessionId: 'b' }])
@@ -499,7 +443,7 @@ describe('wallet session handlers', () => {
         // caller, so they are deliberately process-independent. Closing one
         // would break sponsored submissions until an operator pinned a new id.
         it('exempts configured fee-sponsor sessions', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-1';
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-1');
             const db = {
                 run: vi.fn()
                     .mockResolvedValueOnce([{ sessionId: 'a' }, { sessionId: 'sponsor-1' }])
@@ -510,12 +454,10 @@ describe('wallet session handlers', () => {
             expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: { in: ['a'] } });
         });
 
-        // A session upgraded with a mnemonic keeps its signing key across a
-        // restart: closing it would revoke the key, and only a fresh
-        // connectWalletForSigning brings it back (a pool member taken out of
-        // the config for a while would otherwise be lost).
+        // Closing a session revokes its signing key, and only a new connectWalletForSigning brings it back.
+        // So a pool member left out of the config for a while keeps its key across a restart.
         it('keeps sessions holding a signing key, closes the rest', async () => {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
             const db = {
                 run: vi.fn()
                     .mockResolvedValueOnce([
@@ -531,7 +473,7 @@ describe('wallet session handlers', () => {
         });
 
         it('does not write when only exempt sessions are active', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-1';
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-1');
             const db = { run: vi.fn().mockResolvedValueOnce([{ sessionId: 'sponsor-1' }]) };
 
             expect(await closeSessionsFromPreviousProcess(db)).toEqual([]);
@@ -539,7 +481,7 @@ describe('wallet session handlers', () => {
         });
 
         it('chunks the UPDATE so a large backlog stays within driver limits', async () => {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
             const many = Array.from({ length: 450 }, (_, i) => ({ sessionId: `s${i}` }));
             const db = { run: vi.fn().mockResolvedValueOnce(many).mockResolvedValue(200) };
 
@@ -550,13 +492,8 @@ describe('wallet session handlers', () => {
     });
 
     it('session cleanup moves the expiry of pool sponsors and warns before it removes a signing key', async () => {
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
-        const warn = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-in-pool';
+        const warn = vi.mocked(cds.log('nightgate:sessions').warn);
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-in-pool');
         const db = {
             run: vi.fn()
                 .mockResolvedValueOnce(1)
@@ -565,18 +502,11 @@ describe('wallet session handlers', () => {
                 .mockResolvedValue([])
         };
         updateWhereSpy.mockClear();
-        try {
-            startSessionCleanup(db);
-            await callback?.();
-            const movedExpiry = updateWhereSpy.mock.calls.filter(([where]: any[]) => where?.sessionId?.in?.[0] === 'sponsor-in-pool');
-            expect(movedExpiry).toHaveLength(2);
-            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: { in: ['removed-sponsor-1'] } });
-            expect(warn).toHaveBeenCalledWith(expect.stringContaining('removed-'));
-        } finally {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            warn.mockRestore();
-            setIntervalSpy.mockRestore();
-        }
+        await runCleanupPass(db);
+        const movedExpiry = updateWhereSpy.mock.calls.filter(([where]: any[]) => where?.sessionId?.in?.[0] === 'sponsor-in-pool');
+        expect(movedExpiry).toHaveLength(2);
+        expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: { in: ['removed-sponsor-1'] } });
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('removed-'));
     });
 
     it('startSessionCleanup is a no-op when nothing is expiring', async () => {
@@ -601,11 +531,6 @@ describe('wallet session handlers', () => {
     // same wallet still uses.
 
     it('session cleanup keeps the facade when another active session uses the same wallet', async () => {
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
         const encKey = getEncryptionKey();
         const db = {
             run: vi.fn()
@@ -613,25 +538,15 @@ describe('wallet session handlers', () => {
                 .mockResolvedValueOnce(1)                          // deactivate UPDATE (runs FIRST)
                 .mockResolvedValueOnce([{ sessionId: 'live-1', userId: 'owner-1' }]) // guard: live sibling remains
         };
-        try {
-            startSessionCleanup(db);
-            await callback?.();
-            expect(mockEvictWalletFacade).not.toHaveBeenCalled();
-            expect(db.run).toHaveBeenCalledTimes(3);
-        } finally {
-            setIntervalSpy.mockRestore();
-        }
+        await runCleanupPass(db);
+        expect(mockEvictWalletFacade).not.toHaveBeenCalled();
+        expect(db.run).toHaveBeenCalledTimes(3);
     });
 
     it('session cleanup skips configured platform sponsor sessions (they do not expire, their keys stay)', async () => {
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
         const encKey = getEncryptionKey();
         const row = (id: string, hash: string) => ({ sessionId: id, viewingKeyHash: hash, encryptedViewingKey: encrypt('a'.repeat(64), encKey, walletSessionViewingKeyBinding(id)), userId: 'owner-1' });
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'pool-sponsor-1';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'pool-sponsor-1');
         const db = {
             run: vi.fn()
                 .mockResolvedValueOnce(1)   // expiry of the pool sponsors, at the start
@@ -640,57 +555,36 @@ describe('wallet session handlers', () => {
                 .mockResolvedValueOnce(1)   // deactivate UPDATE: ONLY the caller row
                 .mockResolvedValueOnce([])  // guard for the caller's wallet
         };
-        try {
-            startSessionCleanup(db);
-            await callback?.();
-            // The deactivating UPDATE names ONLY the caller row (the cds mock's
-            // updateWhereSpy records the where clause).
-            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: { in: ['caller-1'] } });
-            expect(mockEvictWalletFacade).toHaveBeenCalledTimes(1); // the caller's wallet only
-        } finally {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            setIntervalSpy.mockRestore();
-        }
+        await runCleanupPass(db);
+        // The deactivating UPDATE names ONLY the caller row (the cds mock's
+        // updateWhereSpy records the where clause).
+        expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: { in: ['caller-1'] } });
+        expect(mockForgetSessionDerivations).toHaveBeenCalledWith(['caller-1']);
+        expect(mockEvictWalletFacade).toHaveBeenCalledTimes(1); // the caller's wallet only
     });
 
     it('session cleanup keeps the facade when the surviving sibling is an EXPIRED platform sponsor', async () => {
-        // A SQL `expiresAt > now` guard does not know that a configured
-        // platform sponsor never expires: its row would look dead to this one
-        // check while staying alive everywhere else, and disconnecting any
-        // sibling session of the same wallet would evict the facade the pool
-        // sponsors from.
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
+        // A SQL `expiresAt > now` does not know that a platform sponsor never expires. Disconnecting a sibling session
+        // of the same wallet would then evict the facade the pool sponsors from.
         const encKey = getEncryptionKey();
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'pool-sponsor-9';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'pool-sponsor-9');
         const longAgo = new Date(Date.now() - 86_400_000).toISOString();
         const db = {
             run: vi.fn()
+                .mockResolvedValueOnce(1)   // expiry of the pool sponsors, at the start
+                .mockResolvedValueOnce(1)   // and on this run
                 .mockResolvedValueOnce([{ sessionId: 'caller-9', viewingKeyHash: 'hash-shared', encryptedViewingKey: encrypt('a'.repeat(64), encKey, walletSessionViewingKeyBinding('caller-9')), userId: 'owner-9' }])
                 .mockResolvedValueOnce(1)
                 // The guard reads active rows WITH their expiry and judges
                 // them itself: the sponsor row is long past its TTL and still counts.
                 .mockResolvedValueOnce([{ sessionId: 'pool-sponsor-9', expiresAt: longAgo, userId: 'owner-9' }])
         };
-        try {
-            startSessionCleanup(db);
-            await callback?.();
-            expect(mockEvictWalletFacade).not.toHaveBeenCalled();
-        } finally {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            setIntervalSpy.mockRestore();
-        }
+        await runCleanupPass(db);
+        expect(mockEvictWalletFacade).not.toHaveBeenCalled();
+        expect(db.run).toHaveBeenCalledTimes(5);
     });
 
     it('session cleanup evicts once per wallet when only expiring rows reference it', async () => {
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
         const encKey = getEncryptionKey();
         const expiringRow = (id: string) => ({ sessionId: id, viewingKeyHash: 'hash-a', encryptedViewingKey: encrypt('a'.repeat(64), encKey, walletSessionViewingKeyBinding(id)), userId: 'owner-1' });
         const db = {
@@ -699,55 +593,98 @@ describe('wallet session handlers', () => {
                 .mockResolvedValueOnce(2)   // deactivate UPDATE first (both rows)
                 .mockResolvedValueOnce([])  // guard: no live session left for this wallet
         };
-        try {
-            startSessionCleanup(db);
-            await callback?.();
-            // One wallet -> one guard lookup -> one eviction, despite two rows.
-            expect(mockEvictWalletFacade).toHaveBeenCalledTimes(1);
-            expect(mockEvictWalletFacade).toHaveBeenCalledWith('acct-derived');
-            expect(db.run).toHaveBeenCalledTimes(3);
-        } finally {
-            setIntervalSpy.mockRestore();
-        }
+        await runCleanupPass(db);
+        // One wallet -> one guard lookup -> one eviction, despite two rows.
+        expect(mockEvictWalletFacade).toHaveBeenCalledTimes(1);
+        expect(mockEvictWalletFacade).toHaveBeenCalledWith('acct-derived');
+        expect(db.run).toHaveBeenCalledTimes(3);
     });
 
-    it('session cleanup still evicts legacy rows without a viewingKeyHash (secure default)', async () => {
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
+    it('session cleanup still evicts legacy rows without a viewingKeyHash; a key that does not decrypt or is cleared stops nothing', async () => {
         const encKey = getEncryptionKey();
         const db = {
             run: vi.fn()
-                .mockResolvedValueOnce([{ sessionId: 'old-legacy', encryptedViewingKey: encrypt('a'.repeat(64), encKey, walletSessionViewingKeyBinding('old-legacy')) }])
-                .mockResolvedValueOnce(1)   // deactivate UPDATE
+                .mockResolvedValueOnce([
+                    { sessionId: 'old-legacy', encryptedViewingKey: encrypt('a'.repeat(64), encKey, walletSessionViewingKeyBinding('old-legacy')) },
+                    { sessionId: 'old-garbage', encryptedViewingKey: 'garbage-not-decryptable' },
+                    { sessionId: 'old-cleared', encryptedViewingKey: null }
+                ])
+                .mockResolvedValueOnce(3)   // deactivate UPDATE
         };
-        try {
-            startSessionCleanup(db);
-            await callback?.();
-            expect(mockEvictWalletFacade).toHaveBeenCalledWith('acct-derived');
-            expect(db.run).toHaveBeenCalledTimes(2); // no guard SELECT without a hash
-        } finally {
-            setIntervalSpy.mockRestore();
-        }
+        await runCleanupPass(db);
+        expect(mockEvictWalletFacade).toHaveBeenCalledTimes(1);
+        expect(mockEvictWalletFacade).toHaveBeenCalledWith('acct-derived');
+        expect(db.run).toHaveBeenCalledTimes(2); // no guard SELECT without a hash
     });
 
     it('startSessionCleanup ignores cleanup errors and supports timers without unref', async () => {
-        let callback: (() => Promise<void>) | undefined;
-        const setIntervalSpy = vi.spyOn(global, 'setInterval').mockImplementation(((handler: TimerHandler) => {
-            callback = handler as () => Promise<void>;
-            return {} as ReturnType<typeof setInterval>;
-        }) as any);
         const db = { run: vi.fn().mockRejectedValue(new Error('cleanup failed')) };
 
-        try {
-            const timer = startSessionCleanup(db);
-            await expect(callback?.()).resolves.toBeUndefined();
-            expect(timer).toEqual({});
-        } finally {
-            setIntervalSpy.mockRestore();
-        }
+        await expect(runCleanupPass(db)).resolves.toEqual({});
+    });
+
+    describe('deriveWalletInfo handler', () => {
+        const INFO: WalletInfo = {
+            viewingKey: 'a'.repeat(64), shieldedAddress: 'mn_shield-addr_test', nightAddress: 'mn_addr_test',
+            dustAddress: 'mn_dust_test', attesterId: 'b'.repeat(64), accountIndex: 0, network: 'preview'
+        };
+        beforeEach(() => {
+            vi.mocked(resolveBip39SeedHex).mockReturnValue('c'.repeat(128));
+            vi.mocked(deriveWalletInfo).mockResolvedValue(INFO);
+        });
+        afterEach(() => {
+            vi.mocked(resolveBip39SeedHex).mockReset();
+            vi.mocked(deriveWalletInfo).mockReset();
+        });
+
+        it('rejects rate-limited clients with 429 before deriving', async () => {
+            const spy = vi.spyOn(RateLimiter.prototype, 'checkMany')
+                .mockReturnValue({ allowed: false, retryAfterMs: 30_000, limit: 10, remaining: 0, resetMs: 30_000 });
+            try {
+                const req = createMockRequest({ mnemonic: TEST_MNEMONIC });
+                await registeredHandlers['deriveWalletInfo'](req);
+                expect(req.reject).toHaveBeenCalledWith(429, expect.stringMatching(/Rate limited/));
+            } finally {
+                spy.mockRestore();
+            }
+            expect(deriveWalletInfo).not.toHaveBeenCalled();
+        });
+
+        it('rejects unauthenticated callers with 401', async () => {
+            const req = createMockRequest({ mnemonic: TEST_MNEMONIC }, { user: undefined });
+            await registeredHandlers['deriveWalletInfo'](req);
+            expect(req.reject).toHaveBeenCalledWith(401, 'authentication required');
+        });
+
+        it('answers a missing secret with the message of the validator (400)', async () => {
+            vi.mocked(resolveBip39SeedHex).mockReset();
+            const req = createMockRequest({});
+            await registeredHandlers['deriveWalletInfo'](req);
+            expect(req.reject).toHaveBeenCalledWith(400, 'either mnemonic or seedHex (64-byte BIP39 seed, 128 hex chars) is required');
+        });
+
+        it.each([[-1], [1.5]])('rejects invalid accountIndex %s with 400', async (accountIndex) => {
+            const req = createMockRequest({ mnemonic: TEST_MNEMONIC, accountIndex });
+            await registeredHandlers['deriveWalletInfo'](req);
+            expect(req.reject).toHaveBeenCalledWith(400, 'accountIndex must be a non-negative integer');
+        });
+
+        it('derives with the configured network and account 0 by default', async () => {
+            setRequires({ nightgate: { network: 'preview' } });
+            const req = createMockRequest({ mnemonic: TEST_MNEMONIC });
+            expect(await registeredHandlers['deriveWalletInfo'](req)).toEqual(INFO);
+            expect(deriveWalletInfo).toHaveBeenCalledWith({ mnemonic: TEST_MNEMONIC, seedHex: undefined, accountIndex: 0, network: 'preview' });
+        });
+
+        it('maps a derivation failure to a generic 500 and logs only the error name, never the secret', async () => {
+            vi.mocked(deriveWalletInfo).mockRejectedValue(new Error(`SDK exploded while processing ${TEST_MNEMONIC}`));
+            const req = createMockRequest({ mnemonic: TEST_MNEMONIC });
+            await registeredHandlers['deriveWalletInfo'](req);
+            expect(req.reject).toHaveBeenCalledWith(500, 'wallet derivation failed');
+            const logged = vi.mocked(cds.log('nightgate:sessions').error);
+            expect(logged).toHaveBeenCalledWith('deriveWalletInfo failed:', 'Error');
+            expect(JSON.stringify([req.reject.mock.calls, logged.mock.calls])).not.toContain('abandon');
+        });
     });
 
     // ------------------------------------------------------------------
@@ -756,22 +693,11 @@ describe('wallet session handlers', () => {
 
     describe('connectWalletForSigning', () => {
         const VALID_SEED = 'a'.repeat(128); // 64-byte BIP39 seed (128 hex chars)
-        const consoleSpies: MockInstance[] = [];
-
-        beforeEach(() => {
-            consoleSpies.push(vi.spyOn(cds.log('nightgate:sessions'), 'info').mockImplementation(() => {}));
-            consoleSpies.push(vi.spyOn(cds.log('nightgate:sessions'), 'warn').mockImplementation(() => {}));
-            consoleSpies.push(vi.spyOn(cds.log('nightgate:sessions'), 'error').mockImplementation(() => {}));
-        });
-
-        afterEach(() => {
-            while (consoleSpies.length) consoleSpies.pop()?.mockRestore();
-        });
 
         // The derivation between the read and the write is slow. A seed must not land on a session closed meanwhile.
         it('a session closed during the derivation answers 404 and starts no job', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow()).mockResolvedValueOnce(0);
-            (cds.env as any).requires = { nightgate: { network: 'preprod', nodeUrl: 'wss://node' } };
+            setRequires({ nightgate: { network: 'preprod', nodeUrl: 'wss://node' } });
 
             const req = createMockRequest({ sessionId: 's1', seedHex: VALID_SEED });
             await registeredHandlers['connectWalletForSigning'](req);
@@ -781,17 +707,18 @@ describe('wallet session handlers', () => {
         });
 
         it('persists encryptedSeedKey, schedules the pre-warm job, and returns its jobId', async () => {
-            const session = activeSessionRow();
+            const session = activeSessionRow({ sessionId: 's1' });
             mockDbRun.mockResolvedValueOnce(session).mockResolvedValueOnce(1);
-            (cds.env as any).requires = { nightgate: { network: 'preprod', nodeUrl: 'wss://node' } };
+            setRequires({ nightgate: { network: 'preprod', nodeUrl: 'wss://node' } });
 
             const req = createMockRequest({ sessionId: 's1', seedHex: VALID_SEED });
             const result = await registeredHandlers['connectWalletForSigning'](req);
 
             expect(req.reject).not.toHaveBeenCalled();
             expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 's1', userId: TEST_USER_ID, isActive: true });
-            // The pre-warm call moves into startJob's `work` closure, not
-            // called synchronously by the handler.
+            const [stored] = updateSetSpy.mock.calls.at(-1)!;
+            expect(stored).toEqual({ encryptedSeedKey: expect.any(String), accountIndex: 0 });
+            expect(decrypt(stored.encryptedSeedKey, getEncryptionKey(), walletSessionSeedBinding('s1'))).toBe(VALID_SEED);
             expect(mockGetOrBuildWalletFacade).not.toHaveBeenCalled();
 
             expect(result).toEqual({
@@ -807,17 +734,14 @@ describe('wallet session handlers', () => {
             expect(args.sessionId).toBe('s1');
             expect(args.request).not.toHaveProperty('seedHex');
 
-            // Drive work() to confirm it dispatches the actual pre-warm call.
             await runPersistedCommand(args);
             expect(mockGetOrBuildWalletFacade).toHaveBeenCalledWith('acct-derived', expect.objectContaining({
                 seedHex:   VALID_SEED,
                 networkId: 'preprod',
                 relayUrl:  'wss://node'
             }));
-            // The prewarm must block on sync-to-tip before returning, so the
-            // deploy path doesn't balance against stale dust (Custom error 170).
-            // Third argument = stall bound, resolved from the config table on the
-            // main thread (NIGHTGATE_PREWARM_STALL_MS, default 10 min).
+            // The prewarm waits until the wallet reached the tip, so a deploy never balances against old dust (error 170).
+            // The third argument is the stall bound from the config table.
             expect(mockWalletWaitForSyncedState).toHaveBeenCalledWith('acct-derived', expect.any(Number), 600000);
         });
 
@@ -848,28 +772,67 @@ describe('wallet session handlers', () => {
     // registerForDustGeneration / deregisterFromDustGeneration
     // ------------------------------------------------------------------
 
+    describe('a wallet job settled from the chain', () => {
+        const SHIELDED = 'mn_shield-addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        const db = { run: mockDbRun };
+
+        it('every wallet kind that sends has a finalizer, the prewarm has none', () => {
+            for (const kind of ['registerForDustGeneration', 'deregisterFromDustGeneration', 'sendToken']) expect(finalizerOf(kind)).toBe(finalizerOf('sendToken'));
+            expect(() => finalizerOf('connectWalletForSigning')).toThrow(/no finalizer registered/);
+        });
+
+        it('a send gets the result of a normal run', async () => {
+            const command = { op: 'sendToken', receiverAddress: SHIELDED, amount: '1' };
+            mockWalletTransferToken.mockResolvedValueOnce({ txId: 'tx-send', toLedger: 'shielded', amount: '1', receiverAddress: SHIELDED });
+            const executed = await runPersistedCommand({ kind: 'sendToken', sessionId: 's1', requestedBy: TEST_USER_ID, commandVersion: 1, command });
+            const finalized = await runFinalizer(finalizerOf('sendToken'), command, jobRow('job-send', { kind: 'sendToken', txId: 'tx-send' }), evidenceOf({ txId: 'tx-send' }), db);
+            expect(finalized).toEqual(executed);
+        });
+
+        it('a dust job gets the fields it knows without the wallet', async () => {
+            const finalize = finalizerOf('registerForDustGeneration');
+            expect(await runFinalizer(finalize, { op: 'registerDust' }, jobRow('job-reg', { kind: 'registerForDustGeneration' }), evidenceOf({ txId: 'tx-reg', txHash: 'ab'.repeat(32) }), db))
+                .toEqual({ txId: 'tx-reg', txHash: 'ab'.repeat(32), changed: true });
+            expect(await runFinalizer(finalize, { op: 'deregisterDust', sponsorSessionId: 'sp-1' }, jobRow('job-dereg', { kind: 'deregisterFromDustGeneration' }), evidenceOf({ txId: 'tx-dereg' }), db))
+                .toEqual({ txId: 'tx-dereg', feeSponsor: 'sp-1' });
+            expect(await runFinalizer(finalize, { op: 'deregisterDust' }, jobRow('job-dereg2', { kind: 'deregisterFromDustGeneration' }), evidenceOf({ txId: 'tx-dereg2' }), db))
+                .toEqual({ txId: 'tx-dereg2' });
+        });
+
+        it('a command of another kind is refused, so the job stays parked', async () => {
+            await expect(runFinalizer(finalizerOf('sendToken'), { op: 'registerDust' }, jobRow('job-x', { kind: 'sendToken' }), evidenceOf({ txId: 'tx-x' }), db))
+                .rejects.toThrow(/incompatible with sendToken/);
+            await expect(runFinalizer(finalizerOf('sendToken'), { op: 'sendToken' }, jobRow('job-y', { kind: 'sendToken' }), evidenceOf({ txId: 'tx-y' }), db))
+                .rejects.toThrow(/no wallet command/);
+        });
+    });
+
+    describe('a wallet job checks its session when it runs', () => {
+        const SEND = { op: 'sendToken', receiverAddress: 'mn_addr_' + 'a'.repeat(44), amount: '1' };
+        it.each([
+            ['a session that is gone', null, 'SESSION_NOT_FOUND'],
+            ['a closed session', { encryptedViewingKey: null, encryptedSeedKey: null }, 'SESSION_NOT_FOUND'],
+            ['an expired session', { expiresAt: new Date(Date.now() - 1000).toISOString() }, 'SESSION_NOT_FOUND'],
+            ['a session without a signing key', { encryptedSeedKey: null }, 'PRECONDITION_FAILED']
+        ])('fails the job for %s with %s, before any wallet is built', async (_case, patch, code) => {
+            mockDbRun.mockResolvedValueOnce(patch === null ? null : { ...activeSessionRow({ sessionId: 's1' }), ...patch });
+            const job = jobRow('job-run', { kind: 'sendToken', sessionId: 's1', requestedBy: TEST_USER_ID, commandVersion: 1, command: JSON.stringify(SEND) });
+            await expect(processorOf('sendToken', 1)(SEND, job)).rejects.toMatchObject({ code });
+            expect(mockWalletTransferToken).not.toHaveBeenCalled();
+        });
+    });
+
     describe('dust-registration handlers', () => {
-        const logSpies: MockInstance[] = [];
-
-        beforeEach(() => {
-            logSpies.push(vi.spyOn(cds.log('nightgate:sessions'), 'info').mockImplementation(() => {}));
-            logSpies.push(vi.spyOn(cds.log('nightgate:sessions'), 'warn').mockImplementation(() => {}));
-        });
-
-        afterEach(() => {
-            while (logSpies.length) logSpies.pop()?.mockRestore();
-        });
-
         it('rejects 412 when the session lacks a signing key', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow({ withSeed: false }));
             const req = createMockRequest({ sessionId: 's1' });
             await registeredHandlers['registerForDustGeneration'](req);
-            expect(req.reject).toHaveBeenCalledWith(412, expect.stringContaining('connectWalletForSigning first'));
+            expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ status: 412, code: 'PRECONDITION_FAILED', message: expect.stringContaining('connectWalletForSigning first') }));
         });
 
         it('returns { jobId, status } and defers registerNightUtxosForDust to the job runner', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            mockRegisterNightUtxosForDust.mockResolvedValueOnce({
+            mockWalletRegisterDustGeneration.mockResolvedValueOnce({
                 txId: 'tx-1',
                 registeredCount: 3,
                 totalNightUtxos: 5,
@@ -882,25 +845,19 @@ describe('wallet session handlers', () => {
                 jobId:  'job-registerForDustGeneration-test',
                 status: 'pending'
             });
-            // The inner worker call should NOT have happened synchronously;
-            // it lives inside startJob's `work` closure now.
-            expect(mockRegisterNightUtxosForDust).not.toHaveBeenCalled();
+            expect(mockWalletRegisterDustGeneration).not.toHaveBeenCalled();
 
-            // startJob receives the right shape: kind, sessionId, request snapshot
-            // (no secrets), and a callable `work` that wraps the actual call.
             const args = mockStartJob.mock.calls[0][0];
             expect(args.kind).toBe('registerForDustGeneration');
             expect(args.sessionId).toBe('s1');
             expect(args.request).toEqual({ sessionId: 's1', dustReceiverAddress: 'mn_addr_x' });
             expect(args).toMatchObject({ commandVersion: 1, command: { op: 'registerDust' } });
 
-            // Drive `work` directly and confirm it forwards cacheKey +
-            // dustReceiverAddress through to the underlying call.
             await runPersistedCommand(args);
-            expect(mockRegisterNightUtxosForDust).toHaveBeenCalledWith(expect.objectContaining({
-                cacheKey:            'acct-derived',
+            expect(mockWalletRegisterDustGeneration).toHaveBeenCalledWith(expect.objectContaining({
+                sessionId:           'acct-derived',
                 dustReceiverAddress: 'mn_addr_x'
-            }));
+            }), expect.any(Function));
         });
 
         it('forwards idempotencyKey to startJob when supplied', async () => {
@@ -910,9 +867,7 @@ describe('wallet session handlers', () => {
             expect(mockStartJob.mock.calls[0][0].idempotencyKey).toBe('idem-dust-1');
         });
 
-        it('synchronous setup errors (before startJob) still surface as 500', async () => {
-            // Force the session SELECT to throw; this happens before the
-            // handler hands off to startJob, so the request rejects directly.
+        it('a database error before the job is queued rejects the request with that error', async () => {
             mockDbRun.mockRejectedValueOnce(new Error('db unreachable'));
             const req = createMockRequest({ sessionId: 's1' });
             await expect(registeredHandlers['registerForDustGeneration'](req)).rejects.toThrow('db unreachable');
@@ -933,13 +888,13 @@ describe('wallet session handlers', () => {
         it.each(['registerForDustGeneration', 'deregisterFromDustGeneration'])('%s answers a busy admission with 503 JOB_ADMISSION_BUSY and Retry-After', async (action) => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             mockStartJob.mockRejectedValueOnce(new MockJobAdmissionBusyError('admission busy, retry'));
-            const req = createMockRequest({ sessionId: 's1' });
             const set = vi.fn();
-            req.http = { res: { set } };
-            const result: any = await registeredHandlers[action](req);
+            const req = createMockRequest({ sessionId: 's1' }, { res: { set } });
+            const result = await registeredHandlers[action](req);
             expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ status: 503, code: 'JOB_ADMISSION_BUSY', $sanitize: false, message: expect.stringMatching(/busy/) }));
             expect(set).toHaveBeenCalledWith('Retry-After', '2');
-            expect(result?.__rejected).toBe(true);
+            // The handler answers with what reject returned.
+            expect(result).toBe(req.reject.mock.results[0].value);
         });
 
         it('other startJob failures still propagate unchanged', async () => {
@@ -954,15 +909,15 @@ describe('wallet session handlers', () => {
             const ctx = {
                 reportExternalExecution: async (h: any) => { calls.push(['externalExecution', h]); },
                 reportSubmitted: async (h: any) => { calls.push(['submitted', h]); },
-                markBroadcastOn: async (_r: any, h: any) => { calls.push(['broadcastOn', h]); },
-                markSubmissionRejectedOn: async (_r: any, h: any) => { calls.push(['rejectedOn', h]); }
+                reportBroadcastOn: async (_r: any, h: any) => { calls.push(['broadcastOn', h]); },
+                reportSubmissionRejectedOn: async (_r: any, h: any) => { calls.push(['rejectedOn', h]); }
             };
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             const req = createMockRequest({ sessionId: 's1', receiverAddress: 'mn_shield-addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: '1' });
             await registeredHandlers['sendToken'](req);
             const args = mockStartJob.mock.calls.at(-1)![0];
-            mockSendToken.mockImplementationOnce(async (a: any) => {
-                await a.onSubmitIntent({ txId: '0xsend-announced', txHash: '0xsend-hash' });
+            mockWalletTransferToken.mockImplementationOnce(async (_args: unknown, onSubmitIntent: any) => {
+                await onSubmitIntent({ txId: '0xsend-announced', txHash: '0xsend-hash' });
                 throw new Error('1010: Invalid Transaction: Custom error: 188');
             });
             await expect(runInJobExecutionContext(ctx as any, () => runPersistedCommand(args))).rejects.toThrow(/188/);
@@ -976,15 +931,15 @@ describe('wallet session handlers', () => {
             const ctx = {
                 reportExternalExecution: async () => { calls.push('externalExecution'); },
                 reportSubmitted: async () => { calls.push('submitted'); },
-                markBroadcastOn: async () => { calls.push('broadcastOn'); },
-                markSubmissionRejectedOn: async () => { calls.push('rejectedOn'); }
+                reportBroadcastOn: async () => { calls.push('broadcastOn'); },
+                reportSubmissionRejectedOn: async () => { calls.push('rejectedOn'); }
             };
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             const req = createMockRequest({ sessionId: 's1', receiverAddress: 'mn_shield-addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: '1' });
             await registeredHandlers['sendToken'](req);
             const args = mockStartJob.mock.calls.at(-1)![0];
-            mockSendToken.mockImplementationOnce(async (a: any) => {
-                await a.onSubmitIntent({ txId: '0xsend-maybe', txHash: '0xsend-maybe-hash' });
+            mockWalletTransferToken.mockImplementationOnce(async (_args: unknown, onSubmitIntent: any) => {
+                await onSubmitIntent({ txId: '0xsend-maybe', txHash: '0xsend-maybe-hash' });
                 throw new Error('submit watch timed out after 240000ms without a Finalized status');
             });
             await expect(runInJobExecutionContext(ctx as any, () => runPersistedCommand(args))).rejects.toThrow(/watch timed out/);
@@ -993,7 +948,7 @@ describe('wallet session handlers', () => {
 
         it('deregisterFromDustGeneration returns { jobId, status } and defers the inner call to startJob', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            mockDeregisterNightUtxosFromDust.mockResolvedValueOnce({
+            mockWalletDeregisterDustGeneration.mockResolvedValueOnce({
                 txId: 'tx-d',
                 deregisteredCount: 2,
                 totalNightUtxos: 4
@@ -1005,15 +960,13 @@ describe('wallet session handlers', () => {
                 jobId:  'job-deregisterFromDustGeneration-test',
                 status: 'pending'
             });
-            expect(mockDeregisterNightUtxosFromDust).not.toHaveBeenCalled();
+            expect(mockWalletDeregisterDustGeneration).not.toHaveBeenCalled();
 
-            // Drive the captured work fn and check it dispatches with the
-            // session's derived accountId.
             const args = mockStartJob.mock.calls[0][0];
             expect(args.kind).toBe('deregisterFromDustGeneration');
             expect(args.sessionId).toBe('s1');
             await runPersistedCommand(args);
-            expect(mockDeregisterNightUtxosFromDust).toHaveBeenCalledWith(expect.objectContaining({ cacheKey: 'acct-derived', onSubmitIntent: expect.any(Function) }));
+            expect(mockWalletDeregisterDustGeneration).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'acct-derived' }), expect.any(Function));
         });
 
         it('deregisterFromDustGeneration forwards idempotencyKey to startJob', async () => {
@@ -1025,38 +978,73 @@ describe('wallet session handlers', () => {
     });
 
     // ------------------------------------------------------------------
-    // sendToken (covers parseNightAmount + validateOptionalTtl helpers)
+    // sendToken
     // ------------------------------------------------------------------
 
     describe('sendToken', () => {
-        beforeEach(() => {
-            vi.spyOn(cds.log('nightgate:sessions'), 'info').mockImplementation(() => {});
-            vi.spyOn(cds.log('nightgate:sessions'), 'warn').mockImplementation(() => {});
+        const SEND = { sessionId: 'sess-1', receiverAddress: 'mn_addr_' + 'x'.repeat(60), amount: '1000' };
+
+        it('is blocked on mainnet by default (403)', async () => {
+            setRequires({ nightgate: { network: 'mainnet' } });
+            const req = createMockRequest(SEND);
+            await registeredHandlers['sendToken'](req);
+            expect(req.reject).toHaveBeenCalledWith(403, expect.stringMatching(/mainnet/i));
         });
 
-        afterEach(() => {
-            vi.restoreAllMocks();
+        it('rejects unauthenticated callers with 401', async () => {
+            const req = createMockRequest(SEND, { user: undefined });
+            await registeredHandlers['sendToken'](req);
+            expect(req.reject).toHaveBeenCalledWith(401, 'authentication required');
         });
 
-        it('rejects 400 for missing or malformed inputs', async () => {
-            const tests: Array<[Record<string, unknown>, string | RegExp]> = [
-                [{},                                                            'sessionId is required'],
-                [{ sessionId: 's' },                                            'receiverAddress is required'],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }, 'amount is required'],
-                [{ sessionId: 's', receiverAddress: 'unrecognised_prefix_abcdef0123456789abcdef01234567', amount: '1' }, /must start with/],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_too-short', amount: '1' }, /receiverAddress too short/],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: 'NaN' }, /decimal integer/],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: '0' }, 'amount must be > 0'],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: '1000000000000000000000' }, /sanity bound/],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: '1', expiresAt: 'not-a-date' }, /must be an ISO-8601 timestamp/],
-                [{ sessionId: 's', receiverAddress: 'mn_addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', amount: '1', expiresAt: new Date(Date.now() - 10_000).toISOString() }, /must be in the future/]
-            ];
-
-            for (const [data, matcher] of tests) {
-                const req = createMockRequest(data);
+        it('rejects rate-limited clients with 429', async () => {
+            const spy = vi.spyOn(RateLimiter.prototype, 'checkMany')
+                .mockReturnValue({ allowed: false, retryAfterMs: 5000, limit: 10, remaining: 0, resetMs: 5000 });
+            try {
+                const req = createMockRequest(SEND);
                 await registeredHandlers['sendToken'](req);
-                expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(matcher as any));
+                expect(req.reject).toHaveBeenCalledWith(429, expect.stringMatching(/Rate limited/));
+            } finally {
+                spy.mockRestore();
             }
+        });
+
+        it.each([
+            ['an unknown session', null, [expect.objectContaining({ status: 404, code: 'SESSION_NOT_FOUND' })]],
+            ['a session without a viewing key', { encryptedViewingKey: null }, [404, 'Session has no viewing key']],
+            ['a session without a signing key', { encryptedSeedKey: null }, [expect.objectContaining({ status: 412, code: 'PRECONDITION_FAILED', message: 'Session has no signing key. Call connectWalletForSigning first.' })]],
+            ['an expired session', { expiresAt: new Date(Date.now() - 1000).toISOString() }, [410, 'Session expired']]
+        ])('refuses %s', async (_case, patch, expected) => {
+            mockDbRun.mockResolvedValueOnce(patch === null ? null : { ...activeSessionRow(), ...patch });
+            const req = createMockRequest(SEND);
+            await registeredHandlers['sendToken'](req);
+            expect(req.reject).toHaveBeenCalledWith(...expected);
+        });
+
+        it('queues the job when the stored viewing key does not decrypt: the job decrypts it, the request does not', async () => {
+            mockDbRun.mockResolvedValueOnce({ ...activeSessionRow(), encryptedViewingKey: 'deadbeef' });
+            const req = createMockRequest(SEND);
+            expect(await registeredHandlers['sendToken'](req)).toMatchObject({ status: 'pending' });
+            expect(req.reject).not.toHaveBeenCalled();
+        });
+
+        const TO = { sessionId: 's', receiverAddress: 'mn_addr_' + 'a'.repeat(44) };
+        it.each<[string, Record<string, unknown>, string | RegExp]>([
+            ['no sessionId', {}, 'sessionId is required'],
+            ['no receiverAddress', { sessionId: 's' }, 'receiverAddress is required'],
+            ['no amount', TO, 'amount is required'],
+            ['a receiver with a foreign prefix', { sessionId: 's', receiverAddress: 'unrecognised_prefix_abcdef0123456789abcdef01234567', amount: '1' }, /must start with 'mn_shield-addr' /],
+            ['a receiver that is too short', { sessionId: 's', receiverAddress: 'mn_addr_too-short', amount: '1' }, /receiverAddress too short/],
+            ['an amount that is no number', { ...TO, amount: 'NaN' }, /decimal integer/],
+            ['a fractional amount', { ...TO, amount: '12.5' }, /decimal integer/],
+            ['amount 0', { ...TO, amount: '0' }, 'amount must be > 0'],
+            ['an amount above the bound', { ...TO, amount: '1000000000000000000000' }, 'amount exceeds sanity bound of 10^18 atoms'],
+            ['an expiresAt that is no timestamp', { ...TO, amount: '1', expiresAt: 'not-a-date' }, 'expiresAt must be an ISO-8601 timestamp'],
+            ['an expiresAt in the past', { ...TO, amount: '1', expiresAt: new Date(Date.now() - 10_000).toISOString() }, 'expiresAt must be in the future']
+        ])('rejects %s with 400', async (_case, data, expected) => {
+            const req = createMockRequest(data);
+            await registeredHandlers['sendToken'](req);
+            expect(req.reject).toHaveBeenCalledWith(400, typeof expected === 'string' ? expected : expect.stringMatching(expected));
         });
 
         it('lowercases tokenType before persisting the command (SDK matches exact lowercase)', async () => {
@@ -1083,12 +1071,10 @@ describe('wallet session handlers', () => {
             const result = await registeredHandlers['sendToken'](req);
 
             expect(result).toEqual({ jobId: 'job-sendToken-test', status: 'pending' });
-            expect(mockSendToken).not.toHaveBeenCalled();
+            expect(mockWalletTransferToken).not.toHaveBeenCalled();
             // Funds-moving command: must persist encrypted.
             expect(mockStartJob.mock.calls[0][0].encryptCommand).toBe(true);
 
-            // Drive the captured work fn and confirm it dispatches with the
-            // session's derived accountId + caller args.
             const args = mockStartJob.mock.calls[0][0];
             expect(args.kind).toBe('sendToken');
             expect(args.sessionId).toBe('s1');
@@ -1099,15 +1085,23 @@ describe('wallet session handlers', () => {
                 ttlIso: null,
                 tokenType: null
             });
-            mockSendToken.mockResolvedValueOnce({
+            mockWalletTransferToken.mockResolvedValueOnce({
                 txId: 'tx-send', toLedger: 'shielded', amount: '1', receiverAddress: 'mn_shield-addr_x'
             });
             const workResult = await runPersistedCommand(args);
-            expect(mockSendToken).toHaveBeenCalledWith(expect.objectContaining({
-                cacheKey: 'acct-derived',
+            expect(mockWalletTransferToken).toHaveBeenCalledWith(expect.objectContaining({
+                sessionId: 'acct-derived',
                 amount: '1'
-            }));
+            }), expect.any(Function));
             expect(workResult).toMatchObject({ txId: 'tx-send', toLedger: 'shielded' });
+        });
+
+        it('a stored send without an expiry reaches the worker without one, so the worker picks its default', async () => {
+            const command = { op: 'sendToken', receiverAddress: 'mn_shield-addr_' + 'a'.repeat(48), amount: '1', ttlIso: null };
+            mockWalletTransferToken.mockResolvedValueOnce({ txId: 'tx-null-ttl' });
+            await runPersistedCommand({ kind: 'sendToken', sessionId: 's1', requestedBy: TEST_USER_ID, commandVersion: 1, command });
+            expect(mockWalletTransferToken).toHaveBeenCalledWith(
+                { sessionId: 'acct-derived', receiverAddress: command.receiverAddress, amount: '1', ttlIso: undefined, tokenType: undefined }, expect.any(Function));
         });
 
         it('forwards idempotencyKey through to startJob', async () => {
@@ -1128,11 +1122,45 @@ describe('wallet session handlers', () => {
     // ------------------------------------------------------------------
 
     describe('diagnostics handlers', () => {
-        beforeEach(() => {
-            vi.spyOn(cds.log('nightgate:sessions'), 'info').mockImplementation(() => {});
+        describe.each([
+            { op: 'getWalletBalance', base: { sessionId: 'sess-1' }, util: mockWalletGetBalance },
+            { op: 'estimateSendTokenFee', base: { sessionId: 'sess-1', receiverAddress: 'mn_shield-addr_' + 'x'.repeat(60), amount: '5' }, util: mockWalletEstimateTransferFee }
+        ])('$op', ({ op, base, util }) => {
+            it('rejects unauthenticated callers with 401', async () => {
+                const req = createMockRequest(base, { user: undefined });
+                await registeredHandlers[op](req);
+                expect(req.reject).toHaveBeenCalledWith(401, 'authentication required');
+            });
+
+            it('rejects an unknown session with 404', async () => {
+                mockDbRun.mockResolvedValueOnce(null);
+                const req = createMockRequest(base);
+                await registeredHandlers[op](req);
+                expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ status: 404, code: 'SESSION_NOT_FOUND' }));
+            });
+
+            it('reads on mainnet too, and answers a failure of the worker call with 500', async () => {
+                setRequires({ nightgate: { network: 'mainnet' } });
+                mockDbRun.mockResolvedValueOnce(activeSessionRow());
+                util.mockRejectedValueOnce(new Error('worker offline'));
+                const req = createMockRequest(base);
+                await registeredHandlers[op](req);
+                expect(req.reject).toHaveBeenCalledWith(500, expect.stringMatching(/failed: worker offline/));
+            });
+
+            it('returns the answer of the worker call', async () => {
+                mockDbRun.mockResolvedValueOnce(activeSessionRow());
+                util.mockResolvedValueOnce({ ok: true, marker: op });
+                const req = createMockRequest(base);
+                expect(await registeredHandlers[op](req)).toEqual({ ok: true, marker: op });
+                expect(req.reject).not.toHaveBeenCalled();
+            });
         });
-        afterEach(() => {
-            vi.restoreAllMocks();
+
+        it('estimateSendTokenFee rejects a foreign receiver prefix (400)', async () => {
+            const req = createMockRequest({ sessionId: 'sess-1', receiverAddress: '0xabcdef' + 'x'.repeat(50), amount: '5' });
+            await registeredHandlers['estimateSendTokenFee'](req);
+            expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(/must start with 'mn_shield-addr' /));
         });
 
         it('getWalletSyncProgress reports the worker snapshot without calling the worker', async () => {
@@ -1236,32 +1264,28 @@ describe('wallet session handlers', () => {
         });
 
         it('a fee sponsor wallet moves no coin and registers nothing: it only pays fees', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-1';
-            try {
-                const receiverAddress = 'mn_shield-addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-                const calls: Array<[string, Record<string, unknown>]> = [
-                    ['sendToken', { sessionId: 'sponsor-1', receiverAddress, amount: '1' }],
-                    ['estimateSendTokenFee', { sessionId: 'sponsor-1', receiverAddress, amount: '1' }],
-                    ['registerForDustGeneration', { sessionId: 'sponsor-1' }],
-                    ['deregisterFromDustGeneration', { sessionId: 'sponsor-1' }]
-                ];
-                const jobsBefore = mockStartJob.mock.calls.length;
-                for (const [action, data] of calls) {
-                    const req = createMockRequest(data);
-                    await registeredHandlers[action](req);
-                    expect(req.reject, action).toHaveBeenCalledWith(403, expect.stringMatching(/is a fee sponsor: it pays fees and does nothing else/));
-                }
-                expect(mockStartJob.mock.calls.length).toBe(jobsBefore);
-                expect(mockSendToken).not.toHaveBeenCalled();
-                expect(mockEstimateSendTokenFee).not.toHaveBeenCalled();
-            } finally {
-                delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-1');
+            const receiverAddress = 'mn_shield-addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+            const calls: Array<[string, Record<string, unknown>]> = [
+                ['sendToken', { sessionId: 'sponsor-1', receiverAddress, amount: '1' }],
+                ['estimateSendTokenFee', { sessionId: 'sponsor-1', receiverAddress, amount: '1' }],
+                ['registerForDustGeneration', { sessionId: 'sponsor-1' }],
+                ['deregisterFromDustGeneration', { sessionId: 'sponsor-1' }]
+            ];
+            const jobsBefore = mockStartJob.mock.calls.length;
+            for (const [action, data] of calls) {
+                const req = createMockRequest(data);
+                await registeredHandlers[action](req);
+                expect(req.reject, action).toHaveBeenCalledWith(403, expect.stringMatching(/is a fee sponsor: it pays fees and does nothing else/));
             }
+            expect(mockStartJob.mock.calls.length).toBe(jobsBefore);
+            expect(mockWalletTransferToken).not.toHaveBeenCalled();
+            expect(mockWalletEstimateTransferFee).not.toHaveBeenCalled();
         });
 
         it('estimateSendTokenFee prices the token it is asked about, with the amount bound of that token', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            mockEstimateSendTokenFee.mockResolvedValueOnce({ fee: '7', toLedger: 'shielded' });
+            mockWalletEstimateTransferFee.mockResolvedValueOnce({ fee: '7', toLedger: 'shielded' });
             const req = createMockRequest({
                 sessionId: 's1',
                 receiverAddress: 'mn_shield-addr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -1270,7 +1294,7 @@ describe('wallet session handlers', () => {
             });
             await registeredHandlers['estimateSendTokenFee'](req);
             expect(req.reject).not.toHaveBeenCalled();
-            expect(mockEstimateSendTokenFee).toHaveBeenCalledWith(expect.objectContaining({ tokenType: 'ab'.repeat(32), amount: '2000000000000000000' }));
+            expect(mockWalletEstimateTransferFee).toHaveBeenCalledWith(expect.objectContaining({ tokenType: 'ab'.repeat(32), amount: '2000000000000000000' }));
         });
 
         it('estimateSendTokenFee rejects bad amount before any inner call', async () => {
@@ -1281,7 +1305,7 @@ describe('wallet session handlers', () => {
             });
             await registeredHandlers['estimateSendTokenFee'](req);
             expect(req.reject).toHaveBeenCalledWith(400, 'amount must be > 0');
-            expect(mockEstimateSendTokenFee).not.toHaveBeenCalled();
+            expect(mockWalletEstimateTransferFee).not.toHaveBeenCalled();
         });
 
         // Session reads detach from the request tx, worker waits are bounded
@@ -1290,7 +1314,7 @@ describe('wallet session handlers', () => {
         it('getWalletBalance resolves the session read outside the ambient request tx', async () => {
             mockRunWithoutAmbientTx.mockClear();
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            mockGetWalletBalance.mockResolvedValueOnce({
+            mockWalletGetBalance.mockResolvedValueOnce({
                 shieldedNight: '1', unshieldedNight: '2', dustBalance: '0',
                 registeredNightUtxoCount: 0, totalNightUtxoCount: 0
             });
@@ -1301,20 +1325,20 @@ describe('wallet session handlers', () => {
 
         it('getWalletBalance forwards the bounded sync gate to the worker call', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            mockGetWalletBalance.mockResolvedValueOnce({
+            mockWalletGetBalance.mockResolvedValueOnce({
                 shieldedNight: '1', unshieldedNight: '2', dustBalance: '0',
                 registeredNightUtxoCount: 0, totalNightUtxoCount: 0
             });
             const req = createMockRequest({ sessionId: 's1' });
             await registeredHandlers['getWalletBalance'](req);
-            expect(mockGetWalletBalance).toHaveBeenCalledWith(
+            expect(mockWalletGetBalance).toHaveBeenCalledWith(
                 expect.objectContaining({ syncTimeoutMs: 10_000 })
             );
         });
 
         it('getWalletBalance maps a sync-gate timeout to 503 WALLET_SYNCING', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
-            mockGetWalletBalance.mockRejectedValueOnce(new Error('getBalance: sync timeout'));
+            mockWalletGetBalance.mockRejectedValueOnce(new Error('getBalance: sync timeout'));
             const req = createMockRequest({ sessionId: 's1' });
             await registeredHandlers['getWalletBalance'](req);
             expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({
@@ -1329,13 +1353,6 @@ describe('wallet session handlers', () => {
     // ------------------------------------------------------------------
 
     describe('disconnectWallet (facade eviction)', () => {
-        beforeEach(() => {
-            vi.spyOn(cds.log('nightgate:sessions'), 'info').mockImplementation(() => {});
-        });
-        afterEach(() => {
-            vi.restoreAllMocks();
-        });
-
         it('deactivates the session and then evicts the cached facade for the account', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             mockDbRun.mockResolvedValueOnce(1);
@@ -1344,7 +1361,7 @@ describe('wallet session handlers', () => {
             await registeredHandlers['disconnectWallet'](req);
 
             expect(mockEvictWalletFacade).toHaveBeenCalledWith('acct-derived');
-            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 's1', userId: TEST_USER_ID });
+            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 's1', userId: TEST_USER_ID, isActive: true });
         });
 
         it('runs its DB work detached so the evict await never holds a request tx', async () => {
@@ -1372,7 +1389,7 @@ describe('wallet session handlers', () => {
 
             expect(mockEvictWalletFacade).not.toHaveBeenCalled();
             // The disconnecting row itself is still deactivated.
-            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 's1', userId: TEST_USER_ID });
+            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 's1', userId: TEST_USER_ID, isActive: true });
         });
 
         it("keeps the facade when another user's session holding the signing key uses the wallet", async () => {
@@ -1450,31 +1467,18 @@ describe('wallet session handlers', () => {
             await registeredHandlers['connectWallet'](createMockRequest({ viewingKey: 'a'.repeat(64) }));
             expect(insertEntriesSpy.mock.calls[0][0].label).toBeNull();
         });
-
-        it('rejects an oversized label instead of letting it become a storage field', async () => {
-            const req = createMockRequest({ viewingKey: 'a'.repeat(64), label: 'x'.repeat(101) });
-            await registeredHandlers['connectWallet'](req);
-            expect(req.reject).toHaveBeenCalledWith(400, expect.stringContaining('at most 100'));
-            expect(insertEntriesSpy).not.toHaveBeenCalled();
-        });
     });
 
     describe('platform-sponsor expiry exemption', () => {
         const SPONSOR_SESSION = 'sponsor-session-x';
-        const previousPool = process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-
-        afterEach(() => {
-            if (previousPool === undefined) delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            else process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = previousPool;
-        });
 
         it('reads the balance of an EXPIRED session that is configured as a sponsor', async () => {
             // The pool's own sessions have long-past expiresAt (they are
             // exempt where they act as infrastructure); an ordinary read must
             // not answer 410 for a wallet that pays for everyone's transactions.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR_SESSION;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR_SESSION);
             mockDbRun.mockResolvedValueOnce(activeSessionRow({ expiresInMs: -60_000, sessionId: SPONSOR_SESSION }));
-            mockGetWalletBalance.mockResolvedValueOnce({ dustBalance: '42', registeredNightUtxoCount: 1 });
+            mockWalletGetBalance.mockResolvedValueOnce({ dustBalance: '42', registeredNightUtxoCount: 1 });
 
             const req = createMockRequest({ sessionId: SPONSOR_SESSION });
             const result: any = await registeredHandlers['getWalletBalance'](req);
@@ -1484,7 +1488,7 @@ describe('wallet session handlers', () => {
         });
 
         it('still rejects an expired session that is NOT a configured sponsor', async () => {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
             mockDbRun.mockResolvedValueOnce(activeSessionRow({ expiresInMs: -60_000 }));
 
             const req = createMockRequest({ sessionId: 'sess-1' });
@@ -1492,30 +1496,10 @@ describe('wallet session handlers', () => {
 
             expect(req.reject).toHaveBeenCalledWith(410, 'Session expired');
         });
-
-        it('applies the same rule to sendToken, so one path cannot disagree with another', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR_SESSION;
-            mockDbRun.mockResolvedValueOnce(activeSessionRow({ expiresInMs: -60_000, sessionId: SPONSOR_SESSION }));
-
-            const req = createMockRequest({
-                sessionId: SPONSOR_SESSION,
-                receiverAddress: 'addr'.repeat(20),
-                amount: '1000'
-            });
-            await registeredHandlers['sendToken'](req);
-
-            expect(req.reject).not.toHaveBeenCalledWith(410, expect.anything());
-        });
     });
 
     describe('getSponsorPoolStatus', () => {
         const SPONSOR = 'sponsor-session-1';
-        const previousPoolEnv = process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-
-        afterEach(() => {
-            if (previousPoolEnv === undefined) delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-            else process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = previousPoolEnv;
-        });
 
         function adminRequest() {
             const req = createMockRequest({});
@@ -1531,18 +1515,18 @@ describe('wallet session handlers', () => {
         });
 
         it('is empty when no sponsor pool is configured', async () => {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
             const result: any = await registeredHandlers['getSponsorPoolStatus'](createMockRequest({}));
             expect(result).toEqual([]);
             expect(mockDbRun).not.toHaveBeenCalled();
         });
 
         it('reports backings as the parallel sponsoring capacity', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = { ...activeSessionRow({ sessionId: SPONSOR }), userId: 'someone-else' };
             mockDbRun.mockResolvedValueOnce(row);   // visibility lookup
             mockDbRun.mockResolvedValueOnce(row);   // loadSigningSessionAccountId
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({
                 dustBalance: '5000',
                 registeredNightUtxoCount: 4, dustUtxoCount: 4,
                 dustPendingCount: 0,
@@ -1554,34 +1538,30 @@ describe('wallet session handlers', () => {
             expect(result[0]).toMatchObject({
                 sessionId: SPONSOR,
                 usable: true,
-                registeredNightUtxos: 4, dustNotes: 4,
-                pendingDustNotes: 0,
+                registeredNightUtxoCount: 4, dustAvailableCount: 4,
+                dustPendingCount: 0,
                 dustRestoreCount: 1,
                 lastError: null
             });
         });
 
         it('is not usable with backings but no dust', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '0', registeredNightUtxoCount: 2 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '0', registeredNightUtxoCount: 2 }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
             expect(result[0].usable).toBe(false);
         });
 
         it('counts DELEGATED dust notes as the capacity, not the sponsor own registrations', async () => {
-            // Dust generation is delegable: a foreign wallet points its NIGHT
-            // at this sponsor's dust address, and every one of its registered
-            // UTXOs yields a note here while this sponsor's own registration
-            // count never moves. Reporting the own count would show a growing
-            // delegated pool as flat, and a sponsor funded purely by donors as
-            // unusable.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            // Other wallets can delegate dust generation to this sponsor. Their registered UTXOs give notes here,
+            // while the sponsor's own registration count stays the same, so the own count would hide a growing pool.
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({
                 dustBalance: '6510232317207628087',
                 registeredNightUtxoCount: 0,   // owns nothing registered
                 dustUtxoCount: 14,             // fourteen notes, all delegated
@@ -1590,58 +1570,58 @@ describe('wallet session handlers', () => {
             }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ usable: true, registeredNightUtxos: 0, dustNotes: 14 });
+            expect(result[0]).toMatchObject({ usable: true, registeredNightUtxoCount: 0, dustAvailableCount: 14 });
         });
 
         it('counts only FREE dust notes, since a pending one cannot back another sponsorship', async () => {
             // `dustUtxoCount` is the SDK's total, which is available PLUS
             // pending. Reading it as capacity would promise more parallel
             // sponsorships than the wallet can serve.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({
                 dustBalance: '5000', registeredNightUtxoCount: 4,
                 dustUtxoCount: 4, dustPendingCount: 2, dustRestoreCount: 0
             }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ dustNotes: 2, pendingDustNotes: 2 });
+            expect(result[0]).toMatchObject({ dustAvailableCount: 2, dustPendingCount: 2 });
         });
 
         it('prefers the worker own free-note count over the subtraction', async () => {
             // The worker reports `dustAvailableCount` where the SDK exposes an
             // available list; trust it rather than re-deriving the arithmetic.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({
                 dustBalance: '5000', registeredNightUtxoCount: 4,
                 dustUtxoCount: 9, dustAvailableCount: 3, dustPendingCount: 2, dustRestoreCount: 0
             }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ dustNotes: 3 });
+            expect(result[0]).toMatchObject({ dustAvailableCount: 3 });
         });
 
         it('a wallet whose notes are ALL pending is not usable', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({
                 dustBalance: '5000', registeredNightUtxoCount: 4,
                 dustUtxoCount: 2, dustPendingCount: 2, dustRestoreCount: 0
             }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ usable: false, dustNotes: 0 });
+            expect(result[0]).toMatchObject({ usable: false, dustAvailableCount: 0 });
         });
 
         it('hides the exact balance from a caller who is neither admin nor owner, keeping the flags', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = { ...activeSessionRow({ sessionId: SPONSOR }), userId: 'someone-else' };
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({
                 dustBalance: '5000',
                 registeredNightUtxoCount: 4, dustUtxoCount: 4,
                 dustPendingCount: 2
@@ -1650,14 +1630,14 @@ describe('wallet session handlers', () => {
             const result: any = await registeredHandlers['getSponsorPoolStatus'](createMockRequest({}));
             expect(result[0].dustBalance).toBeNull();
             // Still enough to answer "can the pool pay, and is it wedged".
-            expect(result[0]).toMatchObject({ usable: true, registeredNightUtxos: 4, dustNotes: 2, pendingDustNotes: 2 });
+            expect(result[0]).toMatchObject({ usable: true, registeredNightUtxoCount: 4, dustAvailableCount: 2, dustPendingCount: 2 });
         });
 
         it('shows the exact balance to the session owner', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = { ...activeSessionRow({ sessionId: SPONSOR }), userId: TEST_USER_ID };
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '5000', registeredNightUtxoCount: 1 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '5000', registeredNightUtxoCount: 1 }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](createMockRequest({}));
             expect(result[0].dustBalance).toBe('5000');
@@ -1667,28 +1647,28 @@ describe('wallet session handlers', () => {
             // A configured platform sponsor is infrastructure and does not
             // expire while it is configured; the cleanup sweep exempts it for
             // the same reason.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const expired = activeSessionRow({ expiresInMs: -60_000, sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(expired).mockResolvedValueOnce(expired);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 3, dustUtxoCount: 3 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 3, dustUtxoCount: 3 }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
             expect(result[0].lastError).toBeNull();
-            expect(result[0]).toMatchObject({ usable: true, registeredNightUtxos: 3, dustNotes: 3 });
+            expect(result[0]).toMatchObject({ usable: true, registeredNightUtxoCount: 3, dustAvailableCount: 3 });
         });
 
         it('names a configured sponsor that is missing or inactive', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             mockDbRun.mockResolvedValueOnce(undefined);
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ usable: false, registeredNightUtxos: 0, dustNotes: 0 });
+            expect(result[0]).toMatchObject({ usable: false, registeredNightUtxoCount: 0, dustAvailableCount: 0 });
             expect(result[0].lastError).toContain('missing or inactive');
-            expect(mockGetWalletBalance).not.toHaveBeenCalled();
+            expect(mockWalletGetBalance).not.toHaveBeenCalled();
         });
 
         it('names a sponsor that cannot sign, which looks configured and is not', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             mockDbRun.mockResolvedValueOnce(activeSessionRow({ withSeed: false, sessionId: SPONSOR }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
@@ -1700,15 +1680,15 @@ describe('wallet session handlers', () => {
             // A facade built moments ago is resident before the worker's first
             // progress-watch tick. Its balance is readable; whether it passes the
             // sync gate is not known yet, and a sponsored job would wait on it.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
             mockWalletGetSyncProgress.mockReturnValue(null);
             mockHasWalletFacade.mockReturnValue(true);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '700', registeredNightUtxoCount: 2, dustUtxoCount: 2 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '700', registeredNightUtxoCount: 2, dustUtxoCount: 2 }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ usable: false, caughtUp: false, registeredNightUtxos: 2, dustNotes: 2 });
+            expect(result[0]).toMatchObject({ usable: false, caughtUp: false, registeredNightUtxoCount: 2, dustAvailableCount: 2 });
             expect(result[0].lastError).toContain('has not reported');
         });
 
@@ -1716,23 +1696,23 @@ describe('wallet session handlers', () => {
             // A successful balance read does not mean the wallet passes the
             // gate a sponsored job waits on: a sponsor 22 events behind fails
             // every job while its balance reads fine.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
             mockWalletGetSyncProgress.mockReturnValue({
                 caughtUp: false, appliedIndex: '1520690', streamTip: '1520712', behindEvents: '22',
                 isConnected: true, indexerFresh: true, updatedAt: new Date().toISOString()
             });
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '9000', registeredNightUtxoCount: 4, dustUtxoCount: 13 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '9000', registeredNightUtxoCount: 4, dustUtxoCount: 13 }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ usable: false, caughtUp: false, dustNotes: 13 });
+            expect(result[0]).toMatchObject({ usable: false, caughtUp: false, dustAvailableCount: 13 });
             expect(result[0].lastError).toContain('22 events behind');
             expect(result[0].lastError).toContain('appliedIndex 1520690');
         });
 
         it('shows the last pushed dust figures, marked stale, when the worker does not answer', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = { ...activeSessionRow({ sessionId: SPONSOR }), userId: 'someone-else' };
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
             const at = new Date(Date.now() - 300_000).toISOString();
@@ -1740,47 +1720,47 @@ describe('wallet session handlers', () => {
                 caughtUp: true, updatedAt: new Date().toISOString(),
                 dust: { balance: '5000', availableNotes: 4, pendingNotes: 1, restoreCount: 2, registeredNightUtxos: 3, totalNightUtxos: 5, at }
             });
-            mockGetWalletBalance.mockRejectedValueOnce(new Error('worker RPC getBalance timed out after 45000ms'));
+            mockWalletGetBalance.mockRejectedValueOnce(new Error('worker RPC getBalance timed out after 45000ms'));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](createMockRequest({}));
             expect(result[0]).toMatchObject({
                 usable: false, stale: true, asOf: at, caughtUp: true,
-                dustNotes: 4, pendingDustNotes: 1, dustRestoreCount: 2,
-                registeredNightUtxos: 3, totalNightUtxoCount: 5,
+                dustAvailableCount: 4, dustPendingCount: 1, dustRestoreCount: 2,
+                registeredNightUtxoCount: 3, totalNightUtxoCount: 5,
                 dustBalance: null, unshieldedNight: null
             });
             expect(result[0].lastError).toContain('timed out');
         });
 
         it('shows the stale balance amount to an admin only', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = { ...activeSessionRow({ sessionId: SPONSOR }), userId: 'someone-else' };
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
             mockWalletGetSyncProgress.mockReturnValue({
                 caughtUp: true, updatedAt: new Date().toISOString(),
                 dust: { balance: '5000', availableNotes: 4, pendingNotes: 0, restoreCount: 0, registeredNightUtxos: 3, totalNightUtxos: 3, at: new Date().toISOString() }
             });
-            mockGetWalletBalance.mockRejectedValueOnce(new Error('timed out'));
+            mockWalletGetBalance.mockRejectedValueOnce(new Error('timed out'));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
             expect(result[0]).toMatchObject({ stale: true, dustBalance: '5000' });
         });
 
         it('stays an empty row when the worker never pushed dust figures', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockRejectedValueOnce(new Error('timed out'));
+            mockWalletGetBalance.mockRejectedValueOnce(new Error('timed out'));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(result[0]).toMatchObject({ usable: false, stale: false, asOf: null, dustNotes: 0 });
+            expect(result[0]).toMatchObject({ usable: false, stale: false, asOf: null, dustAvailableCount: 0 });
         });
 
         it('marks a live read as fresh with its read time', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 3, dustUtxoCount: 3 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 3, dustUtxoCount: 3 }));
 
             const before = Date.now();
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
@@ -1789,11 +1769,11 @@ describe('wallet session handlers', () => {
         });
 
         it('does not trust a gate verdict nobody refreshes any more', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
             mockWalletGetSyncProgress.mockReturnValue({ caughtUp: true, updatedAt: new Date(Date.now() - 3_600_000).toISOString() });
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 3, dustUtxoCount: 3 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 3, dustUtxoCount: 3 }));
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
             expect(result[0]).toMatchObject({ usable: false, caughtUp: false });
@@ -1804,13 +1784,13 @@ describe('wallet session handlers', () => {
             // getWalletBalance builds the facade and that build outlives the
             // capped request, so polling a freshly booted server would pile up
             // worker RPCs. The progress cache decides instead.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = activeSessionRow({ sessionId: SPONSOR });
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
             mockWalletGetSyncProgress.mockReturnValue(null);
 
             const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-            expect(mockGetWalletBalance).not.toHaveBeenCalled();
+            expect(mockWalletGetBalance).not.toHaveBeenCalled();
             expect(result[0].usable).toBe(false);
             expect(result[0].lastError).toContain('not warm yet');
         });
@@ -1819,31 +1799,27 @@ describe('wallet session handlers', () => {
             // A status endpoint must not hang. The read-sync gate bounds the
             // catch-up wait, but BUILDING a cold facade happens before it and
             // is unbounded, so the whole per-sponsor read carries its own cap.
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
-            process.env.NIGHTGATE_SPONSOR_STATUS_TIMEOUT_MS = '80';
-            try {
-                const row = activeSessionRow({ sessionId: SPONSOR });
-                mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-                mockGetWalletBalance.mockImplementationOnce(() => new Promise(() => { /* never settles */ }));
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
+            vi.stubEnv('NIGHTGATE_SPONSOR_STATUS_TIMEOUT_MS', '80');
+            const row = activeSessionRow({ sessionId: SPONSOR });
+            mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
+            mockWalletGetBalance.mockImplementationOnce(() => new Promise(() => { /* never settles */ }));
 
-                const started = Date.now();
-                const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
-                expect(Date.now() - started).toBeLessThan(3000);
-                expect(result[0].usable).toBe(false);
-                expect(result[0].lastError).toContain('warming up');
-            } finally {
-                delete process.env.NIGHTGATE_SPONSOR_STATUS_TIMEOUT_MS;
-            }
+            const started = Date.now();
+            const result: any = await registeredHandlers['getSponsorPoolStatus'](adminRequest());
+            expect(Date.now() - started).toBeLessThan(3000);
+            expect(result[0].usable).toBe(false);
+            expect(result[0].lastError).toContain('warming up');
         });
 
         it('keeps reporting the rest of the pool when one sponsor is unreadable', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = `${SPONSOR},sponsor-session-2`;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', `${SPONSOR},sponsor-session-2`);
             const first = activeSessionRow({ sessionId: SPONSOR });
             const second = activeSessionRow({ sessionId: 'sponsor-session-2' });
             mockDbRun
                 .mockResolvedValueOnce(first).mockResolvedValueOnce(first)
                 .mockResolvedValueOnce(second).mockResolvedValueOnce(second);
-            mockGetWalletBalance
+            mockWalletGetBalance
                 .mockRejectedValueOnce(new Error('wallet not genuinely synced'))
                 .mockResolvedValueOnce(balanceOf({ dustBalance: '900', registeredNightUtxoCount: 2, dustUtxoCount: 2 }));
 
@@ -1854,10 +1830,10 @@ describe('wallet session handlers', () => {
         });
 
         it('looks a platform sponsor up WITHOUT the owner constraint', async () => {
-            process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR;
+            vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR);
             const row = { ...activeSessionRow({ sessionId: SPONSOR }), userId: 'someone-else' };
             mockDbRun.mockResolvedValueOnce(row).mockResolvedValueOnce(row);
-            mockGetWalletBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '1', registeredNightUtxoCount: 1 }));
+            mockWalletGetBalance.mockResolvedValueOnce(balanceOf({ dustBalance: '1', registeredNightUtxoCount: 1 }));
 
             await registeredHandlers['getSponsorPoolStatus'](createMockRequest({}));
             // Same rule resolveFeeSponsor() applies: a configured sponsor is

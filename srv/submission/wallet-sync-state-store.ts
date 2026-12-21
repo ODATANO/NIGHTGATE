@@ -3,19 +3,23 @@
 
 import crypto from 'crypto';
 import cds from '@sap/cds';
-const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 import { WalletSyncStates, type WalletSyncState } from '#cds-models/midnight';
-import { StorageEncryption, extractEncryptedComponents } from '../utils/storage-encryption';
+import { StorageEncryption, extractEncryptedComponents, stableSalt } from '../utils/storage-encryption';
 import { getEncryptionKey } from '../utils/crypto';
 import { resolveAccountDek, syncStatePassphraseFromDek, clearAllAccountDeks, DEK_SCHEME } from './account-keys';
 import { withLockContentionRetry } from './db-write-retry';
 import { configFlag } from '../utils/config';
 import { errorMessage } from '../utils/errors';
 import type { DbRunner } from '../utils/db-types';
+import type { NightgateNetwork } from '../utils/nightgate-config';
+
+const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 const log = cds.log('nightgate:sync');
 
 const DEBUG_SYNC = configFlag('NIGHTGATE_DEBUG_WALLET_SYNC');
-const dbgSync = (msg: string): void => { if (DEBUG_SYNC) log.debug(msg); };
+/** Debug lines of the wallet sync for one logger. They are written only under NIGHTGATE_DEBUG_WALLET_SYNC. */
+export const syncDebugLog = (logger: { debug(msg: string): void }) => (msg: string): void => { if (DEBUG_SYNC) logger.debug(msg); };
+const dbgSync = syncDebugLog(log);
 
 export interface SerializedWalletStates {
     shielded?: string | null;
@@ -28,7 +32,7 @@ export interface SaveSyncStateArgs {
     passphrase: string;
     sdkVersion: string;
     states: SerializedWalletStates;
-    networkId?: string;
+    networkId?: NightgateNetwork;
     seedFingerprint?: string;
 }
 
@@ -36,7 +40,7 @@ export interface LoadSyncStateArgs {
     accountId: string;
     passphrase: string;
     expectedSdkVersion: string;
-    expectedNetworkId?: string;
+    expectedNetworkId?: NightgateNetwork;
     expectedSeedFingerprint?: string;
 }
 
@@ -50,12 +54,8 @@ export interface LoadedSyncState {
 // ---- DB handle cache ------------------------------------------------------
 let dbPromise: Promise<cds.DatabaseService> | null = null;
 
-async function getDb(): Promise<cds.DatabaseService> {
-    if (!dbPromise) {
-        dbPromise = (async () => {
-            return cds.connect.to('db');
-        })();
-    }
+function getDb(): Promise<cds.DatabaseService> {
+    dbPromise ??= cds.connect.to('db');
     return dbPromise;
 }
 
@@ -73,14 +73,11 @@ const encryptionCache = new Map<string, EncryptionCacheEntry>();
 
 // Snapshots are encrypted with a passphrase from the account's data key (account-keys.ts).
 /** Salt label for snapshots under the account data key. Such rows have `keyScheme = 'dek1'`. */
-export const SALT_LABEL_DEK = 'nightgate-wallet-sync-salt-dek1';
+const SALT_LABEL_DEK = 'nightgate-wallet-sync-salt-dek1';
 
 /** The salt stored in a snapshot's header. */
-export function deriveStableSalt(accountId: string, passphrase: string, label: string = SALT_LABEL_DEK): Buffer {
-    return crypto
-        .createHash('sha256')
-        .update(`${passphrase}|${accountId}|${label}`)
-        .digest();
+export function deriveStableSalt(accountId: string, passphrase: string): Buffer {
+    return stableSalt(accountId, passphrase, SALT_LABEL_DEK);
 }
 
 function getEncryption(accountId: string, passphrase: string): Promise<StorageEncryption> {
@@ -93,7 +90,7 @@ function getEncryption(accountId: string, passphrase: string): Promise<StorageEn
     if (hit) {
         void hit.pending.then(e => e.clear()).catch(() => undefined);
     }
-    const pending = StorageEncryption.createAsync(passphrase, deriveStableSalt(accountId, passphrase, SALT_LABEL_DEK));
+    const pending = StorageEncryption.createAsync(passphrase, deriveStableSalt(accountId, passphrase));
     encryptionCache.set(accountId, { passHash, pending });
     // A failed key derivation must not stay cached.
     pending.catch(() => {
@@ -145,7 +142,8 @@ export async function clearAllEncryptionKeys(): Promise<void> {
 
 let saveChain: Promise<void> = Promise.resolve();
 
-
+const BLOB_COLUMNS = ['shieldedStateBlob', 'unshieldedStateBlob', 'dustStateBlob'] as const;
+type SnapshotBlobs = Pick<WalletSyncState, typeof BLOB_COLUMNS[number]>;
 
 export function saveSyncState(args: SaveSyncStateArgs): Promise<void> {
     const p = saveSyncStateInner(args);
@@ -169,39 +167,40 @@ async function saveSyncStateInner(args: SaveSyncStateArgs): Promise<void> {
     const dek = await resolveAccountDek({ db, ring, accountId, storagePassword: passphrase });
     if (!dek) throw new Error('saveSyncState: the account key could not be resolved');
     const dekPassphrase = syncStatePassphraseFromDek(dek, accountId);
+    dek.fill(0);
     const enc = await getEncryption(accountId, dekPassphrase);
-    const shieldedCipher = states.shielded ? enc.encrypt(states.shielded) : null;
-    const unshieldedCipher = states.unshielded ? enc.encrypt(states.unshielded) : null;
-    const dustCipher = states.dust ? enc.encrypt(states.dust) : null;
-    dbgSync(`${callId} encrypt done in ${Date.now() - t0}ms`);
-
-    // The whole row is marked `dek1`, so older snapshots kept from the row are re-encrypted.
-    // Unreadable ones are dropped and that sub-wallet syncs again.
-    const carry = async (blob: string | null | undefined): Promise<string | null> => {
-        if (!blob) return null;
-        if (saltOf(blob)?.equals(enc.salt)) return blob;
-        const plain = await decryptSyncBlob(accountId, blob, dekPassphrase);
-        return plain === null ? null : enc.encrypt(plain);
+    const fresh: SnapshotBlobs = {
+        shieldedStateBlob: states.shielded ? enc.encrypt(states.shielded) : null,
+        unshieldedStateBlob: states.unshielded ? enc.encrypt(states.unshielded) : null,
+        dustStateBlob: states.dust ? enc.encrypt(states.dust) : null
     };
+    dbgSync(`${callId} encrypt done in ${Date.now() - t0}ms`);
+    // Only the blobs this save does not carry are read back. Each is megabytes.
+    const absent = BLOB_COLUMNS.filter(column => !fresh[column]);
 
     const persistOnce = async (): Promise<void> => {
         const now = new Date().toISOString();
         const t1 = Date.now();
         const existing = await db.run(
-            SELECT.one.from(WalletSyncStates).where({ accountId })
+            SELECT.one.from(WalletSyncStates).columns('sdkVersion', 'network', 'seedFingerprint', ...absent).where({ accountId })
         );
         dbgSync(`${callId} SELECT done in ${Date.now() - t1}ms, existing=${!!existing}`);
 
         if (existing) {
-            // A null sub-state keeps the stored blob, unless the row was written for another SDK, network or seed.
+            // A sub-state this save does not carry keeps its stored blob. A blob written for another SDK,
+            // network or seed, or under another account key, could not be restored and is dropped.
             const foreign = labelMismatch(existing, sdkVersion, networkId, seedFingerprint) !== null;
-            const kept = async (blob: string | null | undefined): Promise<string | null> => (foreign ? null : carry(blob));
+            const changed: Partial<SnapshotBlobs> = {};
+            for (const column of BLOB_COLUMNS) {
+                const stored = existing[column];
+                if (fresh[column]) changed[column] = fresh[column];
+                else if (stored && foreign) changed[column] = null;
+                else if (stored && !saltOf(stored)?.equals(enc.salt)) { changed[column] = null; noteUnreadable(accountId); }
+            }
             await db.run(
                 UPDATE.entity(WalletSyncStates)
                     .set({
-                        shieldedStateBlob: shieldedCipher ?? await kept(existing.shieldedStateBlob),
-                        unshieldedStateBlob: unshieldedCipher ?? await kept(existing.unshieldedStateBlob),
-                        dustStateBlob: dustCipher ?? await kept(existing.dustStateBlob),
+                        ...changed,
                         keyScheme: DEK_SCHEME,
                         sdkVersion,
                         network: networkId ?? existing.network,
@@ -214,9 +213,7 @@ async function saveSyncStateInner(args: SaveSyncStateArgs): Promise<void> {
             await db.run(
                 INSERT.into(WalletSyncStates).entries({
                     accountId,
-                    shieldedStateBlob: shieldedCipher,
-                    unshieldedStateBlob: unshieldedCipher,
-                    dustStateBlob: dustCipher,
+                    ...fresh,
                     keyScheme: DEK_SCHEME,
                     sdkVersion,
                     network: networkId ?? null,
@@ -254,7 +251,7 @@ function labelMismatch(row: SnapshotLabels, sdkVersion: string, networkId?: stri
     return null;
 }
 
-/** Loads and decrypts an account's snapshots. Returns null on any mismatch, and the wallet syncs from scratch. */
+/** Loads and decrypts an account's snapshots. Returns null on any mismatch or unreadable snapshot, and the whole wallet syncs from scratch. */
 export async function loadSyncState(args: LoadSyncStateArgs): Promise<LoadedSyncState | null> {
     const { accountId, passphrase, expectedSdkVersion, expectedNetworkId, expectedSeedFingerprint } = args;
     if (!accountId) throw new Error('loadSyncState: accountId is required');
@@ -279,6 +276,7 @@ export async function loadSyncState(args: LoadSyncStateArgs): Promise<LoadedSync
         const dek = await resolveAccountDek({ db, ring, accountId, storagePassword: passphrase, create: false });
         if (!dek) return null;
         dekPassphrase = syncStatePassphraseFromDek(dek, accountId);
+        dek.fill(0);
     } catch (err) {
         log.warn(`sync state for ${accountId.slice(0, 16)}: ${errorMessage(err)}; starting from a cold sync`);
         return null;
@@ -308,20 +306,23 @@ function saltOf(blob: string): Buffer | null {
     }
 }
 
-// Decrypts one snapshot with the account's data key. Null when unreadable, and that sub-wallet syncs again.
+/** Warns once per account that a stored snapshot is not under the account's data key. */
+function noteUnreadable(accountId: string): void {
+    if (unreadableBlobNoted.has(accountId)) return;
+    unreadableBlobNoted.add(accountId);
+    log.warn(`sync state for ${accountId.slice(0, 16)} cannot be read with the account key and is not used`);
+}
+
+// Decrypts one snapshot with the account's data key. Null when it is damaged or under another key.
 // Key derivation never runs on the event loop, because snapshots are megabytes and saved every minute.
 async function decryptSyncBlob(accountId: string, blob: string, dekPassphrase?: string): Promise<string | null> {
     const salt = saltOf(blob);
-    if (!salt) return null;
-    if (dekPassphrase && deriveStableSalt(accountId, dekPassphrase).equals(salt)) {
+    if (salt && dekPassphrase && deriveStableSalt(accountId, dekPassphrase).equals(salt)) {
         try {
             return (await getEncryption(accountId, dekPassphrase)).decrypt(blob);
         } catch { return null; }
     }
-    if (!unreadableBlobNoted.has(accountId)) {
-        unreadableBlobNoted.add(accountId);
-        log.warn(`sync state for ${accountId.slice(0, 16)} was written under an encryption key that is not in the ring; starting from a cold sync`);
-    }
+    noteUnreadable(accountId);
     return null;
 }
 
@@ -355,29 +356,6 @@ export async function moveSyncState(db: DbRunner, from: SnapshotKeys, to: { acco
     }
     await db.run(DELETE.from(WalletSyncStates).where({ accountId: from.accountId }));
     await evictEncryptionKey(from.accountId);
-}
-
-let resolvedSdkVersion: string | undefined;
-
-export function getWalletSdkVersion(): string {
-    if (resolvedSdkVersion) return resolvedSdkVersion;
-    try {
-        const fs = require('fs');
-        const path = require('path');
-        // The package does not export its package.json, so search the module paths by hand.
-        let pkgPath: string | undefined;
-        const searchDirs = require.resolve.paths('@midnightntwrk/wallet-sdk-facade') ?? [];
-        for (const dir of searchDirs) {
-            const candidate = path.join(dir, '@midnightntwrk', 'wallet-sdk-facade', 'package.json');
-            if (fs.existsSync(candidate)) { pkgPath = candidate; break; }
-        }
-        if (!pkgPath) throw new Error('package.json not located');
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-        resolvedSdkVersion = `wallet-sdk-facade@${pkg.version}`;
-    } catch {
-        resolvedSdkVersion = 'wallet-sdk-facade@unknown';
-    }
-    return resolvedSdkVersion;
 }
 
 /** Test-only. */

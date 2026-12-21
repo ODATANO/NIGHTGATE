@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Additive SQLite schema migration: creates missing tables and columns, rebuilds changed constraints, refreshes views.
 // Run with the server stopped: node scripts/apply-schema-delta.mjs [dbPath]
-// Target: first CLI arg, else NIGHTGATE_DB_PATH, else db/midnight.db. With --postgres it only renames columns and moves keys, before `cds deploy` does the rest.
+// Target: first CLI arg, else NIGHTGATE_DB_PATH, else db/midnight.db. With --postgres it makes the changes `cds deploy` refuses, before the deploy does the rest.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { holdDatabase } from './lib/operator-tool.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -118,6 +119,14 @@ async function columnToTextOnPostgres(client, csn, views, change) {
     console.log(`[delta] ~ ${change.table}.${change.column} is text now, ${dropped} view(s) left for the deploy to create`);
 }
 
+async function shortenColumnOnPostgres(client, csn, views, change) {
+    const { n } = (await client.query(`SELECT count(*)::int AS n FROM ${change.table} WHERE length(${change.column}) > ${change.length}`)).rows[0];
+    if (n > 0) throw new DeltaRefusal(`${n} row(s) of ${change.table} hold a ${change.column} longer than ${change.length} characters, which this version does not store. Remove the rows and run this again`);
+    const dropped = await dropModelViewsOf(client, csn, views, change.table);
+    await client.query(`ALTER TABLE ${change.table} ALTER COLUMN ${change.column} TYPE VARCHAR(${change.length})`);
+    console.log(`[delta] ~ ${change.table}.${change.column} holds at most ${change.length} characters now, ${dropped} view(s) left for the deploy to create`);
+}
+
 async function moveKeyOnPostgres(client, csn, views, change) {
     const table = change.table.toLowerCase();
     const to = change.to.toLowerCase();
@@ -129,33 +138,65 @@ async function moveKeyOnPostgres(client, csn, views, change) {
     console.log(`[delta] ~ ${change.table}: key moved from ${change.from} to ${change.to}, ${dropped} view(s) left for the deploy to create`);
 }
 
-// `cds deploy` on PostgreSQL adds columns and refuses a model that drops one, turns a number into text or adds a
-// NOT NULL column to rows. Those changes happen here first, in the tables and in the model CAP stored at the last deploy.
+/** A database this version must not change. The message says what the operator has to do. */
+class DeltaRefusal extends Error {}
+
+/** Holds the server's lease while the schema changes, so no server runs on the database meanwhile. `bind` goes to bindDatabase.
+ *  Call it only when the lease table exists: a database without it has had no server yet. Resolves to the release. */
+async function holdLease(bind) {
+    const cds = require('@sap/cds');
+    if (bind) (await import(new URL('../docker/cds-config.mjs', import.meta.url).href)).bindDatabase(cds, bind);
+    cds.root = packageRoot;
+    cds.model = cds.compile.for.nodejs(await cds.load(path.join(packageRoot, 'srv')));
+    const db = await cds.connect.to('db');
+    const release = await holdDatabase(db, 'delta', (file) => require(path.join(packageRoot, file)), { wait: true });
+    return async () => {
+        await release();
+        await cds.disconnect();
+    };
+}
+
+/** True for a refusal that leaves the database as it was and needs the operator. */
+const isRefusal = (err) => err instanceof DeltaRefusal || err?.code === 'INSTANCE_LEASE_HELD';
+
+// `cds deploy` on PostgreSQL adds columns and refuses a model that drops one, turns a number into text, shortens text
+// or adds a NOT NULL column to rows. Those changes happen here first, in the tables and in the model CAP stored at the last deploy.
 async function prepareTablesOnPostgres() {
     const lists = require(path.join(packageRoot, 'srv/utils/db-indexes.js'));
-    const { pendingColumnRenames, pendingKeyChanges, pendingTextColumns, pendingDerivedColumns, renameInStoredModel, moveKeyInStoredModel, toTextInStoredModel, addToStoredModel, viewsOfStoredModel } = lists;
+    const {
+        pendingColumnRenames, pendingKeyChanges, pendingTextColumns, pendingShorterColumns, pendingDerivedColumns,
+        renameInStoredModel, moveKeyInStoredModel, toTextInStoredModel, shortenInStoredModel, addToStoredModel, viewsOfStoredModel
+    } = lists;
     const { Client } = require('pg');
     const credentials = process.env.CDS_CONFIG ? JSON.parse(process.env.CDS_CONFIG)?.requires?.db?.credentials : null;
     if (!credentials && !process.env.NIGHTGATE_DB_URL) throw new Error('--postgres needs CDS_CONFIG with requires.db.credentials or NIGHTGATE_DB_URL');
-    const client = new Client(credentials ?? { connectionString: process.env.NIGHTGATE_DB_URL });
+    const { postgresCredentials } = await import(new URL('../docker/cds-config.mjs', import.meta.url).href);
+    const client = new Client(credentials ?? postgresCredentials(process.env.NIGHTGATE_DB_URL));
     await client.connect();
+    let releaseLease;
     try {
         // The schema `cds deploy` works on.
         if (credentials?.schema) await client.query(`SET search_path TO "${credentials.schema}"`);
+        const { rows: [lease] } = await client.query("SELECT to_regclass('midnight_instanceleases') AS name");
+        // CAP connects to the same database as this client: CDS_CONFIG first, else NIGHTGATE_DB_URL.
+        if (lease?.name) releaseLease = await holdLease(credentials ? null : {});
         await client.query('BEGIN');
-        const { rows } = await client.query('SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema()');
+        const { rows } = await client.query('SELECT table_name, column_name, data_type, character_maximum_length FROM information_schema.columns WHERE table_schema = current_schema()');
         const columns = new Map();
         const types = new Map();
+        const lengths = new Map();
         for (const r of rows) {
             columns.set(r.table_name, [...(columns.get(r.table_name) ?? []), r.column_name]);
             types.set(`${r.table_name}.${r.column_name}`, r.data_type);
+            lengths.set(`${r.table_name}.${r.column_name}`, r.character_maximum_length);
         }
         const columnsOf = table => columns.get(table.toLowerCase());
         const renames = pendingColumnRenames(columnsOf);
         const keyChanges = pendingKeyChanges(columnsOf);
         const toText = pendingTextColumns((table, column) => types.get(`${table}.${column}`.toLowerCase()));
+        const shorter = pendingShorterColumns((table, column) => lengths.get(`${table}.${column}`.toLowerCase()));
         const derived = pendingDerivedColumns(columnsOf);
-        if (renames.length + keyChanges.length + toText.length + derived.length > 0) {
+        if (renames.length + keyChanges.length + toText.length + shorter.length + derived.length > 0) {
             const stored = columns.has('cds_model') ? (await client.query('SELECT csn FROM cds_model')).rows[0]?.csn : null;
             if (!stored) throw new Error('the database has tables of an older version and no stored model (table cds_model), so `cds deploy` cannot bring it forward');
             const csn = JSON.parse(stored);
@@ -166,26 +207,41 @@ async function prepareTablesOnPostgres() {
             const views = viewsOfStoredModel(csn);
             for (const change of keyChanges) await moveKeyOnPostgres(client, csn, views, change);
             for (const change of toText) await columnToTextOnPostgres(client, csn, views, change);
+            for (const change of shorter) await shortenColumnOnPostgres(client, csn, views, change);
             if (derived.length > 0) await fillChainPositionOnPostgres(client, derived, lists);
             const renamed = renameInStoredModel(csn, renames);
             const moved = moveKeyInStoredModel(csn, keyChanges);
             const retyped = toTextInStoredModel(csn, toText);
+            const shortened = shortenInStoredModel(csn, shorter);
             const added = addToStoredModel(csn, derived);
             await client.query('UPDATE cds_model SET csn = $1', [JSON.stringify(csn)]);
-            console.log(`[delta] = stored model: ${renamed} element(s) renamed, ${moved} key(s) moved, ${retyped} element(s) text now, ${added} position column(s) added`);
+            console.log(`[delta] = stored model: ${renamed} element(s) renamed, ${moved} key(s) moved, ${retyped} element(s) text now, ${shortened} element(s) shorter, ${added} position column(s) added`);
+        }
+        // Such rows would stop `cds deploy` on a NOT NULL with a bare SQL error, so they are named here with their fix.
+        if (columns.has('midnight_backgroundjobs')) {
+            const { describeOldStoredFormats, findOldStoredFormats } = require(path.join(packageRoot, 'srv/utils/old-stored-formats.js'));
+            const old = await findOldStoredFormats({ run: async (sql) => (await client.query(sql)).rows }, 'postgres');
+            if (old.length > 0) throw new DeltaRefusal(describeOldStoredFormats(old));
         }
         await client.query('COMMIT');
-        console.log(`[delta] done: ${renames.length} column(s) renamed, ${keyChanges.length} key(s) moved, ${toText.length} column(s) text now, ${derived.length} position column(s) filled`);
+        console.log(`[delta] done: ${renames.length} column(s) renamed, ${keyChanges.length} key(s) moved, ${toText.length} column(s) text now, ${shorter.length} column(s) shorter, ${derived.length} position column(s) filled`);
     } catch (err) {
         await client.query('ROLLBACK').catch(() => undefined);
         throw err;
     } finally {
         await client.end();
+        await releaseLease?.();
     }
 }
 
 if (process.argv.includes('--postgres')) {
-    await prepareTablesOnPostgres();
+    try {
+        await prepareTablesOnPostgres();
+    } catch (err) {
+        if (!isRefusal(err)) throw err;
+        console.error(`[delta] ! ${err.message}`);
+        process.exit(1);
+    }
     process.exit(0);
 }
 
@@ -213,9 +269,22 @@ const statements = ddl
     .filter(Boolean);
 
 const db = openDatabase(DB_PATH);
+// The server's lease heartbeat writes to the same file, so a write here waits for it instead of failing.
+db.exec('PRAGMA busy_timeout = 10000');
 const existingTables = new Set(
     db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name)
 );
+let releaseLease;
+if ([...existingTables].some(name => name.toLowerCase() === 'midnight_instanceleases')) {
+    try {
+        releaseLease = await holdLease({ positional: [DB_PATH], env: { ...process.env, NIGHTGATE_DB_URL: '' } });
+    } catch (err) {
+        db.close();
+        if (!isRefusal(err)) throw err;
+        console.error(`[delta] ! ${err.message}`);
+        process.exit(1);
+    }
+}
 
 let createdTables = 0, addedColumns = 0, refreshedViews = 0, skipped = 0, renamedColumns = 0;
 
@@ -476,9 +545,10 @@ try {
     db.exec('COMMIT');
 } catch (err) {
     try { db.exec('ROLLBACK'); } catch { /* the failing statement may already have aborted it */ }
-    db.close();
     throw err;
+} finally {
+    db.close();
+    await releaseLease?.();
 }
-db.close();
 
 console.log(`[delta] done: ${renamedColumns} columns renamed, +${createdTables} tables, +${addedColumns} columns, ${rebuiltTables} rebuilt, ${refreshedViews} views refreshed, ${restoredViews} unmanaged views restored, ${skipped} existing tables reconciled.`);

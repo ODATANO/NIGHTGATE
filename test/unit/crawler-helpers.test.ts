@@ -1,8 +1,5 @@
-const selectWhereSpy = vi.hoisted(() => (vi.fn()));
-const insertEntriesSpy = vi.hoisted(() => (vi.fn()));
-const updateWhereSpy = vi.hoisted(() => (vi.fn()));
-
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog, taggedQl } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
         env: {
             requires: {
@@ -11,34 +8,8 @@ vi.mock('@sap/cds', () => {
                 }
             }
         },
-        ql: {
-            SELECT: {
-                one: {
-                    from: vi.fn().mockReturnValue({
-                        where: selectWhereSpy
-                    })
-                }
-            },
-            INSERT: {
-                into: vi.fn().mockReturnValue({
-                    entries: insertEntriesSpy
-                })
-            },
-            UPDATE: {
-                entity: vi.fn().mockReturnValue({
-                    set: vi.fn().mockReturnValue({
-                        where: updateWhereSpy
-                    })
-                })
-            },
-            DELETE: {}
-        },
-        log: (() => {
-            const channels: Record<string, any> = {};
-            return (name: string) => (channels[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })()
+        ql: taggedQl(),
+        log: mockedCdsLog()
     };
     cds.default = cds;
     return cds;
@@ -46,148 +17,79 @@ vi.mock('@sap/cds', () => {
 
 import cds from '@sap/cds';
 import { MidnightCrawler } from '../../srv/crawler/Crawler';
+import { dbAnswering } from '../fixtures/fake-db';
 
-const NIGHTGATE_ENV_KEYS = [
-    'NIGHTGATE_NETWORK',
-    'NIGHTGATE_NODE_URL',
-    'NIGHTGATE_CRAWLER_NODE_URL',
-    'NIGHTGATE_CRAWLER_ENABLED'
-] as const;
-const originalNightgateEnv = Object.fromEntries(
-    NIGHTGATE_ENV_KEYS.map((key) => [key, process.env[key]])
-) as Record<(typeof NIGHTGATE_ENV_KEYS)[number], string | undefined>;
+const log = cds.log('nightgate:crawler');
 
-describe('MidnightCrawler helper paths', () => {
-    beforeEach(() => {
-        vi.clearAllMocks();
-        // The project's .env sets NIGHTGATE_NETWORK / NODE_URL for live runs;
-        // an IDE test runner propagates those into the test process, where
-        // they'd override the mocked cds.env.requires.nightgate above and break
-        // these assertions. Clear them per-test so the mocked config wins.
-        for (const key of NIGHTGATE_ENV_KEYS) {
-            delete process.env[key];
-        }
+/** A crawler with three tries per call and a sleep that returns at once. */
+function retryingCrawler(processor: object = {}): any {
+    const crawler: any = new MidnightCrawler({} as any, { enabled: true, maxRetries: 3, retryDelay: 10 });
+    crawler.processor = processor;
+    crawler.sleep = vi.fn().mockResolvedValue(undefined);
+    return crawler;
+}
+
+beforeEach(() => {
+    vi.clearAllMocks();
+});
+
+describe('withRetry', () => {
+    it('tries a transient failure again and returns the next answer', async () => {
+        const crawler = retryingCrawler();
+        const run = vi.fn().mockRejectedValueOnce(new Error('Request timeout')).mockResolvedValueOnce('done');
+        await expect(crawler.withRetry('Block 5', run)).resolves.toBe('done');
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(crawler.sleep).toHaveBeenCalledTimes(1);
+        expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/^Block 5 attempt 1 failed \(transient\): Request timeout, retrying in \d+ms$/));
     });
 
-    afterAll(() => {
-        for (const key of NIGHTGATE_ENV_KEYS) {
-            const value = originalNightgateEnv[key];
-            if (value === undefined) {
-                delete process.env[key];
-            } else {
-                process.env[key] = value;
-            }
-        }
+    it('stops at the first permanent failure', async () => {
+        const crawler = retryingCrawler();
+        const run = vi.fn().mockRejectedValue(new Error('Invalid block data at height 7'));
+        await expect(crawler.withRetry('Block 7', run)).rejects.toThrow('Invalid block data at height 7');
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(crawler.sleep).not.toHaveBeenCalled();
+        expect(log.error).toHaveBeenCalledWith('Block 7 permanent error: Invalid block data at height 7');
     });
 
-    it('retries transient block-processing failures before succeeding', async () => {
-        const crawler = new MidnightCrawler({} as any, {
-            enabled: true,
-            maxRetries: 3,
-            retryDelay: 10
-        });
-        const processor = {
-            processBlockByHeight: vi.fn()
-                .mockRejectedValueOnce(new Error('Request timeout'))
-                .mockResolvedValueOnce({
-                    blockHeight: 5,
-                    blockHash: '0x5',
-                    transactionCount: 1,
-                    contractActionCount: 0,
-                    processingTimeMs: 12
-                })
-        };
+    it('throws the last error once every try failed', async () => {
+        const crawler = retryingCrawler();
+        const run = vi.fn().mockRejectedValue(new Error('ECONNRESET: connection reset by peer'));
+        await expect(crawler.withRetry('Batch 10-10', run)).rejects.toThrow('connection reset');
+        expect(run).toHaveBeenCalledTimes(3);
+        expect(crawler.sleep).toHaveBeenCalledTimes(2);
+    });
+});
 
-        (crawler as any).processor = processor;
-        (crawler as any).sleep = vi.fn().mockResolvedValue(undefined);
-
-        await expect((crawler as any).processBlockWithRetry(5)).resolves.toEqual(expect.objectContaining({
-            blockHeight: 5,
-            blockHash: '0x5'
-        }));
-        expect(processor.processBlockByHeight).toHaveBeenCalledTimes(2);
-        expect((crawler as any).sleep).toHaveBeenCalledTimes(1);
+describe('retry wrappers', () => {
+    it('processBlockWithRetry asks the processor again for the same height', async () => {
+        const result = { blockHeight: 5, blockHash: '0x5', transactionCount: 1, processingTimeMs: 12 };
+        const processor = { processBlockByHeight: vi.fn().mockRejectedValueOnce(new Error('Request timeout')).mockResolvedValueOnce(result) };
+        await expect(retryingCrawler(processor).processBlockWithRetry(5)).resolves.toBe(result);
+        expect(processor.processBlockByHeight.mock.calls).toEqual([[5], [5]]);
     });
 
-    it('does not retry permanent block-processing failures', async () => {
-        const crawler = new MidnightCrawler({} as any, {
-            enabled: true,
-            maxRetries: 3,
-            retryDelay: 10
-        });
-        const processor = {
-            processBlockByHeight: vi.fn().mockRejectedValue(new Error('Invalid block data at height 7'))
-        };
-        const errorSpy = vi.spyOn(cds.log('nightgate:crawler'), 'error').mockImplementation(() => {});
-
-        try {
-            (crawler as any).processor = processor;
-            (crawler as any).sleep = vi.fn().mockResolvedValue(undefined);
-
-            await expect((crawler as any).processBlockWithRetry(7)).rejects.toThrow('Invalid block data at height 7');
-            expect(processor.processBlockByHeight).toHaveBeenCalledTimes(1);
-            expect((crawler as any).sleep).not.toHaveBeenCalled();
-        } finally {
-            errorSpy.mockRestore();
-        }
+    it('fetchBlockBatchWithRetry fetches the whole batch again', async () => {
+        const batch = [{ blockHash: '0xa', height: 10, alreadyIndexed: true, fetchStartedAt: 1 }];
+        const processor = { fetchBlockBatch: vi.fn().mockRejectedValueOnce(new Error('Request timeout')).mockResolvedValueOnce(batch) };
+        await expect(retryingCrawler(processor).fetchBlockBatchWithRetry([10, 11])).resolves.toBe(batch);
+        expect(processor.fetchBlockBatch.mock.calls).toEqual([[[10, 11]], [[10, 11]]]);
+        expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/^Batch 10-11 attempt 1 failed \(transient\)/));
     });
+});
 
-    it('throws after exhausting transient retries', async () => {
-        const crawler = new MidnightCrawler({} as any, {
-            enabled: true,
-            maxRetries: 3,
-            retryDelay: 10
-        });
-        const processor = {
-            processBlockByHeight: vi.fn().mockRejectedValue(new Error('Request timeout'))
-        };
-        const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
-
-        try {
-            (crawler as any).processor = processor;
-            (crawler as any).sleep = vi.fn().mockResolvedValue(undefined);
-
-            await expect((crawler as any).processBlockWithRetry(8)).rejects.toThrow('Request timeout');
-            expect(processor.processBlockByHeight).toHaveBeenCalledTimes(3);
-            expect((crawler as any).sleep).toHaveBeenCalledTimes(2);
-        } finally {
-            warnSpy.mockRestore();
-        }
-    });
-
-    it('ignores unique-constraint races while creating SyncState (shared utility)', async () => {
-        const { ensureSyncStateSingleton } = await import('../../srv/utils/sync-state.js');
-        const db = {
-            run: vi.fn()
-                .mockResolvedValueOnce(null)
-                .mockRejectedValueOnce(new Error('UNIQUE constraint failed'))
-        };
-
-        await expect(ensureSyncStateSingleton(db as any)).resolves.toBeUndefined();
-    });
-
-    it('rethrows unexpected SyncState insert failures (shared utility)', async () => {
-        const { ensureSyncStateSingleton } = await import('../../srv/utils/sync-state.js');
-        const db = {
-            run: vi.fn()
-                .mockResolvedValueOnce(null)
-                .mockRejectedValueOnce(new Error('database unavailable'))
-        };
-
-        await expect(ensureSyncStateSingleton(db as any)).rejects.toThrow('database unavailable');
-    });
-
-    it('records crawler errors without throwing back to the caller', async () => {
+describe('recordError and sleep', () => {
+    it('records the first 500 characters of an error on SyncState and marks the crawler errored', async () => {
         const crawler = new MidnightCrawler({} as any, { enabled: true });
-        const db = {
-            run: vi.fn().mockResolvedValueOnce(undefined)
-        };
-
+        const db = dbAnswering();
         (crawler as any).db = db;
 
         await expect((crawler as any).recordError('x'.repeat(600))).resolves.toBeUndefined();
-        expect(db.run).toHaveBeenCalledTimes(1);
-        expect(updateWhereSpy).toHaveBeenCalledWith({ ID: 'SINGLETON' });
+        expect(db.run.mock.calls).toEqual([[expect.objectContaining({
+            kind: 'update',
+            where: { ID: 'SINGLETON' },
+            set: expect.objectContaining({ lastError: 'x'.repeat(500), syncStatus: 'error' })
+        })]]);
     });
 
     it('swallows failures while recording crawler errors', async () => {
@@ -221,69 +123,4 @@ describe('MidnightCrawler helper paths', () => {
             vi.useRealTimers();
         }
     });
-});
-describe('fetch retry wrappers (parallel catch-up pipeline)', () => {
-    function makeCrawler(processor: any) {
-        const crawler = new MidnightCrawler({} as any, {
-            enabled: true,
-            maxRetries: 3,
-            retryDelay: 10
-        });
-        (crawler as any).processor = processor;
-        (crawler as any).sleep = vi.fn().mockResolvedValue(undefined);
-        return crawler as any;
-    }
-
-    it('fetchBlockBatchWithRetry retries the WHOLE batch on transient errors', async () => {
-        const batch = [{ blockHash: '0xa', height: 10, alreadyIndexed: true, fetchStartedAt: 1 }];
-        const processor = {
-            fetchBlockBatch: vi.fn()
-                .mockRejectedValueOnce(new Error('Request timeout'))
-                .mockResolvedValueOnce(batch)
-        };
-        const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
-        try {
-            const crawler = makeCrawler(processor);
-            await expect(crawler.fetchBlockBatchWithRetry([10])).resolves.toBe(batch);
-            expect(processor.fetchBlockBatch).toHaveBeenCalledTimes(2);
-            expect(crawler.sleep).toHaveBeenCalledTimes(1);
-            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/attempt 1 failed \(transient\)/));
-        } finally {
-            warnSpy.mockRestore();
-        }
-    });
-
-    it('fetchBlockBatchWithRetry aborts immediately on permanent errors', async () => {
-        // "No block at height" is transient (a lagging replica behind a load
-        // balancer answers null for a finalized height).
-        const processor = {
-            fetchBlockBatch: vi.fn().mockRejectedValue(new Error('Malformed block header at height 11'))
-        };
-        const errorSpy = vi.spyOn(cds.log('nightgate:crawler'), 'error').mockImplementation(() => {});
-        try {
-            const crawler = makeCrawler(processor);
-            await expect(crawler.fetchBlockBatchWithRetry([10, 11])).rejects.toThrow('Malformed block header at height 11');
-            expect(processor.fetchBlockBatch).toHaveBeenCalledTimes(1);
-            expect(crawler.sleep).not.toHaveBeenCalled();
-            expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(/permanent error/));
-        } finally {
-            errorSpy.mockRestore();
-        }
-    });
-
-    it('fetchBlockBatchWithRetry rethrows the last error after exhausting retries', async () => {
-        const processor = {
-            fetchBlockBatch: vi.fn().mockRejectedValue(new Error('ECONNRESET: connection reset by peer'))
-        };
-        const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
-        try {
-            const crawler = makeCrawler(processor);
-            await expect(crawler.fetchBlockBatchWithRetry([10])).rejects.toThrow('connection reset');
-            expect(processor.fetchBlockBatch).toHaveBeenCalledTimes(3);
-            expect(crawler.sleep).toHaveBeenCalledTimes(2);
-        } finally {
-            warnSpy.mockRestore();
-        }
-    });
-
 });

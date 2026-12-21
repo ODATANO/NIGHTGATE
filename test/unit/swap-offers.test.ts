@@ -1,36 +1,31 @@
-/**
- * The offer board over real HTTP (cds.test boot, the standalone image's
- * transport auth, in-memory DB): an operator and a token post maker halves,
- * takers list them by terms and tag, only the poster retires, the clock and
- * a landed nullifier close them, and the terms always come from the half.
- */
+/** The offer board over HTTP, booted with the image's transport auth on the in-memory database. Operator and token post maker halves,
+ *  takers list them by terms and tag, only the poster retires one, time and a landed nullifier close them. Terms always come from the half. */
 import cds from '@sap/cds';
-import crypto from 'node:crypto';
-(cds as any).env.requires.auth = {
-    kind: 'basic',
-    impl: '@odatano/cap-auth',
-    users: {
-        'operator-a': { password: 'a-secret', roles: [] },
-        'operator-b': { password: 'b-secret', roles: [] }
-    }
-};
+import { basicLogin, useBasicAuth } from '../fixtures/basic-auth';
+import { hashAgentToken } from '../../srv/sessions/agent-grants';
+import { encodeOfferFile } from '../../srv/utils/offer-file';
+import { watchHolds } from '../fixtures/long-poll-holds';
+import { AgentGrants, SwapOffers } from '#cds-models/midnight';
+useBasicAuth({
+    'operator-a': { password: 'a-secret', roles: [] },
+    'operator-b': { password: 'b-secret', roles: [] }
+});
 const cap = cds.test(__dirname + '/../..');
 // The booted service runs the compiled module: spy on the one Node loaded, never on a vi.mock.
-const workerClient = require('../../srv/midnight/wallet-worker-client');
-const offersModule = require('../../srv/submission/swap-offers');
-const boardActions = require('../../srv/submission/actions/swap-offers');
-const boardStatusModule = require('../../srv/submission/board-status');
+const workerClient: typeof import('../../srv/midnight/wallet-worker-client') = require('../../srv/midnight/wallet-worker-client');
+const offersModule: typeof import('../../srv/submission/swap-offers') = require('../../srv/submission/swap-offers');
+const boardActions: typeof import('../../srv/submission/actions/swap-offers') = require('../../srv/submission/actions/swap-offers');
+const boardStatusModule: typeof import('../../srv/submission/board-status') = require('../../srv/submission/board-status');
 
 const API = '/odata/v4/midnight';
 const TOKEN = 'ngat_' + 'd'.repeat(64);
 const SESSION = 'b2b2b2b2-0000-4000-8000-000000000001';
 const T_CERT = 'ab'.repeat(32);
 const T_CREDIT = 'cd'.repeat(32);
-const asA = { authorization: 'Basic ' + Buffer.from('operator-a:a-secret').toString('base64') };
-const asB = { authorization: 'Basic ' + Buffer.from('operator-b:b-secret').toString('base64') };
+const asA = basicLogin('operator-a', 'a-secret');
+const asB = basicLogin('operator-b', 'b-secret');
 const asToken = { 'x-agent-token': TOKEN };
 
-function sha256Hex(s: string): string { return crypto.createHash('sha256').update(s).digest('hex'); }
 /** A distinct "half": the spy reads its terms from the fixture, the server only needs valid base64. */
 function halfText(seed: number): string { return Buffer.from(new Uint8Array(400).fill(seed)).toString('base64'); }
 function nullifier(seed: number): string { return seed.toString(16).padStart(64, '0'); }
@@ -56,12 +51,21 @@ async function getOffer(offerId: string, headers: Record<string, string>) {
     return cap.axios.get(`${API}/getSwapOffer(offerId=${offerId})`, { headers, validateStatus: () => true });
 }
 
+const inAnHour = (): string => new Date(Date.now() + 3_600_000).toISOString();
+const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
+/** Moves an offer's post, and its expiry when given, into the past. The server refuses a past expiry, so the test writes it into the row. */
+async function backdate(offerId: string, at: { postedAt: string; expiresAt?: string }): Promise<void> {
+    const db = await cds.connect.to('db');
+    await db.run('UPDATE midnight_SwapOffers SET createdAt = ?, modifiedAt = ?, expiresAt = coalesce(?, expiresAt) WHERE ID = ?',
+        [at.postedAt, at.postedAt, at.expiresAt ?? null, offerId]);
+}
+
 describe('offer board over HTTP', () => {
     beforeAll(async () => {
         const db = await cds.connect.to('db');
         const now = new Date().toISOString();
-        await db.run(cds.ql.INSERT.into('midnight.AgentGrants').entries({
-            ID: cds.utils.uuid(), userId: 'operator-b', sessionId: SESSION, tokenHash: sha256Hex(TOKEN),
+        await db.run(cds.ql.INSERT.into(AgentGrants).entries({
+            ID: cds.utils.uuid(), userId: 'operator-b', sessionId: SESSION, tokenHash: hashAgentToken(TOKEN),
             allowedActions: JSON.stringify(['postSwapOffer', 'retireSwapOffer']), isActive: true, createdAt: now, modifiedAt: now
         }));
     });
@@ -87,17 +91,27 @@ describe('offer board over HTTP', () => {
         expect(own.tags).toEqual(['cert', 'copper']);
     });
 
-    it('refuses what is not a swap half, a damaged offer file, bad tags and a past expiry before the worker is asked', async () => {
-        expect((await post('postSwapOffer', { offer: 'hello world!' }, asA)).status).toBe(400);
-        expect((await post('postSwapOffer', { offer: halfText(2), tags: JSON.stringify(Array.from({ length: 9 }, (_, i) => `t${i}`)) }, asA)).status).toBe(400);
+    it('refuses text that is neither an offer file nor base64, a damaged offer file, too many tags and a past expiry before the worker is asked', async () => {
+        const notBase64 = await post('postSwapOffer', { offer: 'hello world!' }, asA);
+        expect(notBase64.status).toBe(400);
+        expect(JSON.stringify(notBase64.data)).toMatch(/neither an offer file nor base64/);
+        const file = await encodeOfferFile(new Uint8Array(400).fill(2));
+        const damaged = await post('postSwapOffer', { offer: file.slice(0, -1) + (file.endsWith('q') ? 'p' : 'q') }, asA);
+        expect(damaged.status).toBe(400);
+        expect(JSON.stringify(damaged.data)).toMatch(/not a valid offer file/);
+        const tooMany = await post('postSwapOffer', { offer: halfText(2), tags: Array.from({ length: 9 }, (_, i) => `t${i}`) }, asA);
+        expect(tooMany.status).toBe(400);
+        expect(JSON.stringify(tooMany.data)).toMatch(/tags: at most 8/);
         expect((await post('postSwapOffer', { offer: halfText(2), expiresAt: '2001-01-01T00:00:00Z' }, asA)).status).toBe(400);
         expect(describeSpy).not.toHaveBeenCalled();
+    });
 
-        const { SponsorRefusalError } = require('../../srv/midnight/submit-error-classification');
+    it('answers 400 SWAP_OFFER_INVALID when the worker reads no swap half', async () => {
+        const { SponsorRefusalError }: typeof import('../../srv/midnight/submit-error-classification') = require('../../srv/midnight/submit-error-classification');
         describeSpy.mockImplementationOnce(async () => { throw new SponsorRefusalError('not a swap half: the half carries an intent (a contract call, unshielded value or dust actions)'); });
         const refused = await post('postSwapOffer', { offer: halfText(2) }, asA);
         expect(refused.status).toBe(400);
-        expect(JSON.stringify(refused.data)).toMatch(/SWAP_OFFER_INVALID|carries an intent/);
+        expect(refused.data.error).toMatchObject({ code: 'SWAP_OFFER_INVALID', message: expect.stringMatching(/carries an intent/) });
     });
 
     it('lists by gives/wants type and by tag, newest first, within the limit', async () => {
@@ -155,39 +169,39 @@ describe('offer board over HTTP', () => {
         expect(open.data.value.map((o: any) => o.offerId)).not.toContain(byA.data.offerId);
     });
 
-    it('an expired offer leaves the board; retiring it answers expired, filling it fails', async () => {
+    it('an expired offer leaves the board; retiring it answers expired', async () => {
         describeAs({ gives: [T_CERT, '1'], wants: [T_CREDIT, '12'], nullifiers: [nullifier(41)] });
-        const soon = new Date(Date.now() + 1500).toISOString();
-        const res = await post('postSwapOffer', { offer: halfText(7), expiresAt: soon }, asA);
+        const res = await post('postSwapOffer', { offer: halfText(7), expiresAt: inAnHour() }, asA);
         expect(res.status).toBe(200);
         expect((await list({ wantsType: T_CREDIT }, asA)).data.value.map((o: any) => o.offerId)).toContain(res.data.offerId);
-        await new Promise(r => setTimeout(r, 1600));
+        await backdate(res.data.offerId, { postedAt: ago(2000), expiresAt: ago(1000) });
         expect((await list({ wantsType: T_CREDIT }, asA)).data.value.map((o: any) => o.offerId)).not.toContain(res.data.offerId);
         const retire = await post('retireSwapOffer', { offerId: res.data.offerId }, asA);
         expect(retire.status).toBe(200);
         expect(retire.data).toMatchObject({ offerId: res.data.offerId, status: 'expired' });
         const db = await cds.connect.to('db');
-        const row = await db.run(cds.ql.SELECT.one.from('midnight.SwapOffers').where({ ID: res.data.offerId }));
-        expect(row.status).toBe('expired');
+        const row = await db.run(cds.ql.SELECT.one.from(SwapOffers).where({ ID: res.data.offerId }));
+        expect(row?.status).toBe('expired');
     });
 
     it('newer expired offers never push an open one out of the limit', async () => {
         const type = 'f1'.repeat(32);
         describeAs({ gives: [type, '1'], wants: [T_CREDIT, '21'], nullifiers: [nullifier(61)] });
         const open = await post('postSwapOffer', { offer: halfText(21), tags: ['scarce'] }, asA);
-        const soon = new Date(Date.now() + 1500).toISOString();
+        await backdate(open.data.offerId, { postedAt: ago(3000) });
         for (const seed of [62, 63]) {
             describeAs({ gives: [type, '1'], wants: [T_CREDIT, '22'], nullifiers: [nullifier(seed)] });
-            expect((await post('postSwapOffer', { offer: halfText(seed), expiresAt: soon, tags: ['scarce'] }, asA)).status).toBe(200);
+            const expiring = await post('postSwapOffer', { offer: halfText(seed), expiresAt: inAnHour(), tags: ['scarce'] }, asA);
+            expect(expiring.status).toBe(200);
+            await backdate(expiring.data.offerId, { postedAt: ago(2000), expiresAt: ago(1000) });
         }
-        await new Promise(r => setTimeout(r, 1600));
         expect((await list({ givesType: type, limit: 1 }, asA)).data.value.map((o: any) => o.offerId)).toEqual([open.data.offerId]);
         expect((await list({ givesType: type, tag: 'scarce', limit: 1 }, asA)).data.value.map((o: any) => o.offerId)).toEqual([open.data.offerId]);
     });
 
     it('a landed take says filled with its hash, also when the offer was retired or expired in between', async () => {
         const db = await cds.connect.to('db');
-        const status = async (id: string) => db.run(cds.ql.SELECT.one.from('midnight.SwapOffers').columns('status', 'filledTxHash').where({ ID: id }));
+        const status = async (id: string) => db.run(cds.ql.SELECT.one.from(SwapOffers).columns('status', 'filledTxHash').where({ ID: id }));
 
         describeAs({ gives: [T_CERT, '1'], wants: [T_CREDIT, '31'], nullifiers: [nullifier(61)] });
         const retired = await post('postSwapOffer', { offer: halfText(21) }, asA);
@@ -196,8 +210,8 @@ describe('offer board over HTTP', () => {
         expect(await status(retired.data.offerId)).toMatchObject({ status: 'filled', filledTxHash: 'a1'.repeat(32) });
 
         describeAs({ gives: [T_CERT, '1'], wants: [T_CREDIT, '32'], nullifiers: [nullifier(62)] });
-        const expired = await post('postSwapOffer', { offer: halfText(22), expiresAt: new Date(Date.now() + 1200).toISOString() }, asA);
-        await new Promise(r => setTimeout(r, 1300));
+        const expired = await post('postSwapOffer', { offer: halfText(22), expiresAt: inAnHour() }, asA);
+        await backdate(expired.data.offerId, { postedAt: ago(2000), expiresAt: ago(1000) });
         expect((await post('retireSwapOffer', { offerId: expired.data.offerId }, asA)).data.status).toBe('expired');
         expect(await offersModule.fillSwapOffer(db, expired.data.offerId, 'a2'.repeat(32))).toBe(true);
         expect(await status(expired.data.offerId)).toMatchObject({ status: 'filled', filledTxHash: 'a2'.repeat(32) });
@@ -219,8 +233,8 @@ describe('offer board over HTTP', () => {
             .rejects.toMatchObject({ code: 'GONE', message: `swap offer ${open.data.offerId} is retired, so the swap was not sent` });
 
         describeAs({ gives: [T_CERT, '1'], wants: [T_CREDIT, '42'], nullifiers: [nullifier(64)] });
-        const brief = await post('postSwapOffer', { offer: halfText(24), expiresAt: new Date(Date.now() + 1200).toISOString() }, asA);
-        await new Promise(r => setTimeout(r, 1300));
+        const brief = await post('postSwapOffer', { offer: halfText(24), expiresAt: inAnHour() }, asA);
+        await backdate(brief.data.offerId, { postedAt: ago(2000), expiresAt: ago(1000) });
         await expect(offersModule.requireOpenSwapOffer(db, brief.data.offerId)).rejects.toThrow(/is expired, so the swap was not sent/);
         await expect(offersModule.requireOpenSwapOffer(db, '00000000-0000-4000-8000-00000000dead')).rejects.toThrow(/is unknown, so the swap was not sent/);
     });
@@ -236,8 +250,8 @@ describe('offer board over HTTP', () => {
         const db = await cds.connect.to('db');
         const closed = await offersModule.closeSwapOffersByNullifiers(db, [shared.toUpperCase(), 'junk'], 'ee'.repeat(32));
         expect(closed.sort()).toEqual([a.data.offerId, b.data.offerId].sort());
-        const rows = await db.run(cds.ql.SELECT.from('midnight.SwapOffers').columns('ID', 'status', 'filledTxHash').where({ ID: [a.data.offerId, b.data.offerId, c.data.offerId] })) as any[];
-        const byId = Object.fromEntries(rows.map((r: any) => [r.ID, r]));
+        const rows = await db.run(cds.ql.SELECT.from(SwapOffers).columns('ID', 'status', 'filledTxHash').where({ ID: [a.data.offerId, b.data.offerId, c.data.offerId] }));
+        const byId = Object.fromEntries(rows.map(r => [r.ID, r]));
         expect(byId[a.data.offerId]).toMatchObject({ status: 'filled', filledTxHash: 'ee'.repeat(32) });
         expect(byId[b.data.offerId].status).toBe('filled');
         expect(byId[c.data.offerId].status).toBe('open');
@@ -265,7 +279,7 @@ describe('offer board over HTTP', () => {
             posts.push((await post('postSwapOffer', { offer: halfText(seed) }, asA)).data.offerId);
         }
         const [forOne, forAll, filledForOne] = posts;
-        await db.run(cds.ql.UPDATE.entity('midnight.SwapOffers').set({ takerSecretHash: 'cd'.repeat(32) }).where({ ID: [forOne, filledForOne] }));
+        await db.run(cds.ql.UPDATE.entity(SwapOffers).set({ takerSecretHash: 'cd'.repeat(32) }).where({ ID: [forOne, filledForOne] }));
         await offersModule.closeSwapOffersByNullifiers(db, [nullifier(65)], 'ef'.repeat(32));
 
         expect(await offersModule.retireOffersForOneTaker(db)).toBe(1);
@@ -296,7 +310,7 @@ describe('offer board over HTTP', () => {
 
     it("lists closed offers by status, every change since an instant, and the caller's own posts", async () => {
         const type = 'e2'.repeat(32);
-        const before = new Date(Date.now() - 1).toISOString();
+        const before = ago(5000);
         describeAs({ gives: [type, '1'], wants: [T_CREDIT, '81'], nullifiers: [nullifier(81)] });
         const toFill = await post('postSwapOffer', { offer: halfText(41) }, asA);
         describeAs({ gives: [type, '1'], wants: [T_CREDIT, '82'], nullifiers: [nullifier(82)] });
@@ -304,12 +318,12 @@ describe('offer board over HTTP', () => {
         describeAs({ gives: [type, '1'], wants: [T_CREDIT, '83'], nullifiers: [nullifier(83)] });
         const stays = await post('postSwapOffer', { offer: halfText(43) }, asA);
         describeAs({ gives: [type, '1'], wants: [T_CREDIT, '84'], nullifiers: [nullifier(84)] });
-        const soon = new Date(Date.now() + 1200).toISOString();
-        const expiring = await post('postSwapOffer', { offer: halfText(44), expiresAt: soon }, asA);
+        const expiring = await post('postSwapOffer', { offer: halfText(44), expiresAt: inAnHour() }, asA);
+        const expiredAt = ago(1000);
+        await backdate(expiring.data.offerId, { postedAt: ago(2000), expiresAt: expiredAt });
         const db = await cds.connect.to('db');
         await offersModule.closeSwapOffersByNullifiers(db, [nullifier(81)], 'cd'.repeat(32));
         expect((await post('retireSwapOffer', { offerId: toRetire.data.offerId }, asToken)).status).toBe(200);
-        await new Promise(r => setTimeout(r, 1300));
 
         const ids = (res: any) => res.data.value.map((o: any) => o.offerId);
         expect(ids(await list({ givesType: type }, asB))).toEqual([stays.data.offerId]);
@@ -324,10 +338,10 @@ describe('offer board over HTTP', () => {
         expect(ids(await list({ givesType: type, status: 'all', since: before }, asB))).toHaveLength(4);
         expect(ids(await list({ givesType: type, status: 'all', since: new Date(Date.now() + 60_000).toISOString() }, asB))).toEqual([]);
         // the clock-expired offer changed at expiresAt, never stamped: a feed started after its post still sees it
-        const afterPosts = new Date(Date.parse(expiring.data.expiresAt) - 500).toISOString();
+        const afterPosts = new Date(Date.parse(expiredAt) - 500).toISOString();
         const late = await list({ givesType: type, status: 'all', since: afterPosts }, asB);
         expect(ids(late)).toContain(expiring.data.offerId);
-        expect(late.data.value.find((o: any) => o.offerId === expiring.data.offerId)).toMatchObject({ status: 'expired', changedAt: expiring.data.expiresAt });
+        expect(late.data.value.find((o: any) => o.offerId === expiring.data.offerId)).toMatchObject({ status: 'expired', changedAt: expiredAt });
         // the change log: a fill moves the offer up front
         const changes = await list({ givesType: type, status: 'all' }, asB);
         expect(changes.data.value[0].status).not.toBe('open');
@@ -364,49 +378,122 @@ describe('offer board over HTTP', () => {
         expect((await list({ givesType: type, status: 'all', limit: 1 }, asB)).data.value[0].offerId).toBe(posted[4]);
     });
 
+    it('a full change feed page adds only the offers of its last instant, with or without another filter', async () => {
+        const type = 'e6'.repeat(32);
+        const posted: string[] = [];
+        for (let i = 0; i < 5; i++) {
+            describeAs({ gives: [type, '1'], wants: [T_CREDIT, String(70 + i)], nullifiers: [nullifier(170 + i)] });
+            posted.push((await post('postSwapOffer', { offer: halfText(70 + i) }, asA)).data.offerId);
+        }
+        // Stamps later than every other offer of this file, so a feed without a filter reads these five only.
+        const at = (s: number) => new Date(Date.UTC(2099, 0, 1, 0, 0, s)).toISOString();
+        const db = await cds.connect.to('db');
+        const stamps = [at(1), at(2), at(2), at(2), at(3)];
+        for (const [i, id] of posted.entries()) await db.run('UPDATE midnight_SwapOffers SET modifiedAt = ? WHERE ID = ?', [stamps[i], id]);
+
+        const runSpy = vi.spyOn(db, 'run');
+        try {
+            const filters: Array<Record<string, string>> = [{}, { givesType: type }];
+            for (const filter of filters) {
+                runSpy.mockClear();
+                const first = (await list({ ...filter, status: 'all', since: at(0), limit: 2 }, asB)).data.value as Array<{ offerId: string }>;
+                expect(first.map(o => o.offerId)).toEqual([posted[0], ...posted.slice(1, 4).sort()]);
+                // The read of the last instant holds every earlier condition in one group.
+                const tie = runSpy.mock.calls.map(([q]) => (q as any)?.SELECT?.where).find(w => Array.isArray(w) && w.at(-1)?.val === at(2));
+                expect(tie).toEqual([{ xpr: expect.any(Array) }, 'and', { xpr: expect.arrayContaining(['case']) }, '=', { val: at(2) }]);
+                expect(JSON.stringify(tie[0])).toContain('"or"');
+            }
+        } finally {
+            runSpy.mockRestore();
+        }
+    });
+
+    it('an expired offer closed at its expiry, whoever saves the expiry later, and a feed reports it once', async () => {
+        const type = 'e7'.repeat(32);
+        const postedAt = ago(2000);
+        const expiresAt = ago(1000);
+        const posted: string[] = [];
+        for (const seed of [175, 176]) {
+            describeAs({ gives: [type, '1'], wants: [T_CREDIT, String(seed)], nullifiers: [nullifier(seed)] });
+            const offerId: string = (await post('postSwapOffer', { offer: halfText(seed - 100), expiresAt: inAnHour() }, asA)).data.offerId;
+            await backdate(offerId, { postedAt, expiresAt });
+            posted.push(offerId);
+        }
+        const [byClock, byPoster] = posted;
+        const closedAtExpiry = { status: 'expired', closedAt: expiresAt, changedAt: expiresAt };
+        // Not saved yet: the clock alone closes it.
+        expect((await getOffer(byClock, asB)).data).toMatchObject(closedAtExpiry);
+
+        const db = await cds.connect.to('db');
+        expect((await post('retireSwapOffer', { offerId: byPoster }, asA)).data.status).toBe('expired');
+        expect(await offersModule.expireSwapOffers(db)).toBeGreaterThanOrEqual(1);
+        expect((await getOffer(byClock, asB)).data).toMatchObject(closedAtExpiry);
+        expect((await getOffer(byPoster, asB)).data).toMatchObject(closedAtExpiry);
+        // A reader that already saw the expiry does not get it again.
+        expect((await list({ givesType: type, status: 'all', since: expiresAt }, asB)).data.value).toEqual([]);
+    });
+
     it('waitMs holds an empty answer until an offer matches or the time is up; a full one returns at once', async () => {
         const type = 'e3'.repeat(32);
         expect((await list({ givesType: type, waitMs: 25001 }, asB)).status).toBe(400);
         expect((await list({ givesType: type, waitMs: -1 }, asB)).status).toBe(400);
 
-        // nothing matches and nothing arrives: the call returns empty when the time is up
-        let t0 = Date.now();
-        const empty = await list({ givesType: type, status: 'all', since: new Date(Date.now() + 60_000).toISOString(), waitMs: 1200 }, asB);
-        expect(empty.status).toBe(200);
-        expect(empty.data.value).toEqual([]);
-        expect(Date.now() - t0).toBeGreaterThanOrEqual(1100);
+        // Nothing matches and nothing arrives: the call reads again and returns empty when the time is up.
+        let watch = watchHolds();
+        try {
+            const empty = await list({ givesType: type, status: 'all', since: new Date(Date.now() + 60_000).toISOString(), waitMs: 600 }, asB);
+            expect(empty.status).toBe(200);
+            expect(empty.data.value).toEqual([]);
+            expect(watch.holds).toEqual([{ first: expect.objectContaining({ rows: [] }), waitMs: 600, reads: expect.any(Number) }]);
+            expect(watch.holds[0].reads).toBeGreaterThan(0);
+        } finally {
+            watch.stop();
+        }
 
-        // an offer posted during the wait ends it
-        t0 = Date.now();
-        const waiting = list({ givesType: type, waitMs: 10_000 }, asB);
-        await new Promise(r => setTimeout(r, 700));
-        describeAs({ gives: [type, '1'], wants: [T_CREDIT, '95'], nullifiers: [nullifier(95)] });
-        const posted = await post('postSwapOffer', { offer: halfText(61) }, asA);
-        expect(posted.status).toBe(200);
-        const found = await waiting;
-        expect(found.status).toBe(200);
-        expect(found.data.value.map((o: any) => o.offerId)).toEqual([posted.data.offerId]);
-        expect(Date.now() - t0).toBeLessThan(5000);
+        // An offer posted during the wait ends it before the time is up.
+        watch = watchHolds();
+        try {
+            const started = Date.now();
+            const waiting = list({ givesType: type, waitMs: 10_000 }, asB);
+            await watch.held;
+            describeAs({ gives: [type, '1'], wants: [T_CREDIT, '95'], nullifiers: [nullifier(95)] });
+            const posted = await post('postSwapOffer', { offer: halfText(61) }, asA);
+            expect(posted.status).toBe(200);
+            const found = await waiting;
+            expect(found.status).toBe(200);
+            expect(found.data.value.map((o: any) => o.offerId)).toEqual([posted.data.offerId]);
+            expect(Date.now() - started).toBeLessThan(10_000);
+        } finally {
+            watch.stop();
+        }
 
-        // a non-empty list never waits, with or without waitMs
-        t0 = Date.now();
-        const atOnce = await list({ givesType: type, waitMs: 10_000 }, asB);
-        expect(atOnce.data.value).toHaveLength(1);
-        expect(Date.now() - t0).toBeLessThan(1000);
+        // A list that is not empty never waits, with or without waitMs.
+        watch = watchHolds();
+        try {
+            expect((await list({ givesType: type, waitMs: 10_000 }, asB)).data.value).toHaveLength(1);
+            expect(watch.holds).toEqual([{ first: expect.objectContaining({ rows: [expect.anything()] }), waitMs: 10_000, reads: 0 }]);
+        } finally {
+            watch.stop();
+        }
         expect((await list({ givesType: type, waitMs: 0 }, asB)).data.value).toHaveLength(1);
     });
 
     it('a waiting call whose client disconnects frees its slot at once', async () => {
         const type = 'e4'.repeat(32);
         const abort = new AbortController();
-        const gone = cap.axios.get(`${API}/listSwapOffers(givesType='${type}',wantsType=null,tag=null,limit=null,status=null,since=null,mine=null,waitMs=20000)`,
-            { headers: asB, signal: abort.signal, validateStatus: () => true }).then(() => 'answered', () => 'aborted');
-        await new Promise(r => setTimeout(r, 400));
-        expect(boardActions.boardWaiters.count).toBe(1);
-        abort.abort();
-        expect(await gone).toBe('aborted');
-        await new Promise(r => setTimeout(r, 800));
-        expect(boardActions.boardWaiters.count).toBe(0);
+        const watch = watchHolds();
+        try {
+            const gone = cap.axios.get(`${API}/listSwapOffers(givesType='${type}',wantsType=null,tag=null,limit=null,status=null,since=null,mine=null,waitMs=20000)`,
+                { headers: asB, signal: abort.signal, validateStatus: () => true }).then(() => 'answered', () => 'aborted');
+            await watch.held;
+            expect(boardActions.boardWaiters.count).toBe(1);
+            abort.abort();
+            expect(await gone).toBe('aborted');
+            // The hold sees the closed connection at its next step, long before its 20 s are up.
+            await vi.waitFor(() => expect(boardActions.boardWaiters.count).toBe(0), { timeout: 2000 });
+        } finally {
+            watch.stop();
+        }
     });
 
     it('getBoardStatus counts open and filled offers for an anonymous reader, nothing else', async () => {
@@ -434,13 +521,12 @@ describe('offer board over HTTP', () => {
     });
 
     it('getBoardStatus names the configured factory as bare lowercase hex, whatever the setting spells', async () => {
-        process.env.NIGHTGATE_TOKEN_FACTORY_CONTRACT = ` 0x${'AB'.repeat(32)} `;
+        vi.stubEnv('NIGHTGATE_TOKEN_FACTORY_CONTRACT', ` 0x${'AB'.repeat(32)} `);
         try {
             boardStatusModule.__resetBoardStatusForTests();
             const res = await cap.axios.get('/odata/v4/midnight-indexer/getBoardStatus()', { validateStatus: () => true });
             expect(res.data.factoryContract).toBe('ab'.repeat(32));
         } finally {
-            delete process.env.NIGHTGATE_TOKEN_FACTORY_CONTRACT;
             boardStatusModule.__resetBoardStatusForTests();
         }
     });

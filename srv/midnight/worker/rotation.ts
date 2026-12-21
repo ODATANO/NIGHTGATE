@@ -10,14 +10,15 @@ import { WORKER_ROTATING } from '../wallet-worker-protocol';
 import { parentPort } from 'node:worker_threads';
 import { facades, log } from './context';
 import { evict } from './facades';
+import { releaseAllSnapshotHolds } from './artifacts';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-export const importedGenerations = new Set<string>();
+const importedGenerations = new Set<string>();
 /** One shared object, so the dispatcher in another module can update it. */
 export const rotationState = { pending: false, draining: false, inflight: 0, finalizing: false };
 export { WORKER_ROTATING };
 
-export function maxGenerationsBeforeRotation(): number {
+function maxGenerationsBeforeRotation(): number {
     return configNumber('NIGHTGATE_WORKER_MAX_GENERATIONS');
 }
 
@@ -55,13 +56,14 @@ export function rotateIfDue(): void {
     rotationState.finalizing = true;
     void (async () => {
         const { evicted, failed } = await evictAllFacades('rotation');
+        releaseAllSnapshotHolds();
         parentPort?.postMessage({ kind: 'rotation-done', generations: importedGenerations.size, evicted, failed });
         log('info', `worker rotation drained: ${evicted} facade(s) saved and evicted (${failed} failed), asking the main thread to terminate this thread`);
     })();
 }
 
 /** Unloads every wallet after a final save. An unconfirmed save is counted as failed, but the wallet is still unloaded. */
-export async function evictAllFacades(site: string, deadline?: number): Promise<{ evicted: number; failed: number }> {
+async function evictAllFacades(site: string, deadline?: number): Promise<{ evicted: number; failed: number }> {
     const ids = [...facades.keys()];
     const results = await Promise.allSettled(ids.map(sessionId => evict({ sessionId, awaitSaveAck: true, deadline })));
     let failed = 0;
@@ -95,6 +97,7 @@ export async function shutdown({ budgetMs }: { budgetMs?: number } = {}) {
     while (rotationState.inflight > 0 && Date.now() < drainUntil) await sleep(100);
     if (rotationState.inflight > 0) log('warn', `shutdown: ${rotationState.inflight} submitting call(s) still running after ${Date.now() - startedAt} ms; saving the wallets anyway`);
     const { evicted, failed } = await evictAllFacades('shutdown', deadline);
+    releaseAllSnapshotHolds();
     log(failed > 0 ? 'error' : 'info', `shutdown: ${evicted} facade(s) evicted, ${failed} without a confirmed final save`);
     return { evicted, failed };
 }

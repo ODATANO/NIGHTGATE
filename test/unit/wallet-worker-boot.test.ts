@@ -1,9 +1,5 @@
-/**
- * Boot guard of srv/midnight/wallet-worker.ts: the module must refuse to load
- * outside a worker_threads worker (no parentPort). Lives in its own file
- * because the guard throws during module evaluation, and the dispatch suite
- * (wallet-worker-dispatch.test.ts) needs the module to LOAD.
- */
+/** srv/midnight/wallet-worker.ts refuses to load outside a worker thread. The check throws while the module loads,
+ *  so it has its own file: wallet-worker-dispatch.test.ts needs the module loaded. */
 
 vi.mock('node:worker_threads', async () => {
     const actual = await vi.importActual<any>('node:worker_threads');

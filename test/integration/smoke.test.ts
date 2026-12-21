@@ -1,9 +1,6 @@
-/**
- * Harness smoke test: cds.test() boots NIGHTGATE against an
- * in-memory SQLite DB, deploys the schema, and serves the OData services,
- * with the crawler + wallet worker skipped via SKIP_AUTO_INIT (vitest.setup.ts).
- */
+/** cds.test() boots the server on an in-memory SQLite database, deploys the schema and serves the OData services. */
 import cds from '@sap/cds';
+import { Blocks } from '#cds-models/midnight';
 
 const test = cds.test(__dirname + '/../..');
 
@@ -18,7 +15,7 @@ describe('cds.test harness boots', () => {
     it('can INSERT + SELECT a Block row through the real db service', async () => {
         const { INSERT, SELECT } = cds.ql;
         const db = await cds.connect.to('db');
-        await db.run(INSERT.into('midnight.Blocks').entries({
+        await db.run(INSERT.into(Blocks).entries({
             ID: cds.utils.uuid(),
             hash: 'ab'.repeat(32),
             height: 42,
@@ -26,7 +23,7 @@ describe('cds.test harness boots', () => {
             timestamp: 1_700_000_000,
             stateRoot: '00'.repeat(32)
         }));
-        const row = await db.run(SELECT.one.from('midnight.Blocks').where({ height: 42 }));
+        const row = await db.run(SELECT.one.from(Blocks).where({ height: 42 }));
         expect(row?.hash).toBe('ab'.repeat(32));
     });
 });

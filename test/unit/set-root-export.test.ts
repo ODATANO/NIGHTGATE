@@ -1,6 +1,7 @@
 // The compiled set-root module that @odatano/nightgate-tx ships as `/set-root`.
 // It must stay free of CAP and the session-bound modules, because verifiers and browsers load it.
 
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { sha256 } from '@noble/hashes/sha256';
 import { buildMembershipSet as buildFromSource, type SetPureCircuits } from '../../srv/submission/set-root';
@@ -14,13 +15,14 @@ const fakePure: SetPureCircuits = {
 
 describe('set-root module of the client package', () => {
     it('loads without CAP', () => {
-        const before = new Set(Object.keys(nativeRequire.cache));
+        // A fresh process, because this test process has CAP loaded already.
+        const loaded: string[] = JSON.parse(execFileSync(process.execPath, ['-e',
+            `require(${JSON.stringify(nativeRequire.resolve('../../srv/submission/set-root.js'))}); console.log(JSON.stringify(Object.keys(require.cache)))`
+        ], { encoding: 'utf8' }));
+        expect(loaded.some(k => k.endsWith('set-root.js'))).toBe(true);
+        expect(loaded.filter(k => /@sap[\\/]cds|document-proof|contract-registry|rate-limiter/.test(k))).toEqual([]);
+
         const subpath = nativeRequire('../../srv/submission/set-root.js');
-        const loaded = Object.keys(nativeRequire.cache).filter(k => !before.has(k));
-
-        const dirty = loaded.filter(k => /@sap[\\/]cds|document-proof|contract-registry|rate-limiter/.test(k));
-        expect(dirty).toEqual([]);
-
         for (const name of ['buildMembershipSet', 'membershipPathFor', 'canonicalSetDigests', 'SET_DEPTH', 'MAX_SET_VALUES']) {
             expect(subpath[name]).toBeDefined();
         }

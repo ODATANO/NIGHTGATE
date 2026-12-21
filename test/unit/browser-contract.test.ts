@@ -1,9 +1,7 @@
-/**
- * Tests for connectContract (src/browser/contract.mjs): one call, a batch and a deploy on any contract
- * through a connected wallet. The midnight-js packages are stubbed at the import seam.
- */
-import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
-import { __unprovenTxCodecForTests } from '../../src/shared/batch-segment-order.mjs';
+/** connectContract of src/browser/contract.mjs: one call, a batch and a deploy on any contract through a connected wallet.
+ *  The midnight-js packages are stubbed at the import seam. */
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { useFakeTxCodec } from '../fixtures/fake-tx-codec';
 
 const sdk = vi.hoisted(() => ({
     findDeployedContract: vi.fn(),
@@ -30,12 +28,10 @@ vi.mock('@midnightntwrk/midnight-js-http-client-proof-provider', () => ({ httpCl
 
 type ContractModule = typeof import('../../src/browser/contract.mjs');
 let connectContract: ContractModule['connectContract'];
+useFakeTxCodec();
 beforeAll(async () => {
     ({ connectContract } = await import('../../src/browser/contract.mjs'));
-    // A fake handle carries the transaction itself, so the batch path needs no ledger.
-    __unprovenTxCodecForTests.set({ open: (h: any) => h.tx, seal: (tx: any) => ({ era: 'v9', tx }) } as any);
 });
-afterAll(() => __unprovenTxCodecForTests.set(undefined));
 beforeEach(() => vi.clearAllMocks());
 
 class Counter { }
@@ -197,8 +193,12 @@ describe('batch', () => {
 
     it('runs the calls in array order in one scope, each after its before hook', async () => {
         scopeLands();
-        const { seen } = foundWith('increment', 'reset');
+        const { seen, callTx } = foundWith('increment', 'reset');
         const order: string[] = [];
+        for (const [circuit, fn] of Object.entries(callTx)) {
+            const record = fn.getMockImplementation()!;
+            fn.mockImplementation(async (...args: unknown[]) => { order.push(circuit); return record(...args); });
+        }
         const counter = await connect();
 
         const out = await counter.batch([
@@ -208,7 +208,7 @@ describe('batch', () => {
 
         expect(out).toEqual(RESULT);
         expect(sdk.withContractScopedTransaction).toHaveBeenCalledTimes(1);
-        expect(order).toEqual(['before increment', 'before reset']);
+        expect(order).toEqual(['before increment', 'increment', 'before reset', 'reset']);
         expect(seen).toEqual([
             { circuit: 'increment', args: [{ marker: 'ctx' }, 1n] },
             { circuit: 'reset', args: [{ marker: 'ctx' }] }

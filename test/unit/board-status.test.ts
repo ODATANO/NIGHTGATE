@@ -1,7 +1,5 @@
-/**
- * The public board figures (`srv/submission/board-status.ts`): which sponsors count as ready, how the counts reach the
- * answer, and that a failed read is not kept. The booted service is covered in swap-offers.test.ts.
- */
+/** The public board figures of srv/submission/board-status.ts: which sponsors count as ready, how the counts reach the answer,
+ *  and that a failed read is not kept. The booted service runs in swap-offers.test.ts. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const sessions = vi.hoisted(() => new Map<string, { ok: true; accountId: string } | { ok: false; status: number }>());
@@ -17,7 +15,10 @@ vi.mock('../../srv/sessions/wallet-session-lifecycle', () => ({
     }
 }));
 vi.mock('../../srv/midnight/wallet-worker-client', () => ({ walletGetSyncProgress: (accountId: string) => progress.get(accountId) ?? null }));
-vi.mock('../../srv/submission/fee-sponsor', () => ({ getConfiguredFeeSponsorSessions: () => sponsorIds.list }));
+vi.mock('../../srv/utils/session-expiry', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../srv/utils/session-expiry')>()),
+    getConfiguredFeeSponsorSessions: () => sponsorIds.list
+}));
 vi.mock('../../srv/submission/background-jobs', () => ({ runWithoutAmbientTx: (fn: () => unknown) => fn() }));
 
 import { countReadySponsors, buildBoardStatus, __resetBoardStatusForTests } from '../../srv/submission/board-status';

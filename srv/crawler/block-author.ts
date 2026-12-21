@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 /** Names the validator that produced a block: the AURA authority of the block's slot, proven by the header seal. */
 import cds from '@sap/cds';
 import { TypeRegistry } from '@polkadot/types/create';

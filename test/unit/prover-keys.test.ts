@@ -1,8 +1,5 @@
-/**
- * Prover keys on demand: a missing key is fetched from the resolved source
- * (env override or the installed package's release assets) and verified
- * against keys/manifest.json.
- */
+/** Prover keys on demand: a missing key is fetched from the environment override or the package's release assets
+ *  and checked against keys/manifest.json. */
 
 import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';

@@ -1,8 +1,4 @@
-/**
- * Sponsor sync gate (`srv/submission/sponsor-sync-gate.ts`): the verdict a
- * pool member is selected by comes from the progress the worker pushed for
- * that session's account.
- */
+/** srv/submission/sponsor-sync-gate.ts: a pool member is picked by the progress the worker pushed for its account. */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -11,7 +7,7 @@ vi.mock('../../srv/midnight/wallet-worker-client', () => ({
     walletGetSyncProgress: (accountId: string) => progress.get(accountId) ?? null
 }));
 
-import { syncGateReading, sponsorAtSyncGate, noteSponsorAccount, __resetSponsorAccountsForTests } from '../../srv/submission/sponsor-sync-gate';
+import { syncGateReading, sponsorAtSyncGate, noteSponsorAccount, sponsorAccountOf, forgetSponsorAccounts, __resetSponsorAccountsForTests } from '../../srv/submission/sponsor-sync-gate';
 
 beforeEach(() => {
     progress.clear();
@@ -39,10 +35,18 @@ describe('sponsorAtSyncGate', () => {
         expect(sponsorAtSyncGate('sess-1')).toBe(false);
         expect(syncGateReading(progress.get('acct-1')).reason).toMatch(/sync reading is \d+s old/);
     });
+
+    it('forgets the account of a closed sponsor session, and only that one', () => {
+        noteSponsorAccount('sess-1', 'acct-1');
+        noteSponsorAccount('sess-2', 'acct-2');
+        forgetSponsorAccounts(['sess-1']);
+        expect(sponsorAccountOf('sess-1')).toBeUndefined();
+        expect(sponsorAccountOf('sess-2')).toBe('acct-2');
+    });
 });
 
 describe('syncGateReading', () => {
-    const at = { caughtUp: false, behindEvents: '0', appliedIndex: '5', streamTip: '5', indexerFresh: false };
+    const at = { caughtUp: false, behindEvents: '0', appliedIndex: '5', streamTip: '5', indexerFresh: false, isConnected: true };
 
     it('names an unreachable indexer', () => {
         const r = syncGateReading({ ...at, indexerError: 'HTTP 403', updatedAt: new Date().toISOString() });

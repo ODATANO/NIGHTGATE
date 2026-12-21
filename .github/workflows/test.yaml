@@ -39,9 +39,6 @@ jobs:
       - name: Clean generated build artifacts
         run: npm run clean
 
-      - name: Build
-        run: npm run build
-
       # The SAME gate set the tag-release workflow runs (lint, typecheck, full
       # suite with coverage, schema-delta migration, browser bundle and types,
       # the client package). One definition, two consumers.
@@ -67,10 +64,8 @@ jobs:
           directory: coverage
           fail_ci_if_error: false
 
-  # The database paths against a REAL PostgreSQL (the hosted dialect): model
-  # deploy, BYTEA round trip of Transactions.raw through the BlockProcessor,
-  # secondary indexes, SQLSTATE-based lock-contention classification and
-  # retry. Everything else runs on SQLite.
+  # The database paths against a real PostgreSQL: model deploy, binary round trip of Transactions.raw,
+  # secondary indexes, lock-contention retry. Everything else runs on SQLite.
   postgres:
     name: PostgreSQL integration
     runs-on: ubuntu-latest

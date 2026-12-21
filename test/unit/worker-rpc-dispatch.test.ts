@@ -1,22 +1,11 @@
 /** srv/midnight/worker-rpc/dispatch.ts: one reply per call on the call's port, errors carried with their causes. */
 
 import { describe, it, expect, vi } from 'vitest';
-import { MessageChannel } from 'node:worker_threads';
 import { createDispatcher, type WorkerRpcReply } from '../../srv/midnight/worker-rpc/dispatch';
 import { NightgateError } from '../../srv/utils/errors';
+import { callWorker } from '../fixtures/worker-call';
 
-function call(dispatch: (msg: unknown) => Promise<void>, method: string, args: unknown): Promise<WorkerRpcReply> {
-    const { port1, port2 } = new MessageChannel();
-    const reply = new Promise<WorkerRpcReply>((resolve) => {
-        port2.on('message', (m: WorkerRpcReply | { kind: 'started' }) => {
-            if ('kind' in m) return;
-            port2.close();
-            resolve(m);
-        });
-    });
-    void dispatch({ kind: 'rpc', method, args, port: port1 });
-    return reply;
-}
+const call = (dispatch: (msg: unknown) => Promise<void>, method: string, args: unknown) => callWorker<WorkerRpcReply>(dispatch, method, args).reply;
 
 describe('createDispatcher', () => {
     const warn = vi.fn();
@@ -61,18 +50,66 @@ describe('createDispatcher', () => {
     });
 
     it('announces the start of a call on its port before the reply', async () => {
-        const { port1, port2 } = new MessageChannel();
-        const seen: unknown[] = [];
-        const done = new Promise<void>((resolve) => {
-            port2.on('message', (m) => { seen.push(m); if (seen.length === 2) { port2.close(); resolve(); } });
-        });
-        void dispatch({ kind: 'rpc', method: 'echo', args: 1, port: port1 });
-        await done;
-        expect(seen).toEqual([{ kind: 'started' }, { ok: true, result: { got: 1 } }]);
+        const echo = callWorker(dispatch, 'echo', 1);
+        await echo.reply;
+        expect(echo.seen).toEqual([{ kind: 'started' }, { ok: true, result: { got: 1 } }]);
     });
 
     it('logs and ignores a message that is not a call', async () => {
         await dispatch({ kind: 'something' });
         expect(warn).toHaveBeenCalledWith('warn', expect.stringContaining('unexpected message'));
+    });
+
+    it('logs a message that JSON cannot print instead of throwing', async () => {
+        warn.mockClear();
+        await expect(dispatch(undefined)).resolves.toBeUndefined();
+        await expect(dispatch({ kind: 'something', amount: 5n })).resolves.toBeUndefined();
+        expect(warn.mock.calls.map(c => c[1])).toEqual(['unexpected message: undefined', "unexpected message: { kind: 'something', amount: 5n }"]);
+    });
+});
+
+describe('createDispatcher, one call at a time', () => {
+    const watched = (dispatch: (msg: unknown) => Promise<void>, method: string) => callWorker<WorkerRpcReply>(dispatch, method, null);
+    function gated() {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const handlers = { slow: async () => { await gate; return 'slow'; }, fast: vi.fn(async () => 'fast'), broken: async () => { throw new Error('broken'); } };
+        return { handlers, release };
+    }
+
+    it('a queued call is announced as started only when the call before it has replied', async () => {
+        const { handlers, release } = gated();
+        const dispatch = createDispatcher(handlers, vi.fn(), { oneAtATime: true });
+        const first = watched(dispatch, 'slow');
+        const second = watched(dispatch, 'fast');
+        // The start notice crosses a port, so a call that was not queued has run by the time it arrives.
+        await vi.waitUntil(() => first.seen.length > 0);
+        expect(first.seen).toEqual([{ kind: 'started' }]);
+        expect(handlers.fast).not.toHaveBeenCalled();
+        expect(second.seen).toEqual([]);
+        release();
+        await Promise.all([first.reply, second.reply]);
+        expect(first.seen).toEqual([{ kind: 'started' }, { ok: true, result: 'slow' }]);
+        expect(second.seen).toEqual([{ kind: 'started' }, { ok: true, result: 'fast' }]);
+    });
+
+    it('a failed call does not hold the calls behind it', async () => {
+        const dispatch = createDispatcher(gated().handlers, vi.fn(), { oneAtATime: true });
+        const first = watched(dispatch, 'broken');
+        const second = watched(dispatch, 'fast');
+        await Promise.all([first.reply, second.reply]);
+        expect(first.seen[1]).toMatchObject({ ok: false, error: { message: 'broken' } });
+        expect(second.seen).toEqual([{ kind: 'started' }, { ok: true, result: 'fast' }]);
+    });
+
+    it('without the option every call starts at once', async () => {
+        const { handlers, release } = gated();
+        const dispatch = createDispatcher(handlers, vi.fn());
+        const first = watched(dispatch, 'slow');
+        const second = watched(dispatch, 'fast');
+        await second.reply;
+        expect(first.seen).toEqual([{ kind: 'started' }]);
+        release();
+        await first.reply;
     });
 });

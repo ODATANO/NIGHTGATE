@@ -4,15 +4,10 @@
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
+import { finish, ok } from './lib/checks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-
-let failures = 0;
-function ok(name, value, detail) {
-    if (!value) { console.error(`FAIL ${name}${detail ? ': ' + detail : ''}`); failures++; }
-    else        console.log(`OK   ${name}`);
-}
 
 const PINNED_ADDRESS = '0200deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefcafe';
 
@@ -119,8 +114,4 @@ try {
     await new Promise((resolve) => server.close(resolve));
 }
 
-console.log();
-console.log(failures === 0
-    ? 'Connector HTTP surface (manifest + zk-config) verified against the real route handlers.'
-    : `${failures} failure(s).`);
-process.exit(failures === 0 ? 0 : 1);
+finish('Connector HTTP surface (manifest + zk-config) verified against the real route handlers.');

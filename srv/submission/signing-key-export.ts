@@ -1,6 +1,5 @@
 // Exports a deployed contract's signing key. midnight-js creates it at deploy time, and whoever holds it can update the contract.
 // The key is stored in `ContractSigningKeys` under the account's data key. The export is sealed under a caller-chosen password that `importSigningKeys` can restore.
-// SPDX-License-Identifier: Apache-2.0
 
 import cds from '@sap/cds';
 import { decrypt, KeyRing } from '../utils/crypto';
@@ -12,6 +11,7 @@ import type { SigningKeyExport } from '@midnightntwrk/midnight-js-types';
 import { buildSigningKeyExport, readStoredSigningKey } from '../utils/export-file';
 import type { DbRunner } from '../utils/db-types';
 import { NightgateError, SessionNotFoundError } from '../utils/errors';
+import { ContractSigningKeys, WalletSessions } from '#cds-models/midnight';
 
 const { SELECT } = cds.ql;
 
@@ -43,7 +43,7 @@ export async function exportContractSigningKeyForSession(
     if (typeof exportPassword !== 'string' || exportPassword.length < 16) {
         throw new SigningKeyExportError(400, 'password must be at least 16 characters');
     }
-    const session = await db.run(SELECT.one.from('midnight.WalletSessions').where({ sessionId }));
+    const session = await db.run(SELECT.one.from(WalletSessions).where({ sessionId }));
     if (!session || !session.isActive) throw new SessionNotFoundError(sessionId);
     if (!session.encryptedViewingKey) throw new SigningKeyExportError(409, 'Session has no viewing key');
     let viewingKey: string;
@@ -55,7 +55,7 @@ export async function exportContractSigningKeyForSession(
     const accountId = deriveAccountId(viewingKey);
     const address = String(contractAddress).toLowerCase();
     const row = await db.run(
-        SELECT.one.from('midnight.ContractSigningKeys').where({ accountId, contractAddress: address })
+        SELECT.one.from(ContractSigningKeys).where({ accountId, contractAddress: address })
     );
     if (!row?.ciphertext) throw new SigningKeyExportError(404, `No signing key for contract ${address} in this session's account`);
     const dek = await resolveAccountDek({ db, ring, accountId, storagePassword: deriveStoragePassword(viewingKey), create: false });

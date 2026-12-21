@@ -1,6 +1,8 @@
 // `profileWorker` returns this summary of a V8 CPU profile taken inside the
 // wallet worker thread; the shape is what an operator reads, so it is pinned.
 import { describe, it, expect } from 'vitest';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { summarizeCpuProfile } from '../../srv/midnight/cpu-profile-summary';
 
 // root(1) -> runLoop(2) -> serialize(3) -> wasm(4); root -> (idle)(5); root -> (garbage collector)(6)
@@ -35,6 +37,20 @@ describe('summarizeCpuProfile', () => {
         expect(incl['serialize  nm/@midnightntwrk/wallet-sdk-dust-wallet/dist/DustWallet.js:61']).toBe(30);
         expect(incl['wasm-function[9230]  wasm://wasm/026b209a:1']).toBe(20);
         expect(s.topInclusive.some(e => /^\((root|idle|garbage collector)\)/.test(e.label))).toBe(false);
+    });
+
+    it('names a file of this package by its path in the package, whatever the folder above is called', () => {
+        const inPackage = (file: string): string => pathToFileURL(path.resolve(__dirname, '..', '..', file)).href;
+        const s = summarizeCpuProfile({
+            nodes: [
+                { id: 1, callFrame: { functionName: 'save', url: inPackage('srv/midnight/worker/facades.js'), lineNumber: 9 } },
+                { id: 2, callFrame: { functionName: 'run', url: inPackage('node_modules/effect/dist/run.js'), lineNumber: 0 } }
+            ],
+            samples: [1, 1, 2],
+            timeDeltas: [1000, 1000, 1000]
+        });
+        expect(s.topFiles.map(f => f.label)).toEqual(['srv/midnight/worker/facades.js', 'nm/effect/dist/run.js']);
+        expect(s.topFunctions[0].label).toBe('save  srv/midnight/worker/facades.js:10');
     });
 
     it('handles an empty profile', () => {

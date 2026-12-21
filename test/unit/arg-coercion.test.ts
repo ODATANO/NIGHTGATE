@@ -1,14 +1,8 @@
-/**
- * Edge and error branches of srv/submission/arg-coercion.ts.
- *
- * The happy paths (tagged values, introspected Bytes/Uint coercion through the
- * submitContractCall handler) are covered in submission-handlers.test.ts; this
- * file pins down every CoercionError branch and the contract-info.json
- * introspection fallbacks directly against the pure functions.
- */
+/** Coercion and the contract-info.json lookup of srv/submission/arg-coercion.ts. The handler paths run in submission-handlers.test.ts. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveContractPackage } from '@odatano/contract-kit/node';
 import {
     coerceCircuitArgs,
     loadCircuitArgTypes,
@@ -35,11 +29,11 @@ function coerceErr(raw: unknown, argType?: CircuitArgType): CoercionError {
 
 describe('Bytes coercion errors', () => {
     it('rejects hex with an odd number of characters', () => {
-        expect(coerceErr('0xabc', BYTES32).message).toMatch(/even number of characters/);
+        expect(coerceErr('0xabc', BYTES32).message).toBe('args[0]: hex string must be even-length hex');
     });
 
     it('rejects non-hex characters', () => {
-        expect(coerceErr('zz'.repeat(32), BYTES32).message).toMatch(/non-hex characters/);
+        expect(coerceErr('zz'.repeat(32), BYTES32).message).toBe('args[0]: hex string must be even-length hex');
     });
 
     it('rejects hex of the wrong byte length for Bytes<32>', () => {
@@ -348,5 +342,25 @@ describe('Struct coercion (e.g. ShieldedCoinInfo for receiveShielded)', () => {
             fs.rmSync(dir, { recursive: true, force: true });
             __clearArgTypeCacheForTests();
         }
+    });
+});
+
+describe('contract-info.json of the installed attestation vault', () => {
+    const VAULT_ZK = resolveContractPackage('@odatano/contract-attestation-vault', path.resolve(__dirname, '..', '..')).zkConfigPath;
+
+    beforeEach(() => __clearArgTypeCacheForTests());
+
+    test('attest → two Bytes<32> params', () => {
+        const types = loadCircuitArgTypes(VAULT_ZK, 'attest');
+        expect(types).toEqual([
+            { name: 'payload_hash', kind: 'Bytes', length: 32 },
+            { name: 'metadata_hash', kind: 'Bytes', length: 32 }
+        ]);
+    });
+
+    test('grantDisclosure → Bytes<32>, Bytes<32>, Uint', () => {
+        const types = loadCircuitArgTypes(VAULT_ZK, 'grantDisclosure');
+        expect(types?.map((t) => t.kind)).toEqual(['Bytes', 'Bytes', 'Uint']);
+        expect(types?.[2].maxval).toBe(255);
     });
 });

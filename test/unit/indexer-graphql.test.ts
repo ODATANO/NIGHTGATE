@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { indexerQuery, indexerTimestampMs, IndexerHttpError, IndexerQueryError, isIndexerRateLimit } from '../../srv/utils/indexer-graphql';
+import { indexerQuery, indexerTimestampMs, IndexerHttpError, IndexerQueryError, isIndexerRateLimit, nonNegativeInteger, txApplied, txOutcome } from '../../srv/utils/indexer-graphql';
 
 const answer = (body: unknown, init: { ok?: boolean; status?: number } = {}) =>
     (async () => ({ ok: init.ok ?? true, status: init.status ?? 200, json: async () => body })) as unknown as typeof fetch;
@@ -38,5 +38,35 @@ describe('indexerTimestampMs', () => {
 
     it('answers null for anything that is not a positive whole timestamp', () => {
         for (const raw of [null, undefined, 0, -5, 'soon', '12.5', NaN]) expect(indexerTimestampMs(raw)).toBeNull();
+    });
+});
+
+describe('the outcome of a transaction on the indexer', () => {
+    it('applied on SUCCESS, not applied on FAILURE and PARTIAL_SUCCESS, unknown otherwise', () => {
+        expect(txApplied('SUCCESS')).toBe(true);
+        expect(txApplied('FAILURE')).toBe(false);
+        expect(txApplied('PARTIAL_SUCCESS')).toBe(false);
+        for (const status of [null, undefined, '', 'SOMETHING_NEW', 1]) expect(txApplied(status)).toBeNull();
+    });
+
+    it('reads the block height, the status and the failed segments', () => {
+        const tx = { block: { height: '43' }, transactionResult: { status: 'PARTIAL_SUCCESS', segments: [{ id: 1, success: false }, { id: 0, success: true }, { id: 'x', success: false }] } };
+        expect(txOutcome(tx)).toEqual({ height: 43, status: 'PARTIAL_SUCCESS', applied: false, failedSegments: [1] });
+    });
+
+    it('a transaction in a block without a status has no known result', () => {
+        expect(txOutcome({ block: { height: 44 }, transactionResult: null })).toEqual({ height: 44, status: null, applied: null, failedSegments: [] });
+        expect(txOutcome({ block: { height: 44 } })).toMatchObject({ status: null, applied: null });
+    });
+
+    it('null without a block height', () => {
+        for (const tx of [null, undefined, {}, { block: null }, { block: { height: null } }, { block: { height: '' } }, { block: { height: -1 } }]) {
+            expect(txOutcome(tx)).toBeNull();
+        }
+    });
+
+    it('nonNegativeInteger takes numbers and digit strings, nothing else', () => {
+        expect([0, 7, '12', ' 5 '].map(nonNegativeInteger)).toEqual([0, 7, 12, 5]);
+        for (const raw of [null, undefined, '', -1, 1.5, '1.5', 'abc', '9007199254740993']) expect(nonNegativeInteger(raw)).toBeNull();
     });
 });

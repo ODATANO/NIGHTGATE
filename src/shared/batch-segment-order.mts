@@ -161,7 +161,7 @@ export class BatchCausalityError extends Error {
     }
 }
 
-/** `circuit=segId[stages]` for each call, for logging only. */
+/** `circuit=segId[stages]` for each call, for messages and progress events. The format is not parsed. */
 export function describeBatchSegments(tx: IntentsTx): string {
     try {
         const intents = tx?.intents;
@@ -269,12 +269,6 @@ export function orderBatchSegments<I extends AnyIntent>(tx: { intents: Map<numbe
     return true;
 }
 
-/** The ledger 9 transaction inside the handle the SDK hands to `proveTx`. */
-async function ledger9Tx(handle: UnprovenTx): Promise<LedgerV9.UnprovenTransaction> {
-    assertLedger9(handle);
-    return (await unprovenTxCodec()).open(handle);
-}
-
 function assertLedger9(handle: UnprovenTx): void {
     if (handle?.era !== 'v9') throw new Error(`batch segments: expected a ledger 9 transaction, got era ${String(handle?.era)}`);
 }
@@ -292,7 +286,7 @@ export function withOrderedBatchSegments<P extends Pick<ProofProvider, 'proveTx'
     wrapped.proveTx = async (handle, ...rest) => {
         assertLedger9(handle);
         if (circuitsInOrder.length >= 2) {
-            const tx = await ledger9Tx(handle);
+            const tx = (await unprovenTxCodec()).open(handle);
             const before = describeBatchSegments(tx);
             let ordered: boolean;
             try {

@@ -1,8 +1,7 @@
 // Disclosure to token holders. The issuer links a document's text to a token type.
 // A holder who registered a claim key on chain gets the text by showing the secret behind that key.
-// SPDX-License-Identifier: Apache-2.0
 import { holderDisclosureContentBinding } from '../../utils/envelope-bindings';
-import cds from '@sap/cds';
+import cds, { type ActionRequest } from '@sap/cds';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { HolderDisclosureGrants, type HolderDisclosureGrant } from '#cds-models/midnight';
@@ -12,9 +11,8 @@ import { blake2b256Hex } from '../hashing';
 import { HOLDER_REGISTRY_REF, holderClaimKey } from '../holder-registry';
 import { readHolderRegistrationInWorker } from '../../midnight/decode-worker-client';
 import { liveProviderConfigured, contractProvidersConfigFromEnv } from '../verify-state';
-import { runSubmission } from './common';
+import { readHash32, runSubmission } from './common';
 import type { SubmissionContext } from './context';
-import { HEX64_ANY_CASE_RE } from '../../utils/hex-patterns';
 import { claimDisclosure, grantDisclosureToHolders, revokeHolderDisclosure } from '#cds-models/NightgateService';
 import { futureTimeProblem } from '../../utils/validation';
 import { checkRateClass } from '../../utils/rate-classes';
@@ -42,9 +40,12 @@ function preferredGrant(grants: HolderDisclosureGrant[]): HolderDisclosureGrant 
     return [...grants].sort((a, b) => Number(Boolean(b.content)) - Number(Boolean(a.content)) || lifetime(b) - lifetime(a))[0];
 }
 
-function hex64(value: unknown): string | null {
-    const v = String(value ?? '').trim().toLowerCase();
-    return HEX64_ANY_CASE_RE.test(v) ? v : null;
+function isExpired(grant: HolderDisclosureGrant): boolean {
+    return !!grant.expiresAt && Date.parse(grant.expiresAt) <= Date.now();
+}
+
+function grantorUserIdOf(req: ActionRequest<unknown, unknown>): string {
+    return String(req.user?.id ?? 'anonymous');
 }
 
 function contentHashKind(content: string, payloadHash: string): 'blake2b-256' | 'sha256' | null {
@@ -58,9 +59,9 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
 
     srv.on(grantDisclosureToHolders, async (req) => {
         const data = req.data;
-        const payloadHash = hex64(data.payloadHash);
+        const payloadHash = readHash32(data.payloadHash);
         if (!payloadHash) return req.reject(400, 'payloadHash is required');
-        const tokenType = hex64(data.tokenType);
+        const tokenType = readHash32(data.tokenType);
         if (!tokenType) return req.reject(400, 'tokenType is required');
         const registryAddress = String(data.registryAddress ?? '').trim().toLowerCase();
         if (!registryAddress) return req.reject(400, 'registryAddress is required (the holder-registry deployment)');
@@ -77,23 +78,27 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
         if (!checkRateClass('compute', 'compute', req)) return;
 
         return runSubmission(req, async () => {
-            const grantorUserId = String(req.user?.id ?? 'anonymous');
+            const grantorUserId = grantorUserIdOf(req);
             const grantorGrantId = req.agentGrant?.ID ?? null;
             // One row per grantor. An agent of the same user can never overwrite the user's row or another agent's.
             const existing: HolderDisclosureGrant | null | undefined = await db.run(SELECT.one.from(HolderDisclosureGrants).where({ payloadHash, tokenType, registryAddress, grantorUserId, grantorGrantId, isActive: true }));
+            if (existing && !expiry && isExpired(existing)) {
+                throw new NightgateError('INVALID_ARGUMENT', `holder disclosure ${existing.ID} expired at ${existing.expiresAt}: name a new expiresAt, or revoke it and grant again for one without expiry`);
+            }
             const ID = existing?.ID ?? cds.utils.uuid();
             const now = new Date().toISOString();
             const stored = content ? encrypt(content, getEncryptionKey(), contentBinding(ID)) : null;
+            const expiresAt = expiry ?? existing?.expiresAt ?? null;
             const fields = {
                 payloadHash, tokenType, registryAddress, grantorUserId, grantorGrantId,
                 contentType: data.contentType ? String(data.contentType).slice(0, 100) : (existing?.contentType ?? (content ? 'text/plain' : null)),
-                // An update without content keeps the stored content. Only expiry or type change.
+                // An update keeps the stored content and expiry it does not name.
                 ...(content || !existing ? { contentHashKind: hashKind, content: stored } : {}),
-                expiresAt: expiry, isActive: true, revokedAt: null, modifiedAt: now
+                expiresAt, isActive: true, revokedAt: null, modifiedAt: now
             };
             if (existing) await db.run(UPDATE.entity(HolderDisclosureGrants).set(fields).where({ ID }));
             else await db.run(INSERT.into(HolderDisclosureGrants).entries({ ID, ...fields, createdAt: now }));
-            return { holderGrantId: ID, payloadHash, tokenType, registryAddress, hasContent: !!(content || existing?.content), expiresAt: expiry, status: existing ? 'updated' : 'granted' };
+            return { holderGrantId: ID, payloadHash, tokenType, registryAddress, hasContent: !!(content || existing?.content), expiresAt, status: existing ? 'updated' : 'granted' };
         });
     });
 
@@ -104,7 +109,7 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
         return runSubmission(req, async () => {
             const row: HolderDisclosureGrant | null | undefined = await db.run(SELECT.one.from(HolderDisclosureGrants).where({ ID: String(holderGrantId) }));
             if (!row) throw new NightgateError('NOT_FOUND', 'holder disclosure grant not found');
-            const mine = req.agentGrant ? row.grantorGrantId === req.agentGrant.ID : row.grantorUserId === String(req.user?.id ?? '') && !row.grantorGrantId;
+            const mine = req.agentGrant ? row.grantorGrantId === req.agentGrant.ID : row.grantorUserId === grantorUserIdOf(req) && !row.grantorGrantId;
             if (!mine) throw new NightgateError('FORBIDDEN', 'only the grantor revokes a holder disclosure');
             if (row.isActive) await db.run(UPDATE.entity(HolderDisclosureGrants).set({ isActive: false, revokedAt: new Date().toISOString() }).where({ ID: row.ID }));
             return { holderGrantId: row.ID, status: 'revoked' };
@@ -113,19 +118,20 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
 
     srv.on(claimDisclosure, async (req) => {
         const data = req.data;
-        const payloadHash = hex64(data.payloadHash);
+        const payloadHash = readHash32(data.payloadHash);
         if (!payloadHash) return req.reject(400, 'payloadHash is required');
-        const tokenType = hex64(data.tokenType);
+        const tokenType = readHash32(data.tokenType);
         if (!tokenType) return req.reject(400, 'tokenType is required');
-        const claimSecret = hex64(data.claimSecret);
+        const claimSecret = readHash32(data.claimSecret);
         if (!claimSecret) return req.reject(400, 'claimSecret is required');
-        if (!liveProviderConfigured()) return req.reject(503, 'no live indexer configured to read the holder registry');
+        if (!liveProviderConfigured()) {
+            return req.reject(new NightgateError('NOT_IMPLEMENTED', 'no live indexer configured to read the holder registry', { exposeMessage: true }));
+        }
         if (!checkRateClass('compute', 'compute', req)) return;
 
         return runSubmission(req, async () => {
             const grants: HolderDisclosureGrant[] = await db.run(SELECT.from(HolderDisclosureGrants).where({ payloadHash, tokenType, isActive: true })) ?? [];
-            const now = Date.now();
-            const live = grants.filter(g => !g.expiresAt || Date.parse(g.expiresAt) > now);
+            const live = grants.filter(g => !isExpired(g));
             if (live.length === 0) {
                 return claimAnswer({ entitled: false, reason: grants.length ? 'every holder disclosure of this payload and token type has expired' : 'no holder disclosure for this payload and token type', payloadHash, tokenType });
             }

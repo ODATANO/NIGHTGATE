@@ -3,11 +3,11 @@
 
 import path from 'node:path';
 import { configMs } from '../../utils/config';
-import { WorkerRpcClient, type WorkerRpcStatus } from '../worker-rpc/client';
+import { WorkerRpcClient } from '../worker-rpc/client';
 import { log } from './context';
 import type { CollapsedDustExpectation, CollapsedDustVerdict } from './dust-collapse';
 
-export function dustCollapseBudgetMs(): number {
+function dustCollapseBudgetMs(): number {
     return configMs('NIGHTGATE_DUST_COLLAPSE_BUDGET_MS');
 }
 
@@ -23,12 +23,4 @@ const client = new WorkerRpcClient({
 
 export function verifyCollapsedDustInHelper(bytes: Uint8Array, expect: CollapsedDustExpectation): Promise<CollapsedDustVerdict> {
     return client.rpc('verifyCollapsedDust', { bytes, expect });
-}
-
-export function getDustVerifyWorkerStatus(): WorkerRpcStatus {
-    return client.status();
-}
-
-export function stopDustVerifyWorker(): Promise<void> {
-    return client.stop();
 }

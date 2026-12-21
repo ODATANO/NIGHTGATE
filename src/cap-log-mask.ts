@@ -1,7 +1,8 @@
+import { AGENT_TOKEN_HEADER } from '../srv/utils/agent-token-transport';
+
 // CAP's JSON log format writes every request header except those in `cds.env.log.mask_headers`.
 // This entry keeps the agent token out of the logs. CAP fixes the list on its first log line.
-export const AGENT_TOKEN_HEADER_MASK = '/x-agent-token/i';
-const AGENT_TOKEN_HEADER = 'x-agent-token';
+export const AGENT_TOKEN_HEADER_MASK = `/${AGENT_TOKEN_HEADER}/i`;
 
 /** Turns a `mask_headers` entry into a RegExp the same way CAP does. */
 function maskRegExp(entry: string): RegExp | null {

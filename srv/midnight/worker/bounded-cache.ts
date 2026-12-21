@@ -1,7 +1,5 @@
 // Size-limited cache that drops the least recently used entry first.
 
-
-
 export class BoundedCache<K, V> {
     private readonly map = new Map<K, V>();
     constructor(private readonly max: number, private readonly onEvict?: (key: K, value: V) => void) {}

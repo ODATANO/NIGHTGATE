@@ -1,6 +1,6 @@
 {
     "name": "@odatano/nightgate-tx",
-    "version": "0.28.0",
+    "version": "0.29.0",
     "description": "NIGHTGATE client SDK: drive a hosted NIGHTGATE (ZK attestations, verification, disclosure, fee sponsoring) and build transactions locally with your own key.",
     "license": "Apache-2.0",
     "author": "ODATANO",
@@ -103,7 +103,6 @@
         "@midnightntwrk/wallet-sdk-unshielded-wallet": "4.0.1",
         "@midnightntwrk/zkir-v2": "2.2.0",
         "@midnightntwrk/zkir-v3": "3.2.1",
-        "@noble/hashes": "^1.8.0",
         "@odatano/contract-attestation-vault": "0.4.0",
         "@odatano/contract-attestation-vault-32": "0.4.0",
         "@odatano/contract-kit": "0.4.0",

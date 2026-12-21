@@ -1,7 +1,4 @@
-// Minimal compiled-artifact stand-in for wallet-worker dispatch tests:
-// getContractScaffold() dynamic-imports the artifactPath and picks up the
-// `Contract` export; nothing else from a real managed/ artifact is needed
-// because CompiledContract is mocked at the import seam.
+// A compiled contract module with only its `Contract` export, for tests that load an artifact.
 export class Contract {
     constructor(witnesses) {
         this.witnesses = witnesses;

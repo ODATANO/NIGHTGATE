@@ -11,7 +11,7 @@ What your own NIGHTGATE needs behind it. To only call NIGHTGATE, use the hosted 
 | Verify service | indexer GraphQL |
 | Proving | nothing by default, or a proof server in `proofServerUrl` |
 
-Preview has public endpoints built in. Mainnet, preprod and stagenet have none, so NIGHTGATE stays offline there until `nodeUrl` and `indexerHttpUrl` are set. Node and indexer must run ledger 9.
+Preview has public endpoints built in. Mainnet, preprod and stagenet have none, so NIGHTGATE stays offline there until `nodeUrl` and `indexerHttpUrl` are set, and the image refuses to start. Node and indexer must run ledger 9.
 
 ## Option A: hosted node and indexer
 

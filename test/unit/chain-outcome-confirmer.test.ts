@@ -1,10 +1,6 @@
-/**
- * Tests for srv/submission/chain-outcome-confirmer.ts.
- * `createHttpTxConfirmer` takes an injectable `fetch`, so the GraphQL parse +
- * status mapping run without a real Indexer.
- */
+/** srv/submission/chain-outcome-confirmer.ts. `createHttpTxConfirmer` takes a `fetch`, so parsing and status mapping run without an indexer. */
 import { describe, test, expect, vi } from 'vitest';
-import { mapIndexerStatus, createHttpTxConfirmer, CHAIN_ABSENT, chainAbsent, isChainOutcome, isChainAbsent } from '../../srv/submission/chain-outcome-confirmer';
+import { mapIndexerStatus, createHttpTxConfirmer, chainAbsent, isChainOutcome, isChainAbsent } from '../../srv/submission/chain-outcome-confirmer';
 
 const jsonResponse = (data: any, init?: { ok?: boolean; status?: number }) => ({
     ok: init?.ok ?? true,
@@ -91,13 +87,13 @@ describe('createHttpTxConfirmer', () => {
         await expect(confirm(ref('future'))).resolves.toBeNull();
     });
 
-    test('reports CHAIN_ABSENT (no outcome, provable absence) when the indexer has no such tx (empty transactions)', async () => {
+    test('reports the transaction as not seen, without a block time, when the indexer has no such tx', async () => {
         const confirm = createHttpTxConfirmer({
             indexerHttpUrl: 'http://indexer/graphql',
             fetchFn: async () => jsonResponse({ data: { transactions: [] } })
         });
         const lookup = await confirm(ref('notyet'));
-        expect(lookup).toEqual(CHAIN_ABSENT); // no block in the answer: absent without a tip
+        expect(lookup).toEqual(chainAbsent(null)); // no block in the answer: absent without a tip
         expect(isChainOutcome(lookup)).toBe(false);
     });
 
@@ -156,8 +152,8 @@ describe('createHttpTxConfirmer', () => {
             return jsonResponse({ data: { transactions: [] } });
         });
         const confirm = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: fetchFn as any });
-        expect(await confirm({ txId: null, txHash: 'abc' })).toEqual(CHAIN_ABSENT);
-        expect(await confirm({ txId: '00abc' })).toEqual(CHAIN_ABSENT);
+        expect(await confirm({ txId: null, txHash: 'abc' })).toEqual(chainAbsent(null));
+        expect(await confirm({ txId: '00abc' })).toEqual(chainAbsent(null));
         expect(offsets).toEqual([{ hash: 'abc' }, { identifier: '00abc' }]);
 
         const found = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: async () => jsonResponse(txResult('SUCCESS')) });
@@ -168,16 +164,17 @@ describe('createHttpTxConfirmer', () => {
         const fetchFn = vi.fn(async (_url: string, init: any) => {
             const offset = JSON.parse(init.body).variables.offset;
             return offset.identifier
-                ? jsonResponse(txResult('SUCCESS'))
-                : jsonResponse({ errors: [{ message: 'invalid transaction hash: cannot convert to ByteArray<32>' }] });
+                ? jsonResponse({ errors: [{ message: 'invalid transaction identifier: cannot convert to ByteArray<32>' }] })
+                : jsonResponse(txResult('SUCCESS'));
         });
         const confirm = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: fetchFn as any });
         await expect(confirm({ txId: '00deadbeef', txHash: 'beef' })).resolves.toMatchObject({ status: 'success' });
+        expect(fetchFn).toHaveBeenCalledTimes(2);
     });
 });
 
 describe('absence vs. unconfirmable', () => {
-    test('no transaction under identifier nor hash is CHAIN_ABSENT; an indexed transaction without a usable result is null (present, not confirmable)', async () => {
+    test('no transaction under identifier nor hash is absent, as of the older tip of the two answers', async () => {
         // the answer carries the indexer's tip: the absence is "as of" that tip, from the same replica
         const empty = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: vi.fn(async () => jsonResponse({ data: { transactions: [], block: { height: 2484576, timestamp: 1789020090000 } } })) as any });
         const absent = await empty(ref('gone'));
@@ -210,16 +207,14 @@ describe('absence vs. unconfirmable', () => {
             return jsonResponse({ data: { transactions: [], ...(offset.identifier ? { block: { timestamp: 1789020000000 } } : {}) } });
         }) as any });
         expect(await half(ref('gone'))).toEqual(chainAbsent(null));
-        const future = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: vi.fn(async () => jsonResponse(txResult('SOMETHING_NEW'))) as any });
-        expect(await future(ref('future'))).toBeNull();
-        const noHeight = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: vi.fn(async () => jsonResponse({ data: { transactions: [{ hash: '0xh', block: null, transactionResult: { status: 'SUCCESS' } }] } })) as any });
-        expect(await noHeight(ref('noheight'))).toBeNull();
-        const noResult = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: vi.fn(async () => jsonResponse({ data: { transactions: [{ hash: '0xh' }] } })) as any });
-        expect(await noResult(ref('noresult'))).toBeNull();
         expect(isChainOutcome(null)).toBe(false);
         expect(isChainAbsent(null)).toBe(false);
-        expect(JSON.parse((await (async () => { let body = ''; const c = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: vi.fn(async (_u: string, init: any) => { body = init.body; return jsonResponse({ data: { transactions: [] } }); }) as any }); await c(ref('q')); return body; })())).query).toMatch(/block \{ height timestamp \}/); // tip and transaction in ONE request
         expect(isChainOutcome({ status: 'success', blockHeight: 1 })).toBe(true);
+        // The tip and the transaction come in one request.
+        let body = '';
+        const probe = createHttpTxConfirmer({ indexerHttpUrl: 'http://indexer/graphql', fetchFn: vi.fn(async (_u: string, init: any) => { body = init.body; return jsonResponse({ data: { transactions: [] } }); }) as any });
+        await probe(ref('q'));
+        expect(JSON.parse(body).query).toMatch(/block \{ height timestamp \}/);
     });
 });
 

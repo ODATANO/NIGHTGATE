@@ -7,12 +7,12 @@ import { TypeRegistry } from '@polkadot/types/create';
 import { Metadata } from '@polkadot/types/metadata';
 import type { Vec } from '@polkadot/types';
 import type { EventRecord } from '@polkadot/types/interfaces';
-import { MidnightNodeProvider, SignedBlock } from '../providers/MidnightNodeProvider';
+import { MidnightNodeProvider, nodeText, type SignedBlock } from '../providers/MidnightNodeProvider';
 import { isUniqueViolation } from '../utils/db-errors';
 import {
     getNightgateConfig, getConfiguredNightgateNetwork, normalizeNightgateNetwork
 } from '../utils/nightgate-config';
-import { parseExtrinsicCallIndices, parseExtrinsicCall, decodeCompactBigInt } from '../utils/scale';
+import { parseExtrinsicCall, decodeCompactBigInt } from '../utils/scale';
 import {
     readBlockEvents, txTypeFromEvents, projectTransfer, NIGHT_RAW_TOKEN_TYPE, type ExtrinsicEvents
 } from './block-events';
@@ -21,24 +21,28 @@ import { BlockAuthorResolver } from './block-author';
 import type { DbRunner } from '../utils/db-types';
 import {
     Blocks, Transactions, TransactionResults, TransactionFees, ContractActions,
-    UnshieldedUtxos, NightBalances, SyncState, type UnshieldedUtxo
+    UnshieldedUtxos, NightBalances, SyncState,
+    type Transaction, type TransactionResult, type TransactionFee, type ContractAction, type UnshieldedUtxo
 } from '#cds-models/midnight';
+import { errorMessage } from '../utils/errors';
 import { bareHex } from '../utils/hex-patterns';
 import { toBigInt, toInt } from '../utils/numbers';
-import { hexToBase64 } from './cap-binary';
+import { capBinaryInput, hexToBase64 } from './cap-binary';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
 const log = cds.log('nightgate:crawler');
 
+type TxType = NonNullable<Transaction['txType']>;
+
 interface ExtrinsicClassification {
-    txType: string;
+    txType: TxType;
     isShielded: boolean;
     isSystem: boolean;
 }
 
 export interface PalletMapping {
     name: string;
-    txType: string;
+    txType: TxType;
     isShielded?: boolean;
     isSystem?: boolean;
 }
@@ -46,12 +50,15 @@ export interface PalletMapping {
 /** Intent hashes per spend query, well below the parameter limits of SQLite and PostgreSQL. */
 const SPEND_LOOKUP_CHUNK = 500;
 
-/** Must match the TxType enum in db/schema.cds. */
-const VALID_TX_TYPES = new Set([
-    'night_transfer', 'shielded_transfer', 'contract_deploy', 'contract_call',
-    'contract_update', 'dust_registration', 'dust_generation', 'governance',
-    'system', 'unknown'
-]);
+/** Every value of the TxType enum in db/types.cds. A value added there does not compile until it is listed here. */
+const TX_TYPES: Record<TxType, true> = {
+    night_transfer: true, shielded_transfer: true, contract_deploy: true, contract_call: true, contract_update: true,
+    dust_registration: true, dust_generation: true, governance: true, system: true, unknown: true
+};
+
+function isTxType(value: string): value is TxType {
+    return Object.hasOwn(TX_TYPES, value);
+}
 
 /** Default classification per pallet index. Runtime metadata moves entries to their real index by pallet name. */
 const DEFAULT_PALLET_MAP: Record<number, PalletMapping> = {
@@ -93,12 +100,9 @@ function configPalletOverrides(): Map<number, PalletMapping> {
     const configMap = nightgateConfig.palletMap;
     if (configMap && typeof configMap === 'object') {
         for (const [idx, entry] of Object.entries(configMap)) {
-            const mapping = entry as PalletMapping;
-            if (!VALID_TX_TYPES.has(mapping.txType)) {
-                log.warn(`palletMap[${idx}] has invalid txType "${mapping.txType}", falling back to "unknown"`);
-                mapping.txType = 'unknown';
-            }
-            map.set(Number(idx), mapping);
+            const txType = entry.txType;
+            if (!isTxType(txType)) log.warn(`palletMap[${idx}] has invalid txType "${txType}", falling back to "unknown"`);
+            map.set(Number(idx), { ...entry, txType: isTxType(txType) ? txType : 'unknown' });
         }
     }
     return map;
@@ -145,7 +149,6 @@ export interface ProcessResult {
     blockHeight: number;
     blockHash: string;
     transactionCount: number;
-    contractActionCount: number;
     processingTimeMs: number;
 }
 
@@ -206,6 +209,12 @@ interface SpecVersionLookup {
     answer: Promise<{ specVersion: number; agreed: boolean }>;
 }
 
+/** The runtime that ran a block, and the block whose state holds that runtime's metadata. */
+interface BlockRuntime {
+    specVersion: number;
+    metadataAt: string;
+}
+
 export class BlockProcessor {
     private db!: cds.DatabaseService;
     private readonly defaultPalletMap: Map<number, PalletMapping>;
@@ -260,9 +269,9 @@ export class BlockProcessor {
         if (heights.length === 0) return [];
         const fetchStartedAt = Date.now();
 
-        const hashes = await this.nodeProvider.rpcBatch(
+        const hashes = (await this.nodeProvider.rpcBatch(
             heights.map(h => ({ method: 'chain_getBlockHash', params: [h] }))
-        ) as string[];
+        )).map(nodeText);
 
         const truthyHashes = hashes.filter((h): h is string => !!h);
         const existing: Array<{ hash: string }> = truthyHashes.length
@@ -277,7 +286,7 @@ export class BlockProcessor {
             if (hashes[i] && !existingSet.has(bareHex(hashes[i]))) newIndices.push(i);
         }
 
-        let blockResults: SignedBlock[] = [];
+        let blockResults: (SignedBlock | null)[] = [];
         let tsResults: (string | null)[] = [];
         let eventResults: (string | null)[] = [];
         let upgradeResults: (string | null)[] = [];
@@ -290,10 +299,10 @@ export class BlockProcessor {
                 requests.push({ method: 'state_getStorage', params: [BlockProcessor.LAST_RUNTIME_UPGRADE_STORAGE_KEY, hashes[i]] });
             }
             const flat = await this.nodeProvider.rpcBatch(requests);
-            blockResults = newIndices.map((_, k) => flat[k * 4] as SignedBlock);
-            tsResults = newIndices.map((_, k) => flat[k * 4 + 1] as string | null);
-            eventResults = newIndices.map((_, k) => flat[k * 4 + 2] as string | null);
-            upgradeResults = newIndices.map((_, k) => flat[k * 4 + 3] as string | null);
+            blockResults = newIndices.map((_, k) => flat[k * 4] as SignedBlock | null);
+            tsResults = newIndices.map((_, k) => nodeText(flat[k * 4 + 1]));
+            eventResults = newIndices.map((_, k) => nodeText(flat[k * 4 + 2]));
+            upgradeResults = newIndices.map((_, k) => nodeText(flat[k * 4 + 3]));
         }
 
         const fetchCompletedAt = Date.now();
@@ -316,11 +325,12 @@ export class BlockProcessor {
             }
             const signedBlock = blockResults[newIdx];
 
-            if (!signedBlock?.block) {
+            if (!signedBlock?.block?.header) {
                 throw new Error(`No block body returned for height ${heights[i]} (pruned or racing node)`);
             }
-            const protocolVersion = await this.resolveSpecVersion(upgradeResults[newIdx], blockHash, `height ${heights[i]}`);
-            const eventRegistry = await this.getEventRegistry(blockHash, protocolVersion);
+            const runtime = await this.resolveSpecVersion(upgradeResults[newIdx], blockHash, signedBlock.block.header.parentHash, `height ${heights[i]}`);
+            const protocolVersion = runtime.specVersion;
+            const eventRegistry = await this.getEventRegistry(runtime.metadataAt, protocolVersion);
             const palletMap = this.palletMapFor(protocolVersion);
             const timestamp = this.resolveTimestamp(tsResults[newIdx], signedBlock.block.extrinsics, `height ${heights[i]}`, palletMap);
             const extrinsicEvents = this.decodeBlockEvents(eventResults[newIdx], eventRegistry, `height ${heights[i]}`, signedBlock.block.extrinsics?.length ?? 0);
@@ -380,7 +390,6 @@ export class BlockProcessor {
                 blockHeight: prep.height,
                 blockHash: prep.blockHash,
                 transactionCount: 0,
-                contractActionCount: 0,
                 processingTimeMs: Date.now() - start
             };
         }
@@ -402,11 +411,11 @@ export class BlockProcessor {
     ): Promise<ProcessResult> {
         if (await this.blockExists(blockHash)) {
             const header = await this.nodeProvider.getHeader(blockHash);
+            if (!header) throw new Error(`No header for ${blockHash} (pruned or racing node)`);
             return {
                 blockHeight: MidnightNodeProvider.parseBlockNumber(header.number),
                 blockHash,
                 transactionCount: 0,
-                contractActionCount: 0,
                 processingTimeMs: Date.now() - start
             };
         }
@@ -417,13 +426,14 @@ export class BlockProcessor {
             this.getLastRuntimeUpgradeHex(blockHash),
             this.nodeProvider.getStorage(BlockProcessor.SYSTEM_EVENTS_STORAGE_KEY, blockHash)
         ]);
-        if (!signedBlock?.block) {
+        if (!signedBlock?.block?.header) {
             throw new Error(`No block body returned for ${blockHash} (pruned or racing node)`);
         }
-        const protocolVersion = await this.resolveSpecVersion(upgradeHex, blockHash, `block ${blockHash}`);
         const header = signedBlock.block.header;
+        const runtime = await this.resolveSpecVersion(upgradeHex, blockHash, header.parentHash, `block ${blockHash}`);
+        const protocolVersion = runtime.specVersion;
         const height = MidnightNodeProvider.parseBlockNumber(header.number);
-        const eventRegistry = await this.getEventRegistry(blockHash, protocolVersion);
+        const eventRegistry = await this.getEventRegistry(runtime.metadataAt, protocolVersion);
         const palletMap = this.palletMapFor(protocolVersion);
         const timestamp = this.resolveTimestamp(timestampHex, signedBlock.block.extrinsics, `block ${blockHash}`, palletMap);
 
@@ -450,7 +460,6 @@ export class BlockProcessor {
         const extrinsics = signedBlock.block.extrinsics;
 
         let txCount = 0;
-        let actionCount = 0;
 
         // These SDK calls run before the database transaction opens,
         // so the transaction is not held open while waiting for them.
@@ -484,11 +493,11 @@ export class BlockProcessor {
                 parent_ID: parentBlock?.ID || null
             }));
 
-            const txRows: Record<string, unknown>[] = [];
-            const txResultRows: Record<string, unknown>[] = [];
-            const txFeeRows: Record<string, unknown>[] = [];
-            const contractActionRows: Record<string, unknown>[] = [];
-            const utxoRows: Record<string, unknown>[] = [];
+            const txRows: Partial<Transaction>[] = [];
+            const txResultRows: Partial<TransactionResult>[] = [];
+            const txFeeRows: Partial<TransactionFee>[] = [];
+            const contractActionRows: Partial<ContractAction>[] = [];
+            const utxoRows: Partial<UnshieldedUtxo>[] = [];
             const spendRequests: Array<{ intentHash: string; outputIndex: number; txId: string }> = [];
             const balanceDeltas = new Map<string, BalanceDelta>();
             const deltaFor = (address: string): BalanceDelta => {
@@ -511,6 +520,7 @@ export class BlockProcessor {
                 const nightAmount = projection?.nightAmount ?? null;
                 // The pallet call does not show what the ledger transaction contains. Unknown until it is decoded.
                 const shielded = classification.isSystem ? false : (classification.isShielded ? true : null);
+                const raw = hexToBase64(extrinsicHex);
 
                 txRows.push({
                     ID: txId,
@@ -519,7 +529,7 @@ export class BlockProcessor {
                     extrinsicHash,
                     txHash: events?.txHash ?? null,
                     protocolVersion,
-                    raw: hexToBase64(extrinsicHex),
+                    raw: raw === null ? null : capBinaryInput(raw),
                     transactionType: classification.isSystem ? 'SYSTEM' : 'REGULAR',
                     txType: txTypeFromEvents(events) ?? classification.txType,
                     isShielded: shielded,
@@ -561,7 +571,6 @@ export class BlockProcessor {
                         state: null,
                         transaction_ID: txId
                     });
-                    actionCount++;
                 }
 
                 for (const utxo of projection?.created ?? []) {
@@ -624,7 +633,6 @@ export class BlockProcessor {
                 blockHeight: height,
                 blockHash,
                 transactionCount: 0,
-                contractActionCount: 0,
                 processingTimeMs: Date.now() - start
             };
         }
@@ -633,7 +641,6 @@ export class BlockProcessor {
             blockHeight: height,
             blockHash,
             transactionCount: txCount,
-            contractActionCount: actionCount,
             processingTimeMs: Date.now() - start
         };
     }
@@ -675,7 +682,7 @@ export class BlockProcessor {
                         ctime: timestamp
                     });
                 } catch (err) {
-                    log.warn(`${where}: UTXO ${utxo.intentHash}#${utxo.outputNo} not indexed: ${(err as Error).message}`);
+                    log.warn(`${where}: UTXO ${utxo.intentHash}#${utxo.outputNo} not indexed: ${errorMessage(err)}`);
                 }
             }
 
@@ -686,7 +693,7 @@ export class BlockProcessor {
                 if (transfer.senderAddress) senderAddress = await encodeUnshieldedOwner(transfer.senderAddress, network);
                 if (transfer.receiverAddress) receiverAddress = await encodeUnshieldedOwner(transfer.receiverAddress, network);
             } catch (err) {
-                log.warn(`${where}: transfer participants not resolved: ${(err as Error).message}`);
+                log.warn(`${where}: transfer participants not resolved: ${errorMessage(err)}`);
                 senderAddress = null;
                 receiverAddress = null;
             }
@@ -703,7 +710,7 @@ export class BlockProcessor {
     }
 
     /** FAILURE beats PARTIAL_SUCCESS beats SUCCESS. */
-    private outcomeFor(events: ExtrinsicEvents | undefined): 'SUCCESS' | 'PARTIAL_SUCCESS' | 'FAILURE' | null {
+    private outcomeFor(events: ExtrinsicEvents | undefined): TransactionResult['status'] | null {
         if (!events?.outcome) return null;
         if (events.outcome === 'FAILURE') return 'FAILURE';
         return events.partialSuccess ? 'PARTIAL_SUCCESS' : 'SUCCESS';
@@ -714,7 +721,7 @@ export class BlockProcessor {
     private contractActionsFor(
         events: ExtrinsicEvents | undefined,
         classification: ExtrinsicClassification
-    ): Array<{ actionType: 'DEPLOY' | 'CALL' | 'UPDATE'; address: string | null }> {
+    ): Array<{ actionType: ContractAction['actionType']; address: string | null }> {
         if (events?.contracts.length) return events.contracts;
         // An applied transaction names its contracts in its events. A failed one changed no contract.
         if (events?.applied || events?.outcome === 'FAILURE') return [];
@@ -730,10 +737,10 @@ export class BlockProcessor {
     ): Promise<void> {
         if (spends.length === 0) return;
         // Outputs created in this block are already inserted in the same transaction, so they are found too.
-        const byKey = new Map<string, { ID: string; owner: string; value: unknown; tokenType: string; spentAtTransaction_ID: string | null }>();
+        const byKey = new Map<string, Pick<UnshieldedUtxo, 'ID' | 'owner' | 'value' | 'tokenType' | 'spentAtTransaction_ID'>>();
         const hashes = [...new Set(spends.map(s => s.intentHash))];
         for (let i = 0; i < hashes.length; i += SPEND_LOOKUP_CHUNK) {
-            const rows = await tx.run(
+            const rows: Array<Pick<UnshieldedUtxo, 'ID' | 'owner' | 'value' | 'tokenType' | 'intentHash' | 'outputIndex' | 'spentAtTransaction_ID'>> = await tx.run(
                 SELECT.from(UnshieldedUtxos)
                     .columns('ID', 'owner', 'value', 'tokenType', 'intentHash', 'outputIndex', 'spentAtTransaction_ID')
                     .where({ intentHash: { in: hashes.slice(i, i + SPEND_LOOKUP_CHUNK) } })
@@ -765,7 +772,6 @@ export class BlockProcessor {
 
     /** Must give the same result as `recomputeNightBalance` in rollback.ts, which rebuilds balances after a reorg. */
     private async applyBalanceDelta(tx: DbRunner, address: string, delta: BalanceDelta, height: number): Promise<void> {
-        const nowIso = new Date().toISOString();
         const existing = await tx.run(
             SELECT.one.from(NightBalances)
                 .columns('address', 'balance', 'utxoCount', 'totalReceived', 'txReceivedCount',
@@ -783,11 +789,8 @@ export class BlockProcessor {
                 totalSent: delta.totalSent.toString(),
                 txSentCount: delta.txSentCount,
                 firstSeenHeight: height,
-                firstSeenAt: nowIso,
                 lastActivityHeight: height,
-                lastActivityAt: nowIso,
-                lastUpdatedHeight: height,
-                lastUpdatedAt: nowIso
+                lastUpdatedHeight: height
             }));
             return;
         }
@@ -802,9 +805,7 @@ export class BlockProcessor {
             txSentCount: toInt(existing.txSentCount) + delta.txSentCount,
             firstSeenHeight: Number.isFinite(priorFirstSeen) ? Math.min(priorFirstSeen, height) : height,
             lastActivityHeight: height,
-            lastActivityAt: nowIso,
-            lastUpdatedHeight: height,
-            lastUpdatedAt: nowIso
+            lastUpdatedHeight: height
         }).where({ address }));
     }
 
@@ -813,8 +814,8 @@ export class BlockProcessor {
             return { txType: 'system', isShielded: false, isSystem: true };
         }
 
-        const indices = parseExtrinsicCallIndices(hex);
-        if (indices) return this.mapPalletCall(indices.palletIndex, indices.callIndex, palletMap);
+        const call = parseExtrinsicCall(hex);
+        if (call) return this.mapPalletCall(call.palletIndex, call.callIndex, palletMap);
 
         // Not parseable, so guess by length.
         if (hex.length < 100) {
@@ -828,18 +829,14 @@ export class BlockProcessor {
         return Math.ceil(cleanHex.length / 2);
     }
 
-    private toContractActionType(txType: string): 'DEPLOY' | 'CALL' | 'UPDATE' | null {
+    private toContractActionType(txType: TxType): ContractAction['actionType'] | null {
         if (txType === 'contract_deploy') return 'DEPLOY';
         if (txType === 'contract_call') return 'CALL';
         if (txType === 'contract_update') return 'UPDATE';
         return null;
     }
 
-    private mapPalletCall(palletIndex: number, callIndex: number, palletMap: Map<number, PalletMapping> = this.defaultPalletMap): {
-        txType: string;
-        isShielded: boolean;
-        isSystem: boolean;
-    } {
+    private mapPalletCall(palletIndex: number, callIndex: number, palletMap: Map<number, PalletMapping> = this.defaultPalletMap): ExtrinsicClassification {
         const entry = palletMap.get(palletIndex);
         if (!entry) {
             return { txType: 'unknown', isShielded: false, isSystem: false };
@@ -868,7 +865,7 @@ export class BlockProcessor {
         return bytesToHex(hash);
     }
 
-    private async getEventRegistry(blockHash: string, specVersion: number): Promise<TypeRegistry | undefined> {
+    private async getEventRegistry(blockHash: string, specVersion: number): Promise<TypeRegistry> {
         // 0 is a valid specVersion, so no falsy check.
         if (!Number.isInteger(specVersion) || specVersion < 0) {
             throw new Error(`Invalid runtime specVersion ${String(specVersion)} for block ${blockHash}`);
@@ -879,7 +876,7 @@ export class BlockProcessor {
         try {
             metadataHex = await this.nodeProvider.getMetadata(blockHash);
         } catch (err) {
-            throw new Error(`Runtime metadata unavailable for block ${blockHash} (specVersion ${specVersion}): ${(err as Error).message}`, { cause: err });
+            throw new Error(`Runtime metadata unavailable for block ${blockHash} (specVersion ${specVersion}): ${errorMessage(err)}`, { cause: err });
         }
         if (typeof metadataHex !== 'string' || !metadataHex.startsWith('0x') || metadataHex.length < 4) {
             // An empty answer comes from a pruned or lagging node, so it is treated as temporary.
@@ -890,7 +887,7 @@ export class BlockProcessor {
             registry = new TypeRegistry();
             registry.setMetadata(new Metadata(registry, metadataHex as `0x${string}`));
         } catch (err) {
-            throw new Error(`Runtime metadata for block ${blockHash} (specVersion ${specVersion}) does not decode: ${(err as Error).message}`, { cause: err });
+            throw new Error(`Runtime metadata for block ${blockHash} (specVersion ${specVersion}) does not decode: ${errorMessage(err)}`, { cause: err });
         }
         // Registry and pallet map are cached together, so a block is always classified
         // with the pallet map of the runtime that produced it.
@@ -901,7 +898,7 @@ export class BlockProcessor {
     private palletMapFromMetadata(registry: TypeRegistry, specVersion: number): Map<number, PalletMapping> {
         let pallets: ReadonlyArray<PalletEntry>;
         try { pallets = registry.metadata?.pallets ?? []; } catch (err) {
-            throw new Error(`Runtime metadata for specVersion ${specVersion} exposes no readable pallet list (unsupported metadata representation): ${(err as Error).message}`, { cause: err });
+            throw new Error(`Runtime metadata for specVersion ${specVersion} exposes no readable pallet list (unsupported metadata representation): ${errorMessage(err)}`, { cause: err });
         }
         if (!Array.isArray(pallets) || pallets.length === 0) {
             throw new Error(`Runtime metadata for specVersion ${specVersion} lists no pallets (unsupported metadata representation); refusing to classify with the default pallet indices`);
@@ -919,23 +916,22 @@ export class BlockProcessor {
     // Its UTXOs and balance changes would otherwise be missing for good.
     private decodeBlockEvents(
         rawEvents: string | null | undefined,
-        registry: TypeRegistry | undefined,
-        where: string = '',
-        extrinsicCount: number = 0
+        registry: TypeRegistry,
+        where: string,
+        extrinsicCount: number
     ): Map<number, ExtrinsicEvents> | null {
-        if (!rawEvents || !registry) {
+        if (!rawEvents) {
             if (extrinsicCount === 0) return null;
-            if (!rawEvents) throw new Error(`No System.Events for ${where || 'block'} with ${extrinsicCount} extrinsic(s) (pruned or racing node)`);
-            throw new Error(`No runtime metadata registry to decode System.Events for ${where || 'block'}`);
+            throw new Error(`No System.Events for ${where} with ${extrinsicCount} extrinsic(s) (pruned or racing node)`);
         }
         try {
             return readBlockEvents(registry.createType<Vec<EventRecord>>('Vec<EventRecord>', rawEvents));
         } catch (err) {
-            throw new Error(`System.Events of ${where || 'block'} do not decode: ${(err as Error).message}`, { cause: err });
+            throw new Error(`System.Events of ${where} do not decode: ${errorMessage(err)}`, { cause: err });
         }
     }
 
-    private specVersionFromBatch(rv: { specVersion?: unknown } | null | undefined, where: string): number {
+    private validSpecVersion(rv: { specVersion?: unknown } | null | undefined, where: string): number {
         const raw = rv?.specVersion;
         const v = typeof raw === 'number' ? raw
             : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw)
@@ -949,7 +945,7 @@ export class BlockProcessor {
         try {
             return (await this.nodeProvider.getStorage(BlockProcessor.TIMESTAMP_STORAGE_KEY, blockHash)) ?? null;
         } catch (err) {
-            log.warn(`Failed to read on-chain timestamp for ${blockHash}: ${(err as Error).message}`);
+            log.warn(`Failed to read on-chain timestamp for ${blockHash}: ${errorMessage(err)}`);
             return null;
         }
     }
@@ -958,17 +954,17 @@ export class BlockProcessor {
         try {
             return (await this.nodeProvider.getStorage(BlockProcessor.LAST_RUNTIME_UPGRADE_STORAGE_KEY, blockHash)) ?? null;
         } catch (err) {
-            log.warn(`Failed to read LastRuntimeUpgrade for ${blockHash}: ${(err as Error).message}`);
+            log.warn(`Failed to read LastRuntimeUpgrade for ${blockHash}: ${errorMessage(err)}`);
             return null;
         }
     }
 
-    // Asks the node for the runtime version once per `System.LastRuntimeUpgrade` value, because the call is expensive.
-    // An upgrade block still carries the old value. A differing node answer is used for that block only and not cached.
-    // Without a stored value, the node is asked for every block.
-    private async resolveSpecVersion(upgradeHex: string | null | undefined, blockHash: string, where: string): Promise<number> {
+    // `System.LastRuntimeUpgrade` names the runtime that ran the block. The node is asked once per value, because the call is expensive.
+    // An upgrade block that ran on the old runtime already holds the new code, so the node names the new one.
+    // Such a block is read with the metadata of its parent. Without a stored value, the node is asked for every block.
+    private async resolveSpecVersion(upgradeHex: string | null | undefined, blockHash: string, parentHash: string, where: string): Promise<BlockRuntime> {
         if (typeof upgradeHex !== 'string' || !/^0x[0-9a-fA-F]{2,}$/.test(upgradeHex)) {
-            return this.getProtocolVersion(blockHash, where);
+            return { specVersion: await this.getProtocolVersion(blockHash, where), metadataAt: blockHash };
         }
         let lookup = this.specVersionByUpgrade.get(upgradeHex);
         if (!lookup) {
@@ -977,9 +973,9 @@ export class BlockProcessor {
                 answer: this.getProtocolVersion(blockHash, where).then(specVersion => {
                     const decoded = BlockProcessor.decodeLastRuntimeUpgrade(upgradeHex);
                     if (decoded !== null && decoded !== specVersion) {
-                        log.warn(`LastRuntimeUpgrade at ${where} decodes to specVersion ${decoded}, node reports ${specVersion}; using the node's for this block only`);
+                        log.warn(`LastRuntimeUpgrade at ${where} names specVersion ${decoded}, the code in its state is ${specVersion}; the block ran on ${decoded} and is read with the metadata of its parent`);
                         if (this.specVersionByUpgrade.get(upgradeHex) === fresh) this.specVersionByUpgrade.delete(upgradeHex);
-                        return { specVersion, agreed: false };
+                        return { specVersion: decoded, agreed: false };
                     }
                     log.info(`Runtime specVersion ${specVersion} first seen at ${where}`);
                     return { specVersion, agreed: true };
@@ -993,9 +989,10 @@ export class BlockProcessor {
             lookup = fresh;
         }
         const { specVersion, agreed } = await lookup.answer;
-        // A differing answer applies only to the block that asked. Other blocks ask for themselves.
-        if (agreed || lookup.blockHash === blockHash) return specVersion;
-        return this.getProtocolVersion(blockHash, where);
+        if (agreed) return { specVersion, metadataAt: blockHash };
+        if (lookup.blockHash === blockHash) return { specVersion, metadataAt: parentHash };
+        // A differing answer belongs to the block that asked. Any other block asks for itself.
+        return this.resolveSpecVersion(upgradeHex, blockHash, parentHash, where);
     }
 
     /** Reads `spec_version` from a SCALE `LastRuntimeUpgradeInfo`. Null if the bytes do not decode. */
@@ -1010,15 +1007,15 @@ export class BlockProcessor {
         }
     }
 
-    /** The expensive call. Used only for the first block of each runtime.
-     *  Asked at the block's own hash, never its parent's: the node applies an upgrade at the start of a block, so that block's own state names the runtime that wrote its events. */
+    /** The expensive call. Used only for the first block of each `LastRuntimeUpgrade` value.
+     *  Asked at the block's own hash, because the node applies an upgrade at the start of a block. `resolveSpecVersion` handles an older upgrade block. */
     private async getProtocolVersion(blockHash: string, where: string = `block ${blockHash}`): Promise<number> {
         let rv: { specVersion?: number } | null | undefined;
         try {
             rv = await this.nodeProvider.getRuntimeVersion(blockHash);
         } catch (err) {
-            throw new Error(`No runtime version for ${where}: ${(err as Error).message}`, { cause: err });
+            throw new Error(`No runtime version for ${where}: ${errorMessage(err)}`, { cause: err });
         }
-        return this.specVersionFromBatch(rv, where);
+        return this.validSpecVersion(rv, where);
     }
 }

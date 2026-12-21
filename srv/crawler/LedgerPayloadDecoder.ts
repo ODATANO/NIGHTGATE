@@ -7,8 +7,9 @@ import { parseExtrinsicCall } from '../utils/scale';
 import { extractLedgerPayload, carriesShieldedCoins, carriesProof, callFreeTxType, type LedgerPayloadFacts } from './ledger-payload';
 import { readCapBinary } from './cap-binary';
 import { replaceTransactionIdentifiers } from './transaction-identifiers';
-import { advancePassCursor, blocksInRange, readPassWindow, windowIsEmpty, writeInGeneration, PassPause, type PassPosition } from './cursor-pass';
+import { advancePassCursor, blocksInRange, pairInOrder, readPassWindow, runPassLoop, windowIsEmpty, writeInGeneration, PassPause, type PassPosition } from './cursor-pass';
 import { WorkerRpcUnansweredError } from '../midnight/worker-rpc/client';
+import { errorMessage } from '../utils/errors';
 import { Transactions, ContractActions, type Transaction, type ContractAction } from '#cds-models/midnight';
 import type { DbRunner, Row } from '../utils/db-types';
 
@@ -36,8 +37,7 @@ export interface DecodeRunResult {
 
 const EMPTY_RUN: DecodeRunResult = { blocks: 0, transactions: 0, decoded: 0, absent: 0, failed: 0 };
 
-/** Mirrors the PayloadDecodeState enum in db/types.cds. */
-type DecodeState = 'decoded' | 'absent' | 'failed';
+type DecodeState = NonNullable<Transaction['payloadDecode']>;
 
 /** How often one transaction may leave the worker without an answer before it is stored as failed. */
 const MAX_UNANSWERED_TRIES = 3;
@@ -58,17 +58,15 @@ export class LedgerPayloadDecoder {
     start(): void {
         if (this.running) return;
         this.running = true;
-        this.loop = (async () => {
-            while (this.running) {
-                let progressed = 0;
-                try {
-                    progressed = (await this.runOnce()).blocks;
-                } catch (err) {
-                    log.warn(`ledger payload decode pass failed: ${(err as Error).message}`);
-                }
-                await this.pause.sleep(progressed > 0 ? this.config.intervalMs : this.config.intervalMs * 4);
+        this.loop = runPassLoop(this.pause, () => this.running, async () => {
+            let progressed = 0;
+            try {
+                progressed = (await this.runOnce()).blocks;
+            } catch (err) {
+                log.warn(`ledger payload decode pass failed: ${errorMessage(err)}`);
             }
-        })();
+            return progressed > 0 ? this.config.intervalMs : this.config.intervalMs * 4;
+        });
     }
 
     async stop(): Promise<void> {
@@ -128,14 +126,14 @@ export class LedgerPayloadDecoder {
         // All transactions of the block are decoded, even ones decoded before.
         // Only the cursor decides what is decoded, so resetting it decodes the range again.
         const rows: Row<Transaction, 'ID'>[] = await this.db.run(
-            SELECT.from(Transactions).columns('ID', 'raw', 'payloadDecode', 'transactionType', 'txType', 'isShielded', 'hasProof', 'protocolVersion')
+            SELECT.from(Transactions).columns('ID', 'raw', 'transactionType', 'txType', 'isShielded', 'hasProof', 'protocolVersion')
                 .where({ block_ID: blockId })
         ) || [];
         if (rows.length === 0) return EMPTY_RUN;
 
         // Decoding is slow and must not keep a database transaction open.
         // So everything is decoded first and written afterwards.
-        const updates: Array<{ id: string; facts: LedgerPayloadFacts | null; state: DecodeState; txType?: string | null; unknownFlags?: boolean }> = [];
+        const updates: Array<{ id: string; facts: LedgerPayloadFacts | null; state: DecodeState; txType?: Transaction['txType']; unknownFlags?: boolean }> = [];
         const result: DecodeRunResult = { ...EMPTY_RUN, transactions: rows.length };
 
         for (const row of rows) {
@@ -147,9 +145,9 @@ export class LedgerPayloadDecoder {
                 continue;
             }
             // An undecodable transaction has unknown flags, so they become null, not false.
-            const unknownFlags = (row as { isShielded?: boolean | null }).isShielded != null || (row as { hasProof?: boolean | null }).hasProof != null;
+            const unknownFlags = row.isShielded != null || row.hasProof != null;
             const buf = await readCapBinary(row.raw);
-            const call = buf ? parseExtrinsicCall('0x' + buf.toString('hex')) : null;
+            const call = buf ? parseExtrinsicCall(buf) : null;
             const payload = call ? extractLedgerPayload(call.buf, call.argsOffset) : null;
             if (!payload) {
                 updates.push({ id: row.ID, facts: null, state: 'absent', unknownFlags });
@@ -157,13 +155,13 @@ export class LedgerPayloadDecoder {
                 continue;
             }
             try {
-                updates.push({ id: row.ID, facts: await this.config.decode(payload, row.protocolVersion ?? null), state: 'decoded', txType: (row as { txType?: string | null }).txType });
+                updates.push({ id: row.ID, facts: await this.config.decode(payload, row.protocolVersion ?? null), state: 'decoded', txType: row.txType });
                 this.unansweredTries.delete(row.ID);
                 result.decoded++;
             } catch (err) {
                 // A worker that gave no answer says nothing about the payload. The pass ends and tries this block again.
                 if (err instanceof WorkerRpcUnansweredError && this.mayTryAgain(row.ID)) throw err;
-                log.warn(`transaction ${row.ID}: ledger payload did not decode: ${(err as Error).message}`);
+                log.warn(`transaction ${row.ID}: ledger payload did not decode: ${errorMessage(err)}`);
                 updates.push({ id: row.ID, facts: null, state: 'failed', unknownFlags });
                 result.failed++;
             }
@@ -177,7 +175,7 @@ export class LedgerPayloadDecoder {
         return written ? result : null;
     }
 
-    private async applyFacts(tx: DbRunner, transactionId: string, facts: LedgerPayloadFacts | null, state: DecodeState, storedTxType?: string | null, unknownFlags = false): Promise<void> {
+    private async applyFacts(tx: DbRunner, transactionId: string, facts: LedgerPayloadFacts | null, state: DecodeState, storedTxType?: Transaction['txType'], unknownFlags = false): Promise<void> {
         if (!facts) {
             await tx.run(UPDATE.entity(Transactions).set({
                 payloadDecode: state,
@@ -215,37 +213,16 @@ export class LedgerPayloadDecoder {
         ) || [];
         if (actions.length === 0) return;
 
-        const ours = new Map<string | null, Row<ContractAction, 'ID' | 'contractAddress'>[]>();
-        for (const action of actions) {
-            const list = ours.get(action.contractAddress) ?? [];
-            list.push(action);
-            ours.set(action.contractAddress, list);
-        }
-        const declared = new Map<string, string[]>();
-        for (const entry of facts.contractActions) {
-            if (!entry.entryPoint) continue;
-            const list = declared.get(entry.address) ?? [];
-            list.push(entry.entryPoint);
-            declared.set(entry.address, list);
-        }
-
-        for (const [address, mine] of ours) {
-            const names = address === null ? undefined : declared.get(address);
-            if (!names || names.length !== mine.length) {
-                if (names) {
-                    log.debug(
-                        `transaction ${transactionId}: ${mine.length} indexed call(s) on ${address} against ` +
-                        `${names.length} declared; circuit names not assigned`
-                    );
-                }
-                continue;
-            }
-            for (let i = 0; i < mine.length; i++) {
-                await tx.run(UPDATE.entity(ContractActions).set({ circuit: names[i] }).where({ ID: mine[i].ID }));
-            }
+        const pairs = pairInOrder(
+            actions, facts.contractActions,
+            action => action.contractAddress,
+            declared => declared.entryPoint ? declared.address : null,
+            (address, mine, named) => log.debug(`transaction ${transactionId}: ${mine} indexed call(s) on ${address} against ${named} declared; circuit names not assigned`)
+        );
+        for (const { mine: action, theirs: declared } of pairs) {
+            await tx.run(UPDATE.entity(ContractActions).set({ circuit: declared.entryPoint }).where({ ID: action.ID }));
         }
     }
-
 
     private setCursor(expected: PassPosition, height: number): Promise<boolean> {
         return advancePassCursor(this.db, 'lastDecodedHeight', expected, height, 'ledger payload decode');

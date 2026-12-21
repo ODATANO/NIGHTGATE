@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { toBigInt, toInt, int64ResultAsText, attachInt64Results } from '../../srv/utils/numbers';
+import { toBigInt, toInt, exactNumbersAsText, attachExactNumberAnswers } from '../../srv/utils/numbers';
 
 describe('toInt', () => {
     it('coerces numbers and numeric strings, everything else to 0', () => {
@@ -27,7 +27,7 @@ describe('toBigInt', () => {
     });
 });
 
-describe('int64ResultAsText', () => {
+describe('exactNumbersAsText', () => {
     const int64 = { type: 'cds.Integer64' };
     const answer = {
         elements: {
@@ -42,27 +42,55 @@ describe('int64ResultAsText', () => {
         const result = {
             height: 7, attempt: 2, hash: 'ab', block: { height: 2 ** 40, note: '12' }, rows: [{ index: 1 }, { index: 2n }], heights: [3, '4', null], extra: 9
         };
-        expect(int64ResultAsText(result, answer)).toBe(result);
+        expect(exactNumbersAsText(result, answer)).toBe(result);
         expect(result).toEqual({
             height: '7', attempt: 2, hash: 'ab', block: { height: '1099511627776', note: '12' }, rows: [{ index: '1' }, { index: '2' }], heights: ['3', '4', null], extra: 9
         });
     });
 
     it('keeps text, null and a value that is no integer as they are', () => {
-        expect(int64ResultAsText({ height: '7' }, answer)).toEqual({ height: '7' });
-        expect(int64ResultAsText({ height: null }, answer)).toEqual({ height: null });
-        expect(int64ResultAsText({ height: NaN }, answer)).toEqual({ height: NaN });
-        expect(int64ResultAsText(5, int64)).toBe('5');
-        expect(int64ResultAsText(5, undefined)).toBe(5);
-        expect(int64ResultAsText([{ height: 1 }], answer)).toEqual([{ height: '1' }]);
+        expect(exactNumbersAsText({ height: '7' }, answer)).toEqual({ height: '7' });
+        expect(exactNumbersAsText({ height: null }, answer)).toEqual({ height: null });
+        expect(exactNumbersAsText({ height: NaN }, answer)).toEqual({ height: NaN });
+        expect(exactNumbersAsText(5, int64)).toBe('5');
+        expect(exactNumbersAsText(5, undefined)).toBe(5);
+        expect(exactNumbersAsText([{ height: 1 }], answer)).toEqual([{ height: '1' }]);
     });
 });
 
-describe('attachInt64Results', () => {
+describe('exactNumbersAsText for Decimal', () => {
+    const asText = (value: unknown, scale?: number) => exactNumbersAsText(value, { type: 'cds.Decimal', ...(scale === undefined ? {} : { scale }) });
+
+    it('writes a Decimal with a scale with exactly that many digits, as the database layer does', () => {
+        expect(asText(1.5, 2)).toBe('1.50');
+        expect(asText(0, 2)).toBe('0.00');
+        expect(asText(-3, 2)).toBe('-3.00');
+        expect(asText(12.345, 1)).toBe('12.3');
+        expect(asText(7.6, 0)).toBe('8');
+        expect(asText(5n, 2)).toBe('5.00');
+    });
+
+    it('writes a Decimal without a scale without trailing zeros and without an exponent', () => {
+        expect(asText(1.5)).toBe('1.5');
+        expect(asText(42)).toBe('42');
+        expect(asText(1.5e-7)).toBe('0.00000015');
+        expect(asText(-2e-9)).toBe('-0.000000002');
+        expect(asText(1e21)).toBe('1000000000000000000000');
+        expect(asText(2n ** 70n)).toBe('1180591620717411303424');
+    });
+
+    it('keeps text, null and a value that is no finite number as they are', () => {
+        expect(asText('1.50', 2)).toBe('1.50');
+        expect(asText(null)).toBeNull();
+        expect(asText(Infinity)).toBe(Infinity);
+    });
+});
+
+describe('attachExactNumberAnswers', () => {
     it('answers a function that returns a bare Integer64 with text', async () => {
         let after: ((result: unknown, req: { event: string; results?: unknown }) => void) | undefined;
         const srv = { after: (_: string, fn: typeof after) => { after = fn; }, actions: { getHeight: { returns: { type: 'cds.Integer64' } } } };
-        attachInt64Results(srv as never);
+        attachExactNumberAnswers(srv as never);
         const req: { event: string; results?: unknown } = { event: 'getHeight', results: 9007199254740993n };
         after!(req.results, req);
         expect(req.results).toBe('9007199254740993');

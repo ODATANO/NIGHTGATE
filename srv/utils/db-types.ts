@@ -1,5 +1,4 @@
 // Minimal database types that fit `cds.db`, a CAP transaction and a test stub.
-// SPDX-License-Identifier: Apache-2.0
 
 import type cds from '@sap/cds';
 

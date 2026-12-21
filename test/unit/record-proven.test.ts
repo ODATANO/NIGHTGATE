@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { recordProven } from '../../srv/submission/handlers';
+import { recordProven } from '../../srv/submission/actions/common';
 import { WorkflowReconciliationRequiredError } from '../../srv/submission/background-jobs';
 import { __setLockContentionBackoffForTests, __resetLockContentionBackoffForTests } from '../../srv/submission/db-write-retry';
 

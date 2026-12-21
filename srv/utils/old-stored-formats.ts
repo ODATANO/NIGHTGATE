@@ -1,14 +1,18 @@
 // Finds stored rows in formats this version no longer reads. Reads only, decrypts nothing.
-// SPDX-License-Identifier: Apache-2.0
 
 import { BOUND_ENVELOPE_VERSION } from './crypto';
 import { ENVELOPE_COLUMNS } from './encryption-rewrap';
-import { countIn, type DbService } from './db-types';
+import { countIn } from './db-types';
 
 export interface OldStoredFormat {
     name: string;
     rows: number;
     fix: string;
+}
+
+/** A database that answers plain SQL: the CAP service at start-up, a driver's client in an operator tool. */
+export interface SqlRunner {
+    run(sql: string): Promise<unknown>;
 }
 
 /** Tables whose rows carry `keyScheme`. A row without it was written before the per-account data key. */
@@ -25,13 +29,15 @@ const BASE64_TAG = 'bWlkbmlnaHQ6';
 
 const REWRAP_WITH_0_46 = 'Run nightgate-rewrap-keys of 0.46.x until it reports no legacy rows, then update.';
 
-async function countWhere(db: DbService, table: string, where: string): Promise<number> {
+const JOB_WITHOUT_COMMAND = 'commandVersion IS NULL OR command IS NULL OR commandEncoding IS NULL OR requestedBy IS NULL OR sessionId IS NULL';
+
+async function countWhere(db: SqlRunner, table: string, where: string): Promise<number> {
     const rows: unknown = await db.run(`SELECT count(*) AS count FROM ${table} WHERE ${where}`);
     return countIn(Array.isArray(rows) ? rows[0] : rows);
 }
 
 /** Every old format with its number of rows. Empty on a database this version reads completely. */
-export async function findOldStoredFormats(db: DbService, kind: string): Promise<OldStoredFormat[]> {
+export async function findOldStoredFormats(db: SqlRunner, kind: string): Promise<OldStoredFormat[]> {
     const found: OldStoredFormat[] = [];
     const add = (name: string, rows: number, fix: string) => { if (rows > 0) found.push({ name, rows, fix }); };
 
@@ -53,6 +59,8 @@ export async function findOldStoredFormats(db: DbService, kind: string): Promise
         "Write the addresses of midnight_PrivateStates and midnight_ContractSigningKeys in lowercase without 0x: UPDATE <table> SET contractAddress = lower(contractAddress), then remove a leading 0x.");
     add('per-action-contract-state', await countWhere(db, 'midnight_ContractActions', 'state IS NOT NULL AND stateHash IS NULL'),
         'Run scripts/compact-contract-state.mjs with the server stopped.');
+    add('job-without-command', await countWhere(db, 'midnight_BackgroundJobs', JOB_WITHOUT_COMMAND),
+        `Delete the finished jobs that releases before 0.9 stored without a command, none of them can run: DELETE FROM midnight_BackgroundJobs WHERE ${JOB_WITHOUT_COMMAND}.`);
     if (/postgres/i.test(kind)) {
         let base64 = 0;
         for (const [table, column] of BINARY_COLUMNS) {
@@ -61,4 +69,9 @@ export async function findOldStoredFormats(db: DbService, kind: string): Promise
         add('postgres-base64-binary', base64, 'Run the repair for binary columns in docs/operations.md.');
     }
     return found;
+}
+
+/** The refusal for rows in old formats, the same at start-up and before a schema deploy. */
+export function describeOldStoredFormats(found: readonly OldStoredFormat[]): string {
+    return `The database holds rows in a format this version does not read: ${found.map(o => `${o.name} (${o.rows} rows). ${o.fix}`).join(' ')}`;
 }

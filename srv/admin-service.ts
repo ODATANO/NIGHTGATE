@@ -1,44 +1,30 @@
 import cds from '@sap/cds';
-const { SELECT, UPDATE } = cds.ql;
-
-import { decrypt, getEncryptionKey } from './utils/crypto';
-import { walletSessionViewingKeyBinding } from './utils/envelope-bindings';
+import { getEncryptionKey } from './utils/crypto';
 import { exportContractSigningKeyForSession, SigningKeyExportError } from './submission/signing-key-export';
-import { deriveAccountId } from './submission/wallet-material-factory';
-import { evictWalletFacade } from './submission/wallet-facade-builder';
-import { withKeyedLock } from './utils/keyed-lock';
-
+import { runWithoutAmbientTx } from './submission/background-jobs';
 import { WalletSessions, BackgroundJobs, type WalletSession } from '#cds-models/midnight';
 import { listContracts, registerContractAtRuntime, unregisterContractAtRuntime, ContractRegistrationError } from './submission/contract-registrations';
 import { walletCpuProfile } from './midnight/wallet-worker-client';
 import { PROFILE_ROOT, profileCurrentThread, resolveProfileDir } from './midnight/cpu-profile';
-import { getConfiguredNightgateNetwork } from './utils/nightgate-config';
+import { recordedNetworkId } from './submission/actions/common';
 import { reconcileNightBalances } from './crawler/night-balance-reconcile';
-import { redecodeFromHeight, RedecodeError } from './crawler/redecode';
+import { redecodeFromHeight } from './crawler/redecode';
 import { describeSponsorPolicy } from './sessions/agent-grants';
-
+import { closedSession, evictSessionFacade, forgetClosedSessions } from './sessions/wallet-session-lifecycle';
 import { NightgateError, SessionNotFoundError, errorMessage } from './utils/errors';
 import { affectedRows, countIn, type Row } from './utils/db-types';
 import { normalizeHttpError } from './utils/http-errors';
 import { attachHexInput } from './utils/hex-input';
-import { attachInt64Results } from './utils/numbers';
+import { attachExactNumberAnswers } from './utils/numbers';
 import { attachReadLimits } from './utils/runtime-gate';
-import { exportContractSigningKey, getJobStats, getSponsorPolicy, invalidateSession, profileWorker, registerContract, unregisterContract, reconcileNightBalances as reconcileNightBalancesAction, redecodeFromHeight as redecodeFromHeightAction } from '#cds-models/NightgateAdminService';
+import {
+    exportContractSigningKey, getJobStats, getSponsorPolicy, invalidateAllSessions, invalidateSession, profileWorker, registerContract, unregisterContract,
+    listContracts as listContractsAction, reconcileNightBalances as reconcileNightBalancesAction, redecodeFromHeight as redecodeFromHeightAction
+} from '#cds-models/NightgateAdminService';
 
-/** Drops the cached in-memory wallet of a session, so its secret keys leave RAM too.
- * Errors are ignored and never block the invalidation. */
-async function evictSessionFacade(session: { sessionId: string; encryptedViewingKey?: string | null }): Promise<void> {
-    try {
-        if (session.encryptedViewingKey) {
-            const vk = decrypt(session.encryptedViewingKey, getEncryptionKey(), walletSessionViewingKeyBinding(session.sessionId));
-            const accountId = deriveAccountId(vk);
-            // Drops the wallet for the whole account, even if other sessions share it.
-            cds.log('nightgate:admin').info('force-evicting facade', accountId.slice(0, 16));
-            // Takes the build lock. Otherwise a build in progress could put the wallet back right after the evict.
-            await withKeyedLock(accountId, () => evictWalletFacade(accountId));
-        }
-    } catch { /* best-effort */ }
-}
+const { SELECT, UPDATE } = cds.ql;
+
+const isText = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
 
 export default class NightgateAdminService extends cds.ApplicationService {
     private db!: cds.DatabaseService;
@@ -47,7 +33,7 @@ export default class NightgateAdminService extends cds.ApplicationService {
         this.on('error', normalizeHttpError);
         attachReadLimits(this);
         attachHexInput(this);
-        attachInt64Results(this);
+        attachExactNumberAnswers(this);
         this.db = await cds.connect.to('db');
 
         this.on(reconcileNightBalancesAction, async (req) => {
@@ -55,15 +41,7 @@ export default class NightgateAdminService extends cds.ApplicationService {
             return reconcileNightBalances(this.db, { address, after, limit });
         });
 
-        this.on(redecodeFromHeightAction, async (req) => {
-            const { height } = req.data;
-            try {
-                return await redecodeFromHeight(this.db, height);
-            } catch (err) {
-                if (err instanceof RedecodeError) return req.reject(400, err.message);
-                throw err;
-            }
-        });
+        this.on(redecodeFromHeightAction, async (req) => redecodeFromHeight(this.db, req.data.height));
 
         this.on(getSponsorPolicy, async (req) => {
             const { grantId } = req.data;
@@ -123,7 +101,7 @@ export default class NightgateAdminService extends cds.ApplicationService {
             };
         });
 
-        this.on('listContracts', async () => listContracts());
+        this.on(listContractsAction, async () => listContracts());
 
         this.on(profileWorker, async (req) => {
             const data = req.data;
@@ -146,20 +124,18 @@ export default class NightgateAdminService extends cds.ApplicationService {
         });
 
         this.on(registerContract, async (req) => {
-            const data = req.data;
-            for (const field of ['name', 'artifactPath', 'zkConfigPath', 'privateStateId'] as const) {
-                if (typeof data[field] !== 'string' || !data[field]!.trim()) return req.reject(400, `${field} is required`);
-            }
+            const { name, artifactPath, zkConfigPath, privateStateId, slotWidth } = req.data;
+            if (!isText(name)) return req.reject(400, 'name is required');
+            if (!isText(artifactPath)) return req.reject(400, 'artifactPath is required');
+            if (!isText(zkConfigPath)) return req.reject(400, 'zkConfigPath is required');
+            if (!isText(privateStateId)) return req.reject(400, 'privateStateId is required');
             try {
-                return await registerContractAtRuntime(this.db, {
-                    name: data.name!, artifactPath: data.artifactPath!, zkConfigPath: data.zkConfigPath!,
-                    privateStateId: data.privateStateId!, slotWidth: data.slotWidth ?? null
-                }, {
+                return await registerContractAtRuntime(this.db, { name, artifactPath, zkConfigPath, privateStateId, slotWidth: slotWidth ?? null }, {
                     registeredBy: req.user?.id,
-                    network: getConfiguredNightgateNetwork(cds.env?.requires?.nightgate) ?? undefined
+                    network: recordedNetworkId() ?? undefined
                 });
             } catch (err) {
-                if (err instanceof ContractRegistrationError) return req.reject(err.status, err.message);
+                if (err instanceof ContractRegistrationError) return req.reject(err);
                 throw err;
             }
         });
@@ -170,7 +146,7 @@ export default class NightgateAdminService extends cds.ApplicationService {
             try {
                 return await unregisterContractAtRuntime(this.db, name.trim());
             } catch (err) {
-                if (err instanceof ContractRegistrationError) return req.reject(err.status, err.message);
+                if (err instanceof ContractRegistrationError) return req.reject(err);
                 throw err;
             }
         });
@@ -182,9 +158,10 @@ export default class NightgateAdminService extends cds.ApplicationService {
                 return req.reject(400, 'sessionId is required');
             }
 
-            const session = await this.db.run(
+            // Outside the request transaction: the evict waits for the wallet's last save, which needs a connection of its own.
+            const session = await runWithoutAmbientTx(() => this.db.run(
                 SELECT.one.from(WalletSessions).where({ sessionId })
-            );
+            ));
 
             if (!session) return req.reject(new SessionNotFoundError(sessionId));
 
@@ -193,15 +170,12 @@ export default class NightgateAdminService extends cds.ApplicationService {
             }
 
             // Deactivate first, so a job still running for the session cannot rebuild the wallet after the evict.
-            await this.db.run(
-                UPDATE.entity(WalletSessions).set({
-                    isActive: false,
-                    disconnectedAt: new Date().toISOString(),
-                    encryptedViewingKey: null,
-                    encryptedSeedKey: null
-                }).where({ sessionId })
-            );
-            await evictSessionFacade(session);
+            const closed = await runWithoutAmbientTx(() => this.db.run(
+                UPDATE.entity(WalletSessions).set(closedSession()).where({ sessionId, isActive: true })
+            ));
+            if (!affectedRows(closed)) return req.reject(409, `Session ${sessionId} is already inactive`);
+            forgetClosedSessions([sessionId]);
+            await evictSessionFacade(session, 'invalidateSession');
             return { sessionId, isActive: false };
         });
 
@@ -212,26 +186,22 @@ export default class NightgateAdminService extends cds.ApplicationService {
                 cds.log('nightgate:admin').info('signing key exported', out.contractAddress.slice(0, 16), 'account', out.accountId.slice(0, 16), 'by', req.user?.id);
                 return out;
             } catch (err) {
-                if (err instanceof SigningKeyExportError) return req.reject(err.status, err.message);
+                if (err instanceof SigningKeyExportError) return req.reject(err);
                 throw err;
             }
         });
 
-        this.on('invalidateAllSessions', async () => {
-            // Read the viewing keys before they are cleared. Evict the wallets after the deactivation.
-            const active: Row<WalletSession, 'sessionId'>[] = (await this.db.run(
+        this.on(invalidateAllSessions, async () => {
+            // Read the viewing keys before they are cleared. Both statements run outside the request transaction, like invalidateSession.
+            const active: Row<WalletSession, 'sessionId'>[] = (await runWithoutAmbientTx(() => this.db.run(
                 SELECT.from(WalletSessions).columns('sessionId', 'encryptedViewingKey').where({ isActive: true })
-            )) || [];
+            ))) || [];
 
-            const result = await this.db.run(
-                UPDATE.entity(WalletSessions).set({
-                    isActive: false,
-                    disconnectedAt: new Date().toISOString(),
-                    encryptedViewingKey: null,
-                    encryptedSeedKey: null
-                }).where({ isActive: true })
-            );
-            for (const s of active) await evictSessionFacade(s);
+            const result = await runWithoutAmbientTx(() => this.db.run(
+                UPDATE.entity(WalletSessions).set(closedSession()).where({ isActive: true })
+            ));
+            forgetClosedSessions(active.map(s => s.sessionId));
+            for (const s of active) await evictSessionFacade(s, 'invalidateAllSessions');
             return { invalidated: affectedRows(result) };
         });
 

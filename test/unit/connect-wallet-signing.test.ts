@@ -1,36 +1,18 @@
-/**
- * Tests for the connectWalletForSigning action.
- *
- * Drives registerWalletSessionHandlers against a stub service that captures
- * handler registrations. Same pattern as submission-handlers.test.ts.
- *
- * The handler kicks off `getOrBuildWalletFacade(...)` as a fire-and-forget
- * Promise to pre-warm the wallet. We mock that here so the unawaited chain
- * resolves synchronously instead of touching the worker RPC + CAP model load,
- * which would hold handles open past test completion.
- */
+/** The connectWalletForSigning action, registered on a stub service that captures the handlers. */
 
-vi.mock('../../srv/submission/wallet-facade-builder', () => ({
-    getOrBuildWalletFacade: vi.fn(async () => ({ facade: {} })),
-    evictWalletFacade: vi.fn(async () => undefined)
-}));
-
-// startJob is exercised in its own suite; here it's collapsed to a stub that
-// returns a predictable jobId so connectWalletForSigning's return-shape
-// assertions can be deterministic. The stub also records the work fn so a
-// test can drive it explicitly if needed.
+// startJob has its own suite. Here it answers a fixed jobId, so the answers of connectWalletForSigning are predictable.
 const mockStartJob = vi.hoisted(() => (vi.fn(async (_args: Record<string, unknown>) => ({ jobId: 'job-prewarm-test', status: 'pending' as const }))));
-vi.mock('../../srv/submission/background-jobs', () => ({
+vi.mock('../../srv/submission/background-jobs', async () => ({
     startJob: (...args: unknown[]) => (mockStartJob as any)(...args),
     registerBackgroundJobProcessor: vi.fn(),
+    registerBackgroundJobReconciliationFinalizer: vi.fn(),
     runWithoutAmbientTx: (fn: () => Promise<unknown>) => fn(),
-    supersedeQueuedJobs: vi.fn(async () => 0)
+    supersedeQueuedJobs: vi.fn(async () => 0),
+    JobAdmissionBusyError: (await vi.importActual<typeof import('../../srv/submission/job-store')>('../../srv/submission/job-store')).JobAdmissionBusyError
 }));
 
-// The fail-closed seed/session consistency check derives the viewing key via
-// the real ESM SDK; stub it to the fixture session's viewing key by default so
-// the happy paths pass, and per-test to something else for the mismatch cases.
-// (The real derivation is pinned in wallet-derivation-real-sdk.test.ts.)
+// The check that seed and session belong together derives the viewing key with the SDK. Stubbed to the fixture
+// session's key, and per test to another key for a mismatch. wallet-derivation-real-sdk.test.ts runs the real derivation.
 const mockDeriveViewingKey = vi.hoisted(() => (vi.fn(async () => 'mn_shield-vk_alice')));
 vi.mock('../../srv/utils/wallet-info', async () => {
     const actual: any = await vi.importActual('../../srv/utils/wallet-info');
@@ -44,92 +26,15 @@ import { registerWalletSessionHandlers } from '../../srv/sessions/wallet-session
 import { __resetRateLimitersForTests } from '../../srv/utils/rate-classes';
 import { encrypt, decrypt, getEncryptionKey } from '../../srv/utils/crypto';
 import { walletSessionSeedBinding, walletSessionViewingKeyBinding } from '../../srv/utils/envelope-bindings';
+import { fakeRequest, fakeService, type FakeRequestOptions } from '../fixtures/fake-request';
+import { fakeDb } from '../fixtures/fake-db';
 
-type Handler = (req: any) => Promise<any>;
-
-function makeFakeService() {
-    const handlers: Record<string, Handler> = {};
-    return {
-        handlers,
-        on: vi.fn((arg1: any, arg2: any, arg3?: any) => {
-            // wallet-sessions.ts calls `srv.on(name, fn)` AND `srv.on(name, entity, fn)`.
-            if (typeof arg2 === 'function') handlers[arg1] = arg2;
-            else if (typeof arg3 === 'function') handlers[arg1] = arg3;
-        })
-    };
-}
-
-let __ipCounter = 0;
 const TEST_USER_ID = 'test-user';
 
-function makeReq(data: Record<string, unknown>, ip?: string) {
-    // Each request gets a fresh IP unless one is pinned (for the rate-limit test).
-    const clientIp = ip ?? `test-ip-${++__ipCounter}`;
-    return {
-        data,
-        http: { req: { ip: clientIp } },
-        // Sessions are user-bound; handlers read req.user.id.
-        user: { id: TEST_USER_ID },
-        reject: vi.fn((status: number, message: string) => {
-            const err: any = new Error(message);
-            err.status = status;
-            return err;
-        })
-    };
-}
+/** Sessions are bound to a user, so every request carries the one the fake DB seeds. */
+const makeReq = (data: Record<string, unknown>, options: FakeRequestOptions = {}) => fakeRequest(data, { user: { id: TEST_USER_ID }, ...options });
 
-// In-memory fake DB mirroring the cds.ql shape we use.
-function makeFakeDb() {
-    const tables: Record<string, any[]> = { 'midnight.WalletSessions': [] };
-    return {
-        tables,
-        run: vi.fn(async (q: any) => {
-            const cqn = q.cqn || q;
-            if (cqn.SELECT) {
-                const entity = cqn.SELECT.from.ref?.[0] || cqn.SELECT.from;
-                const rows = tables[entity] || [];
-                const where = whereFromCqn(cqn.SELECT.where);
-                const filtered = where ? rows.filter(r => matchRow(r, where)) : rows;
-                return cqn.SELECT.one ? (filtered[0] ?? null) : filtered;
-            }
-            if (cqn.INSERT) {
-                const entity = cqn.INSERT.into.ref?.[0] || cqn.INSERT.into;
-                const entries = Array.isArray(cqn.INSERT.entries) ? cqn.INSERT.entries : [cqn.INSERT.entries];
-                (tables[entity] ??= []).push(...entries);
-                return entries.length;
-            }
-            if (cqn.UPDATE) {
-                const entity = cqn.UPDATE.entity.ref?.[0] || cqn.UPDATE.entity;
-                const rows = tables[entity] || [];
-                const where = whereFromCqn(cqn.UPDATE.where);
-                for (const r of rows) {
-                    if (!where || matchRow(r, where)) Object.assign(r, cqn.UPDATE.data);
-                }
-                return 1;
-            }
-            return null;
-        })
-    };
-}
-
-function matchRow(row: any, where: any): boolean {
-    return Object.keys(where).every(k => row[k] === where[k]);
-}
-
-function whereFromCqn(where: any): any {
-    if (!where) return null;
-    if (Array.isArray(where)) {
-        const out: any = {};
-        for (let i = 0; i < where.length; i++) {
-            const t = where[i];
-            if (t?.ref && where[i + 1] === '=' && where[i + 2]?.val !== undefined) {
-                out[t.ref[0]] = where[i + 2].val;
-            }
-        }
-        return out;
-    }
-    return where;
-}
+const makeFakeDb = () => fakeDb({ 'midnight.WalletSessions': [] });
 
 const VALID_SEED = 'a'.repeat(128); // 64-byte BIP39 seed (128 hex chars)
 
@@ -148,10 +53,10 @@ beforeEach(() => { __resetRateLimitersForTests(); });
 
 describe('connectWalletForSigning: argument validation', () => {
     function setup() {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
         return { srv, db };
     }
 
@@ -171,7 +76,7 @@ describe('connectWalletForSigning: argument validation', () => {
 
     test('rejects non-hex seed', async () => {
         const { srv } = setup();
-        const req = makeReq({ sessionId: 'sess-1', seedHex: 'not-hex!' + 'a'.repeat(56) });
+        const req = makeReq({ sessionId: 'sess-1', seedHex: 'g' + 'a'.repeat(127) });
         await srv.handlers['connectWalletForSigning'](req);
         expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(/hex/));
     });
@@ -197,12 +102,12 @@ describe('connectWalletForSigning: argument validation', () => {
 
 describe('connectWalletForSigning: seed/session consistency (fail-closed)', () => {
     function setup() {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
         mockStartJob.mockClear();
         mockDeriveViewingKey.mockClear();
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
         return { srv, db };
     }
 
@@ -263,11 +168,11 @@ describe('connectWalletForSigning: seed/session consistency (fail-closed)', () =
 
 describe('connectWalletForSigning: state transitions', () => {
     test('encrypts seed, persists encryptedSeedKey, and returns prewarm jobId', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
         mockStartJob.mockClear();
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
         const result = await srv.handlers['connectWalletForSigning'](req);
@@ -282,7 +187,7 @@ describe('connectWalletForSigning: state transitions', () => {
         expect(row.encryptedSeedKey).toBeDefined();
         expect(row.encryptedSeedKey).not.toBe(VALID_SEED); // encrypted, not stored verbatim
         // round-trip, bound to the session row:
-        expect(decrypt(row.encryptedSeedKey, getEncryptionKey(), walletSessionSeedBinding(row.sessionId))).toBe(VALID_SEED);
+        expect(decrypt(String(row.encryptedSeedKey), getEncryptionKey(), walletSessionSeedBinding(String(row.sessionId)))).toBe(VALID_SEED);
 
         // The pre-warm job was scheduled with the right kind + a seed-less
         // request snapshot.
@@ -292,15 +197,14 @@ describe('connectWalletForSigning: state transitions', () => {
         expect(startArgs.sessionId).toBe('sess-1');
         expect(startArgs.request).not.toHaveProperty('seedHex');
         expect(startArgs).toMatchObject({ requestedBy: 'test-user', commandVersion: 1, command: { op: 'prewarm' } });
-        expect(startArgs.work).toBeUndefined();
     });
 
     test('prewarm:false skips the prewarm job but still enables signing', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
         mockStartJob.mockClear();
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED, prewarm: false });
         const result = await srv.handlers['connectWalletForSigning'](req);
@@ -313,16 +217,16 @@ describe('connectWalletForSigning: state transitions', () => {
         });
         // Seed still encrypted + persisted; only the sync job was skipped.
         const row = db.tables['midnight.WalletSessions'][0];
-        expect(decrypt(row.encryptedSeedKey, getEncryptionKey(), walletSessionSeedBinding(row.sessionId))).toBe(VALID_SEED);
+        expect(decrypt(String(row.encryptedSeedKey), getEncryptionKey(), walletSessionSeedBinding(String(row.sessionId)))).toBe(VALID_SEED);
         expect(mockStartJob).not.toHaveBeenCalled();
     });
 
     test('forwards idempotencyKey to startJob when provided', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
         mockStartJob.mockClear();
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED, idempotencyKey: 'idem-pre-1' });
         await srv.handlers['connectWalletForSigning'](req);
@@ -330,33 +234,39 @@ describe('connectWalletForSigning: state transitions', () => {
         expect(mockStartJob.mock.calls[0][0].idempotencyKey).toBe('idem-pre-1');
     });
 
-    test('non-fatal: returns signingEnabled with null jobId if startJob throws', async () => {
-        const srv = makeFakeService();
+    test('a job that does not start fails the request instead of answering without a job', async () => {
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
         mockStartJob.mockClear();
         mockStartJob.mockRejectedValueOnce(new Error('worker offline'));
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        try {
-            const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
-            const result = await srv.handlers['connectWalletForSigning'](req);
-            expect(result).toEqual({
-                sessionId:      'sess-1',
-                signingEnabled: true,
-                jobId:   null,
-                status:  null
-            });
-        } finally {
-            warn.mockRestore();
-        }
+        const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
+        await expect(srv.handlers['connectWalletForSigning'](req)).rejects.toThrow('worker offline');
+    });
+
+    test('a busy job admission answers 503 with its code and Retry-After', async () => {
+        const { JobAdmissionBusyError } = await vi.importActual<typeof import('../../srv/submission/job-store')>('../../srv/submission/job-store');
+        const srv = fakeService();
+        const db = makeFakeDb();
+        seedSession(db);
+        mockStartJob.mockClear();
+        mockStartJob.mockRejectedValueOnce(new JobAdmissionBusyError('connectWalletForSigning'));
+        registerWalletSessionHandlers(srv, db);
+
+        const set = vi.fn();
+        const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED }, { res: { set } });
+        // CAP's reject throws, so the handler stops there.
+        req.reject.mockImplementation((err: unknown) => { throw Object.assign(new Error('rejected'), err); });
+        await expect(srv.handlers['connectWalletForSigning'](req)).rejects.toMatchObject({ status: 503, code: 'JOB_ADMISSION_BUSY', $sanitize: false });
+        expect(set).toHaveBeenCalledWith('Retry-After', '2');
     });
 
     test('404 when session is missing', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb(); // no session inserted
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req = makeReq({ sessionId: 'missing', seedHex: VALID_SEED });
         await srv.handlers['connectWalletForSigning'](req);
@@ -364,10 +274,10 @@ describe('connectWalletForSigning: state transitions', () => {
     });
 
     test('410 when session is expired', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db, { expiresAt: new Date(Date.now() - 1000).toISOString() });
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
         await srv.handlers['connectWalletForSigning'](req);
@@ -375,10 +285,10 @@ describe('connectWalletForSigning: state transitions', () => {
     });
 
     test('404 for a foreign principal: sessions are user-bound', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db); // owned by TEST_USER_ID
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         // A different authenticated principal presents the (leaked) sessionId.
         const req: any = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
@@ -389,10 +299,10 @@ describe('connectWalletForSigning: state transitions', () => {
     });
 
     test('401 for an unauthenticated caller', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req: any = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
         req.user = undefined;
@@ -401,19 +311,18 @@ describe('connectWalletForSigning: state transitions', () => {
     });
 
     test('rate-limited after 10 attempts/hour per principal (default)', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         seedSession(db);
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         // Every request runs as the same user, so the limit applies to all eleven.
-        const PINNED_IP = `rate-test-${Date.now()}`;
         for (let i = 0; i < 10; i++) {
-            const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED }, PINNED_IP);
+            const req = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
             await srv.handlers['connectWalletForSigning'](req);
             expect(req.reject).not.toHaveBeenCalled();
         }
-        const eleventh = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED }, PINNED_IP);
+        const eleventh = makeReq({ sessionId: 'sess-1', seedHex: VALID_SEED });
         await srv.handlers['connectWalletForSigning'](eleventh);
         expect(eleventh.reject).toHaveBeenCalledWith(429, expect.stringMatching(/Rate limited/));
     });
@@ -421,11 +330,11 @@ describe('connectWalletForSigning: state transitions', () => {
 
 describe('disconnectWallet also nukes encryptedSeedKey', () => {
     test('seed key is cleared on explicit disconnect', async () => {
-        const srv = makeFakeService();
+        const srv = fakeService();
         const db = makeFakeDb();
         const encSeed = encrypt(VALID_SEED, getEncryptionKey(), walletSessionSeedBinding('sess-1'));
         seedSession(db, { encryptedSeedKey: encSeed });
-        registerWalletSessionHandlers(srv as any, db);
+        registerWalletSessionHandlers(srv, db);
 
         const req = makeReq({ sessionId: 'sess-1' });
         await srv.handlers['disconnectWallet'](req);

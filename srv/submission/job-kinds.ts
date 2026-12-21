@@ -14,10 +14,10 @@ export interface JobKindTraits {
 }
 
 /** Which executor runs a kind. `wallet` kinds are registered by the wallet session module. */
-export type JobExecutor = 'wallet' | 'contract' | 'mintFactoryToken' | 'sponsorFinalized' | 'sponsorUnbound' | 'reindexDisclosures';
+export type JobExecutor = 'wallet' | 'contract' | 'sponsorFinalized' | 'sponsorUnbound' | 'reindexDisclosures';
 
-/** Bookkeeping that runs once a job whose outcome was unclear is confirmed on-chain. */
-export type JobFinalizer = 'contractProjection' | 'sponsoredSubmission' | 'factoryMint';
+/** Writes the rows and the result of a job whose transaction is confirmed on chain while its executor did not finish. Every kind that sends has one. */
+export type JobFinalizer = 'wallet' | 'contract' | 'sponsored';
 
 export interface JobKindDefinition {
     traits: JobKindTraits;
@@ -32,62 +32,64 @@ export const HEAVY_KIND: JobKindTraits = { heavy: true, workflowParent: false, i
 /** A workflow that proves through its steps. It holds a heavy slot while the steps run. */
 export const WORKFLOW_PARENT_KIND: JobKindTraits = { heavy: true, workflowParent: true, identifierKeyed: false };
 
-const contract = (op: string, traits: JobKindTraits = HEAVY_KIND, finalizer?: JobFinalizer): JobKindDefinition =>
-    ({ traits, executor: 'contract', op, ...(finalizer ? { finalizer } : {}) });
+const contract = (op: string): JobKindDefinition => ({ traits: HEAVY_KIND, executor: 'contract', op, finalizer: 'contract' });
+/** A workflow sends nothing itself. It finishes from its steps. */
+const workflow = (op: string): JobKindDefinition => ({ traits: WORKFLOW_PARENT_KIND, executor: 'contract', op });
 
 export const JOB_KINDS: Readonly<Record<string, JobKindDefinition>> = {
     // Wallet jobs, see srv/sessions/wallet-session-lifecycle.ts.
     connectWalletForSigning: { traits: { ...LIGHT_KIND, serial: true, sessionBound: true }, executor: 'wallet', op: 'prewarm' },
-    registerForDustGeneration: { traits: HEAVY_KIND, executor: 'wallet', op: 'registerDust' },
-    deregisterFromDustGeneration: { traits: HEAVY_KIND, executor: 'wallet', op: 'deregisterDust' },
-    sendToken: { traits: HEAVY_KIND, executor: 'wallet', op: 'sendToken' },
+    registerForDustGeneration: { traits: HEAVY_KIND, executor: 'wallet', op: 'registerDust', finalizer: 'wallet' },
+    deregisterFromDustGeneration: { traits: HEAVY_KIND, executor: 'wallet', op: 'deregisterDust', finalizer: 'wallet' },
+    sendToken: { traits: HEAVY_KIND, executor: 'wallet', op: 'sendToken', finalizer: 'wallet' },
 
     // Contract jobs, see srv/submission/actions/.
     deployContract: contract('deploy'),
     submitContractCall: contract('call'),
-    submitContractCallBatch: contract('callBatch', HEAVY_KIND, 'contractProjection'),
-    mintFactoryToken: { traits: HEAVY_KIND, executor: 'mintFactoryToken', op: 'call', finalizer: 'factoryMint' },
-    anchorDocument: contract('anchorDocument', HEAVY_KIND, 'contractProjection'),
-    grantDisclosure: contract('grantDisclosure', HEAVY_KIND, 'contractProjection'),
-    revokeDisclosure: contract('revokeDisclosure', HEAVY_KIND, 'contractProjection'),
-    registerDocument: contract('registerDocument', HEAVY_KIND, 'contractProjection'),
-    retractAttestation: contract('retract', HEAVY_KIND, 'contractProjection'),
-    purgeExpired: contract('retract', HEAVY_KIND, 'contractProjection'),
+    submitContractCallBatch: contract('callBatch'),
+    mintFactoryToken: contract('call'),
+    anchorDocument: contract('anchorDocument'),
+    grantDisclosure: contract('grantDisclosure'),
+    revokeDisclosure: contract('revokeDisclosure'),
+    registerDocument: contract('registerDocument'),
+    retractAttestation: contract('retract'),
+    purgeExpired: contract('retract'),
     // Retries a failed table update after a submit. Sends nothing to the chain.
     reindexDisclosures: { traits: LIGHT_KIND, executor: 'reindexDisclosures', op: 'reindexDisclosures' },
 
     // Proof workflows and their steps.
-    proveFieldPredicate: contract('fieldPredicateWorkflow', WORKFLOW_PARENT_KIND),
-    proveClaims: contract('fieldPredicateBatchWorkflow', WORKFLOW_PARENT_KIND),
-    proveFieldEquality: contract('fieldEqualityWorkflow', WORKFLOW_PARENT_KIND),
-    proveFieldMembership: contract('fieldMembershipWorkflow', WORKFLOW_PARENT_KIND),
-    proveDocumentIntegrity: contract('documentIntegrityWorkflow', WORKFLOW_PARENT_KIND),
-    proveDocumentDiff: contract('documentDiffWorkflow', WORKFLOW_PARENT_KIND),
+    proveFieldPredicate: workflow('fieldPredicateWorkflow'),
+    proveClaims: workflow('fieldPredicateBatchWorkflow'),
+    proveFieldEquality: workflow('fieldEqualityWorkflow'),
+    proveFieldMembership: workflow('fieldMembershipWorkflow'),
+    proveDocumentIntegrity: workflow('documentIntegrityWorkflow'),
+    proveDocumentDiff: workflow('documentDiffWorkflow'),
     fieldAnchorRoot: contract('call'),
     fieldPredicateProof: contract('call'),
-    fieldPredicateBatchProof: contract('callBatch', HEAVY_KIND, 'contractProjection'),
+    fieldPredicateBatchProof: contract('callBatch'),
     fieldEqualityProof: contract('call'),
     fieldMembershipProof: contract('call'),
     documentIntegrityProof: contract('call'),
     documentDiffProof: contract('call'),
 
     // Paying fees for transactions built elsewhere. An unbound sponsor job proves its own dust spend.
-    buildSponsorable: contract('buildSponsorable'),
+    // Builds without sending, so it has no finalizer.
+    buildSponsorable: { traits: HEAVY_KIND, executor: 'contract', op: 'buildSponsorable' },
     sponsorFinalized: {
-        traits: { heavy: false, workflowParent: false, identifierKeyed: true }, executor: 'sponsorFinalized', finalizer: 'sponsoredSubmission'
+        traits: { heavy: false, workflowParent: false, identifierKeyed: true }, executor: 'sponsorFinalized', finalizer: 'sponsored'
     },
     // Runs in parallel. The worker proves and submits these outside the per-wallet lock,
     // so several jobs can run at once, each on its own dust source.
     sponsorUnbound: {
-        traits: { heavy: true, workflowParent: false, identifierKeyed: true }, executor: 'sponsorUnbound', finalizer: 'sponsoredSubmission'
+        traits: { heavy: true, workflowParent: false, identifierKeyed: true }, executor: 'sponsorUnbound', finalizer: 'sponsored'
     },
     // Takes two swap halves instead of one transaction. After merging them it runs like the job above.
     sponsorSwap: {
-        traits: { heavy: true, workflowParent: false, identifierKeyed: true }, executor: 'sponsorUnbound', finalizer: 'sponsoredSubmission'
+        traits: { heavy: true, workflowParent: false, identifierKeyed: true }, executor: 'sponsorUnbound', finalizer: 'sponsored'
     },
     // Takes a plain transfer with declared terms. Runs like the job above.
     sponsorTransfer: {
-        traits: { heavy: true, workflowParent: false, identifierKeyed: true }, executor: 'sponsorUnbound', finalizer: 'sponsoredSubmission'
+        traits: { heavy: true, workflowParent: false, identifierKeyed: true }, executor: 'sponsorUnbound', finalizer: 'sponsored'
     },
     burnFactoryToken: contract('call')
 };

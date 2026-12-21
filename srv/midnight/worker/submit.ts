@@ -14,12 +14,13 @@ import { asRevertible, dustKeysByEpoch, openTx, sealTx, type FinalizedLedgerTx, 
 import type { BalancingRecipe } from '@midnightntwrk/wallet-sdk-facade';
 import { createPhasedSubmitService, createSdkNodeAdapter, submitPhaseOf, type PhasedSubmitService } from './phased-submit';
 import { BALANCE_SYNC_TIMEOUT_MS, getIndexerTip, pushStateSaveAcked, restoreSaveAckTimeoutMs, waitForGenuineSync, withSessionLocks } from './facades';
-import { indexerQuery } from '../../utils/indexer-graphql';
+import { indexerQuery, TX_OUTCOME_QUERY, txOutcome, type IndexedTxAnswer, type TxOutcome } from '../../utils/indexer-graphql';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { withTimeout } from '../../utils/timeout';
+import type { DeclaredTransfer, SwapTerms, UnshieldedMove } from '../../submission/submit-intent';
 
 /** Refuses a balanced tx with an empty DustActions section, which the node rejects as 1010/117. `revert` frees its coins first. */
-async function refuseEmptyDustActions(finalized: FinalizedLedgerTx, what: string, revert: () => Promise<void>): Promise<void> {
+async function refuseEmptyDustActions(finalized: FinalizedLedgerTx, what: string, revert: () => Promise<unknown>): Promise<void> {
     const dust = describeTxDust(finalized);
     log('info', `${what} dust sections: ${dust.summary}`);
     if (!dust.emptyDustActions) return;
@@ -61,13 +62,15 @@ export function describeTxDust<S extends Signaturish, P extends Proofish, B exte
     }
 }
 
-/** Frees the coins a built but unsent tx reserved. Never throws. */
-export async function revertRecipeBestEffort(entry: Pick<FacadeEntry, 'facade' | 'walletConfiguration'>, txOrRecipe: Revertible | undefined, site: string): Promise<void> {
-    if (!txOrRecipe) return;
+/** Frees the coins a built but unsent tx reserved. Never throws. Answers whether the coins were freed. */
+export async function revertRecipeBestEffort(entry: Pick<FacadeEntry, 'facade' | 'walletConfiguration'>, txOrRecipe: Revertible | undefined, site: string): Promise<boolean> {
+    if (!txOrRecipe) return false;
     try {
         await entry.facade.revert(await asRevertible(txOrRecipe, entry.walletConfiguration));
+        return true;
     } catch (e) {
         log('warn', `${site}: recipe revert failed (coins may stay pending until a fresh resync): ${errorMessage(e)}`);
+        return false;
     }
 }
 
@@ -84,12 +87,12 @@ export async function feeOfDiscardedRecipe(entry: Pick<FacadeEntry, 'facade' | '
 // and restored after such a reject. Nothing reached the chain, so the saved state is still valid.
 
 /** True for rejects that surely never reached the mempool. Not 1013, which means the tx is already there. */
-export function isPreMempoolReject(err: unknown): boolean {
+export function isRejectedBeforePool(err: unknown): boolean {
     return isPreMempoolFailure(classifySubmitFailure(err));
 }
 
 /** An earlier send may still land, so the outcome is unknown. The main thread keeps the tx id and never rebuilds, which could pay the fee twice. */
-export class SubmitOutcomeUnknownError extends Error {
+class SubmitOutcomeUnknownError extends Error {
     readonly identifier: string;
     constructor(identifier: string, cause: unknown) {
         super(`submit outcome unknown: an earlier send of ${identifier.slice(0, 16)} may have reached the node and the indexer does not show it yet; the later attempt failed: ${errorMessage(cause).slice(0, 300)}`, { cause });
@@ -130,7 +133,7 @@ export async function captureDustSnapshot(entry: FacadeEntry, site: string): Pro
 }
 
 /** Swaps in a dust wallet restored from the saved state. Safe in use, because code reaches it via `facade.dust` and submits run one at a time. */
-export async function restoreDustFromSnapshot(entry: FacadeEntry, site: string): Promise<void> {
+async function restoreDustFromSnapshot(entry: FacadeEntry, site: string): Promise<void> {
     const snapshot = entry.preSubmitDustSnapshot;
     entry.preSubmitDustSnapshot = undefined;
     if (!snapshot) return;
@@ -143,7 +146,7 @@ export async function restoreDustFromSnapshot(entry: FacadeEntry, site: string):
         // A periodic save may have stored the broken state meanwhile. Save the restored state now
         // and raise the epoch, so no older save can overwrite it.
         entry.dustEpoch = (entry.dustEpoch ?? 0) + 1;
-        log('info', `${site}: dust sub-wallet restored from pre-build snapshot after pre-mempool reject (leaked in-flight spend discarded, snapshot re-persisted)`);
+        log('info', `${site}: dust sub-wallet restored from pre-build snapshot (leaked in-flight spend discarded, snapshot re-persisted)`);
         try {
             await pushStateSaveAcked(entry.sessionId, entry, { dust: snapshot }, restoreSaveAckTimeoutMs());
             entry.dustRestoresPersisted = (entry.dustRestoresPersisted ?? 0) + 1;
@@ -157,7 +160,7 @@ export async function restoreDustFromSnapshot(entry: FacadeEntry, site: string):
 }
 
 /** Logs the tx size and cost, so a block limit reject shows which limit was hit. Never throws. */
-export async function logTxCost(tx: FinalizedLedgerTx, site: string): Promise<void> {
+async function logTxCost(tx: FinalizedLedgerTx, site: string): Promise<void> {
     try {
         const bytes = typeof tx?.serialize === 'function' ? tx.serialize() : undefined;
         const size = bytes?.length ?? bytes?.byteLength;
@@ -170,7 +173,7 @@ export async function logTxCost(tx: FinalizedLedgerTx, site: string): Promise<vo
                 costSummary = typeof c === 'object' ? JSON.stringify(c, (_k, v) => typeof v === 'bigint' ? v.toString() : v) : String(c);
             }
         } catch (err) {
-            costSummary = `cost() failed: ${(err as Error)?.message}`;
+            costSummary = `cost() failed: ${errorMessage(err)}`;
         }
         log('info', `${site}: pre-submit tx size=${size ?? '?'}B cost=${costSummary.slice(0, 800)}`);
     } catch {
@@ -181,13 +184,13 @@ export async function logTxCost(tx: FinalizedLedgerTx, site: string): Promise<vo
 // After a connection failure the same tx is sent again, because it is still valid.
 // The send may have reached the node anyway, so the indexer is asked first.
 // A tx the node rejected is never sent again.
-export function submitTransportRetries(): number {
+function submitTransportRetries(): number {
     return configNumber('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES');
 }
-export function submitTransportBackoffMs(): number {
+function submitTransportBackoffMs(): number {
     return configMs('NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS');
 }
-export function submitLandedProbeMs(): number {
+function submitLandedProbeMs(): number {
     return configMs('NIGHTGATE_SUBMIT_LANDED_PROBE_MS');
 }
 
@@ -259,7 +262,7 @@ export async function submitWithDustGuard(entry: FacadeEntry, tx: FinalizedLedge
         entry.preSubmitDustSnapshot = undefined;
         return txId;
     } catch (e) {
-        if (isPreMempoolReject(e) || isNothingSent(e)) {
+        if (isRejectedBeforePool(e) || isNothingSent(e)) {
             await restoreDustFromSnapshot(entry, site);
         } else {
             log('info', `${site}: submit failed, NOT classified pre-mempool (dust guard disarmed): ${safeDeepInspect(e, 512).slice(0, 600)}`);
@@ -272,14 +275,14 @@ export async function submitWithDustGuard(entry: FacadeEntry, tx: FinalizedLedge
 // Each submit gets its own pooled client, because the SDK client closes its connection after every submit.
 // A client is reused only after a short wait, because the SDK's disconnect returns before the socket closes.
 // A send that fails on a closing socket is resent once, and a refusal of the resend is looked up on the indexer.
-export let SUBMIT_CLIENT_POOL_MAX = 8;
+let SUBMIT_CLIENT_POOL_MAX = 8;
 let submitClientSettleMs = 2500;
 /** Limit for closing a stuck client. The SDK's close waits for the client's start, which may be what hangs. */
-export const SUBMIT_CLOSE_TIMEOUT_MS = 5000;
-export type SubmitClientSlot = { svc: PhasedSubmitService | null; busy: Promise<unknown> | null; readyAt: number };
-export const submitClientPools = new Map<string, SubmitClientSlot[]>();
-export const submitClientWaiters = new Map<string, number>(); // callers waiting for a client, per node URL
-export type SubmitServiceFactory = (relayURL: URL) => Promise<PhasedSubmitService> | PhasedSubmitService;
+const SUBMIT_CLOSE_TIMEOUT_MS = 5000;
+type SubmitClientSlot = { svc: PhasedSubmitService | null; busy: Promise<unknown> | null; readyAt: number };
+const submitClientPools = new Map<string, SubmitClientSlot[]>();
+const submitClientWaiters = new Map<string, number>(); // callers waiting for a client, per node URL
+type SubmitServiceFactory = (relayURL: URL) => Promise<PhasedSubmitService> | PhasedSubmitService;
 /** Creates the client lazily, so the connect timeout also covers its start. */
 const defaultSubmitServiceFactory: SubmitServiceFactory = (relayURL) => createPhasedSubmitService({
     adapter: () => createSdkNodeAdapter(relayURL, { connectTimeoutMs: SUBMIT_CONNECT_TIMEOUT_MS, sdk: loadNodeClientSdk }),
@@ -291,15 +294,16 @@ export const __submitClientPoolForTests = {
     setMax: (n: number) => { SUBMIT_CLIENT_POOL_MAX = n; },
     setSettleMs: (ms: number) => { submitClientSettleMs = ms; },
     size: (relayURL: URL) => submitClientPools.get(relayURL.toString())?.length ?? 0,
+    waiting: (relayURL: URL) => submitClientWaiters.get(relayURL.toString()) ?? 0,
     reset: () => submitClientPools.clear(),
     setServiceFactory: (factory: SubmitServiceFactory | null) => { submitServiceFactory = factory ?? defaultSubmitServiceFactory; }
 };
 
-export class SubmitWatchTimeoutError extends NightgateError {
+class SubmitWatchTimeoutError extends NightgateError {
     constructor(ms: number) { super('SUBMIT_WATCH_TIMEOUT', `submit watch timed out after ${ms}ms without a final answer from the node`); }
 }
 
-export async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmitService) => Promise<T>, opts: { abandonAfterMs?: number; label?: string } = {}): Promise<T> {
+async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmitService) => Promise<T>, opts: { abandonAfterMs?: number; label?: string } = {}): Promise<T> {
     const key = relayURL.toString();
     let pool = submitClientPools.get(key);
     if (!pool) { pool = []; submitClientPools.set(key, pool); }
@@ -383,20 +387,11 @@ export async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: Phas
 }
 
 /** Finds a tx on the indexer with its ledger result. A block whose call failed is no success. Null when unknown or unreachable. */
-/** The indexer's answer to TX_BLOCK_QUERY, as it comes off the wire. */
-interface TxBlockAnswer {
-    transactions?: Array<{
-        block?: { height?: string | number | null } | null;
-        transactionResult?: { status?: string | null; segments?: Array<{ id: number | string; success?: boolean }> | null } | null;
-    } | null>;
-}
-const TX_BLOCK_QUERY = 'query($offset: TransactionOffset!) { transactions(offset: $offset) { block { height } ... on RegularTransaction { transactionResult { status segments { id success } } } } }';
-
 export async function indexerBlockOfIdentifier(indexerHttpUrl: string, identifier: string): Promise<TxBlock | null> {
     try { return await readTxBlock(indexerHttpUrl, identifier); } catch { return null; }
 }
 
-type TxBlock = { height: string; status: string | null; failedSegments: number[] };
+type TxBlock = TxOutcome;
 // An aborted lookup may still run in the indexer, so callers that ask for the same tx share one request.
 const txBlockLookups = new Map<string, Promise<TxBlock | null>>();
 
@@ -411,13 +406,8 @@ function readTxBlock(indexerHttpUrl: string, identifier: string): Promise<TxBloc
 }
 
 async function queryTxBlock(indexerHttpUrl: string, identifier: string): Promise<TxBlock | null> {
-    const data = await indexerQuery<TxBlockAnswer | null>(indexerHttpUrl, TX_BLOCK_QUERY, { variables: { offset: { identifier } } });
-    const t = data?.transactions?.[0];
-    const h = t?.block?.height;
-    if (h == null) return null;
-    const res = t?.transactionResult;
-    const failed = Array.isArray(res?.segments) ? res.segments.filter((s) => s?.success === false).map((s) => Number(s.id)) : [];
-    return { height: String(h), status: res?.status ?? null, failedSegments: failed };
+    const data = await indexerQuery<{ transactions?: Array<IndexedTxAnswer | null> } | null>(indexerHttpUrl, TX_OUTCOME_QUERY, { variables: { offset: { identifier } } });
+    return txOutcome(data?.transactions?.[0]);
 }
 
 /** The latest expiry among the tx's intents. Past it the tx can no longer land. */
@@ -444,56 +434,54 @@ function releaseWhenExpired(entry: FacadeEntry, tx: FinalizedLedgerTx, identifie
         if (tip.error || tip.timestampMs == null || tip.timestampMs <= ttl.getTime()) return arm(expiredRecheckMs);
         // In a block: the sync settles its coins.
         if (await readTxBlock(entry.indexerHttpUrl, identifier)) return;
-        await withSessionLocks([entry.sessionId], async () => {
-            if (facades.get(entry.sessionId) === entry) await revertRecipeBestEffort(entry, tx, `${site} expired`);
-        });
-        log('info', `${site}: ${identifier.slice(0, 16)} expired without landing, its reserved coins are free again`);
+        const freed = await withSessionLocks([entry.sessionId], async () =>
+            facades.get(entry.sessionId) === entry && revertRecipeBestEffort(entry, tx, `${site} expired`));
+        if (freed) log('info', `${site}: ${identifier.slice(0, 16)} expired without landing, its reserved coins are free again`);
     };
     arm(Math.max(0, ttl.getTime() - Date.now()) + expiredRecheckMs);
 }
 
 /** The tx is in a block but its call did not apply, and the fee is spent. Named like the SDK's error, so both are handled the same way. */
-export class TxNotAppliedError extends NightgateError {
+class TxNotAppliedError extends NightgateError {
     readonly blockHeight: number | null;
-    constructor(identifier: string, height: string, status: string, failedSegments: number[]) {
-        super('TX_FAILED', `TxFailedError: transaction ${identifier.slice(0, 16)} is in block ${height} but its call did NOT apply (ledger result ${status}, failed segment${failedSegments.length === 1 ? '' : 's'} ${failedSegments.join(',') || '?'}); the fee was spent, the call must be rebuilt against the current contract state`);
+    constructor(identifier: string, found: TxOutcome) {
+        super('TX_FAILED', `TxFailedError: transaction ${identifier.slice(0, 16)} is in block ${found.height} but its call did NOT apply (ledger result ${found.status}, failed segment${found.failedSegments.length === 1 ? '' : 's'} ${found.failedSegments.join(',') || '?'}); the fee was spent, the call must be rebuilt against the current contract state`);
         this.name = 'TxFailedError';
-        const h = Number(height);
-        this.blockHeight = Number.isInteger(h) && h >= 0 ? h : null;
+        this.blockHeight = found.height;
     }
 }
-export function assertApplied(found: { height: string; status: string | null; failedSegments: number[] }, identifier: string): void {
-    if (found.status && found.status !== 'SUCCESS') throw new TxNotAppliedError(identifier, found.height, found.status, found.failedSegments);
+function assertApplied(found: TxOutcome, identifier: string): void {
+    if (found.applied === false) throw new TxNotAppliedError(identifier, found);
 }
 // Keep above the node client's own 60 s request timeout. Otherwise "no answer" and
 // "answered but not in a block" cannot be told apart.
-export const SUBMIT_WATCH_TIMEOUT_MS = configMs('NIGHTGATE_SUBMIT_WATCH_TIMEOUT_MS');
-export const SUBMIT_CONNECT_TIMEOUT_MS = configMs('NIGHTGATE_SUBMIT_CONNECT_TIMEOUT_MS');
-export const SUBMIT_REQUEST_TIMEOUT_MS = configMs('NIGHTGATE_SUBMIT_REQUEST_TIMEOUT_MS');
-export const SUBMIT_LATE_GRACE_MS = configMs('NIGHTGATE_SUBMIT_LATE_GRACE_MS');
-export const SUBMIT_WATCH_CONFIRM_MS = 90_000;
+const SUBMIT_WATCH_TIMEOUT_MS = configMs('NIGHTGATE_SUBMIT_WATCH_TIMEOUT_MS');
+const SUBMIT_CONNECT_TIMEOUT_MS = configMs('NIGHTGATE_SUBMIT_CONNECT_TIMEOUT_MS');
+const SUBMIT_REQUEST_TIMEOUT_MS = configMs('NIGHTGATE_SUBMIT_REQUEST_TIMEOUT_MS');
+const SUBMIT_LATE_GRACE_MS = configMs('NIGHTGATE_SUBMIT_LATE_GRACE_MS');
+const SUBMIT_WATCH_CONFIRM_MS = 90_000;
 /** Overall limit of a submit: all step timeouts plus some room. */
-export function submitBackstopMs(): number { return SUBMIT_CONNECT_TIMEOUT_MS + SUBMIT_REQUEST_TIMEOUT_MS + SUBMIT_WATCH_TIMEOUT_MS + Math.min(10_000, SUBMIT_WATCH_TIMEOUT_MS); }
+function submitBackstopMs(): number { return SUBMIT_CONNECT_TIMEOUT_MS + SUBMIT_REQUEST_TIMEOUT_MS + SUBMIT_WATCH_TIMEOUT_MS + Math.min(10_000, SUBMIT_WATCH_TIMEOUT_MS); }
 // Waiting only for InBlock is safe, because a later indexer check still verifies the result.
 // A chain reorganization then shows as a failed status, not as a lost job.
-export function sponsorSubmitWaitStage(): 'InBlock' | 'Finalized' { return configEnum('NIGHTGATE_SUBMIT_WAIT') === 'finalized' ? 'Finalized' : 'InBlock'; }
+export function submitWaitStage(): 'InBlock' | 'Finalized' { return configEnum('NIGHTGATE_SUBMIT_WAIT') === 'finalized' ? 'Finalized' : 'InBlock'; }
 // Wait until the indexer has the tx and check its ledger result there.
 // The caller's next call reads contract state from the indexer, and the node's
 // InBlock or Finalized status does not say whether the call applied.
-export async function waitIndexerVisible(indexerHttpUrl: string, identifier: string, site: string): Promise<void> {
+async function waitIndexerVisible(indexerHttpUrl: string, identifier: string, site: string): Promise<void> {
     const windowMs = configMs('NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS');
     if (windowMs === 0) return;
     const t0 = Date.now();
     for (let pause = 1_500; Date.now() - t0 < windowMs; pause = nextPollDelay(pause)) {
         const found = await indexerBlockOfIdentifier(indexerHttpUrl, identifier);
-        if (found) {
-            log('debug', `${site}: indexer has the transaction in block ${found.height} (${found.status ?? 'status n/a'}) after ${Date.now() - t0}ms`);
+        if (found && found.applied !== null) {
+            log('debug', `${site}: indexer has the transaction in block ${found.height} (${found.status}) after ${Date.now() - t0}ms`);
             assertApplied(found, identifier);
             return;
         }
         await sleep(Math.min(pause, Math.max(0, windowMs - (Date.now() - t0))));
     }
-    log('warn', `${site}: transaction in block but not visible on the indexer after ${windowMs}ms; reporting landed anyway`);
+    log('warn', `${site}: transaction in block, but the indexer shows no ledger result for it after ${windowMs}ms; reporting landed anyway`);
 }
 
 export interface SubmitIntent {
@@ -519,9 +507,15 @@ export interface SubmitIntent {
     /** Input nullifiers of a sponsored swap or transfer. A landed tx closes the offers that spent them. */
     nullifiers?: string[];
     /** Unshielded tokens the calls move into a contract, read from the offers. */
-    unshielded?: Array<{ type: string; amount: string; to: string }>;
+    unshielded?: UnshieldedMove[];
     /** The terms of a sponsored transfer. `to` is set when the bytes show the recipient. */
-    transfer?: { tokenType: string; amount: string; to?: string };
+    transfer?: DeclaredTransfer;
+    swap?: SwapTerms;
+}
+/** Arguments every call that may send a tx carries. */
+export interface SubmitArgs {
+    /** Set by the dispatcher. Used to announce the tx before sending it. */
+    __replyPort?: MessagePort;
 }
 const INTENT_ACK_WARN_MS = 10_000;
 /** Waits for the main thread to confirm the tx id. Without a confirmation the tx is not sent. Does nothing without a port. */
@@ -560,7 +554,7 @@ export async function submitOnDedicatedClient(entry: FacadeEntry, tx: FinalizedL
     const identifier = String(tx.identifiers().at(-1));
     const label = `${site} ${identifier.slice(0, 16)}`;
     const retries = submitTransportRetries();
-    const waitFor = sponsorSubmitWaitStage();
+    const waitFor = submitWaitStage();
     // Set once an attempt may have reached the node. From then on no later failure is final.
     let maybeSent = false;
     const unknownOutcome = (e: unknown): Error => new SubmitOutcomeUnknownError(identifier, e);
@@ -617,10 +611,10 @@ export async function submitOnDedicatedClient(entry: FacadeEntry, tx: FinalizedL
                     await resend(`submit transport failure (send ${resends}/${retries + 1}): ${formatErrWithCauses(e).slice(0, 300)}; the indexer does not have ${identifier.slice(0, 16)}`);
                     continue;
                 }
-                // A resend was refused. The first send may have landed, so check the indexer.
-                if (resends > 0 && await landed(submitLandedProbeMs(), 'although the resend was refused')) return identifier;
+                // A resend was refused. An earlier send may have landed, so check the indexer.
+                if (earlierUnresolved && await landed(submitLandedProbeMs(), 'although the resend was refused')) return identifier;
                 if (earlierUnresolved) throw unknownOutcome(e);
-                log('info', `${site}: submit of ${identifier.slice(0, 16)} failed (${isPreMempoolReject(e) ? 'pre-mempool reject' : 'not pre-mempool'}): ${safeDeepInspect(e, 512).slice(0, 600)}`);
+                log('info', `${site}: submit of ${identifier.slice(0, 16)} failed (${isRejectedBeforePool(e) ? 'pre-mempool reject' : 'not pre-mempool'}): ${safeDeepInspect(e, 512).slice(0, 600)}`);
                 throw e;
             }
         }
@@ -651,7 +645,7 @@ export function buildWorkerWalletProvider(entry: FacadeEntry, intent?: BoundSubm
             await captureDustSnapshot(entry, 'balance');
             const effectiveTtl = ttl ?? new Date(Date.now() + 60 * 60 * 1000);
             if (intent) intent.ttl = effectiveTtl.toISOString();
-            const recipe = await entry.facade.balanceUnboundTransaction(await sealTx('Unbound', tx, entry.walletConfiguration), { ttl: effectiveTtl });
+            const recipe = await entry.facade.balanceUnboundTransaction(await sealTx('Unbound', tx, entry.walletConfiguration.forks), { ttl: effectiveTtl });
             let finalized: FinalizedLedgerTx;
             try {
                 finalized = await openTx(await entry.facade.finalizeRecipe(recipe));
@@ -668,6 +662,22 @@ export function buildWorkerWalletProvider(entry: FacadeEntry, intent?: BoundSubm
             return submitWithDustGuard(entry, tx, 'submit', intent);
         }
     };
+}
+
+/** Balances shielded and unshielded value as the caller, signs and finalizes. The fee stays unpaid. */
+async function balanceAsCaller(caller: FacadeEntry, tx: UnboundLedgerTx, ttl: Date, site: string) {
+    const recipe = await caller.facade.balanceUnboundTransaction(
+        await sealTx('Unbound', tx, caller.walletConfiguration.forks),
+        { ttl, tokenKindsToBalance: ['shielded', 'unshielded'] }
+    );
+    try {
+        const signed = await caller.facade.signRecipe(recipe, async (payload: Uint8Array) => caller.unshieldedKeystore.signData(payload));
+        return await caller.facade.finalizeRecipe(signed);
+    } catch (e) {
+        // The SDK frees nothing after a failed signature and only part after a failed proof.
+        await revertRecipeBestEffort(caller, recipe, site);
+        throw e;
+    }
 }
 
 /** Wallet provider for a sponsored tx. The caller pays all but the fee, signs and finalizes. The sponsor adds the dust fee and sends. */
@@ -687,20 +697,7 @@ export function buildSponsoredWalletProvider(caller: FacadeEntry, sponsor: Facad
             const effectiveTtl = ttl ?? new Date(Date.now() + 30 * 60 * 1000);
             if (intent) intent.ttl = effectiveTtl.toISOString();
 
-            const recipe = await caller.facade.balanceUnboundTransaction(
-                await sealTx('Unbound', tx, caller.walletConfiguration),
-                { ttl: effectiveTtl, tokenKindsToBalance: ['shielded', 'unshielded'] }
-            );
-            const callerSign = async (payload: Uint8Array) => caller.unshieldedKeystore.signData(payload);
-            let callerFinalized: Awaited<ReturnType<typeof caller.facade.finalizeRecipe>>;
-            try {
-                const signed = await caller.facade.signRecipe(recipe, callerSign);
-                callerFinalized = await caller.facade.finalizeRecipe(signed);
-            } catch (e) {
-                // The SDK frees nothing after a failed signature and only part after a failed proof.
-                await revertRecipeBestEffort(caller, recipe, 'sponsored-balance caller');
-                throw e;
-            }
+            const callerFinalized = await balanceAsCaller(caller, tx, effectiveTtl, 'sponsored-balance caller');
 
             try {
                 // The next step spends the sponsor's dust, so save the sponsor's dust state first.
@@ -740,7 +737,7 @@ export function buildSponsoredWalletProvider(caller: FacadeEntry, sponsor: Facad
 }
 
 /** Thrown to stop the SDK's callTx right before it sends. */
-export class BuildOnlyStop extends Error {
+class BuildOnlyStop extends Error {
     constructor() { super('build-only: captured finalized tx, stopping before submit'); this.name = 'BuildOnlyStop'; }
 }
 
@@ -753,23 +750,10 @@ export function buildBuildOnlyWalletProvider(caller: FacadeEntry, holder: { capt
             if (configEnum('NIGHTGATE_SPONSORED_CALLER_SYNC') !== 'skip') {
                 await waitForGenuineSync(caller, BALANCE_SYNC_TIMEOUT_MS, 'build-only caller');
             }
-            const effectiveTtl = ttl ?? new Date(Date.now() + 30 * 60 * 1000);
-            log('info', 'build-only: balanceUnboundTransaction (shielded/unshielded)');
-            const recipe = await caller.facade.balanceUnboundTransaction(
-                await sealTx('Unbound', tx, caller.walletConfiguration),
-                { ttl: effectiveTtl, tokenKindsToBalance: ['shielded', 'unshielded'] }
-            );
-            const callerSign = async (payload: Uint8Array) => caller.unshieldedKeystore.signData(payload);
-            try {
-                log('info', 'build-only: signRecipe + finalizeRecipe');
-                const signed = await caller.facade.signRecipe(recipe, callerSign);
-                const fin = await openTx(await caller.facade.finalizeRecipe(signed));
-                log('info', 'build-only: finalized (fee-unpaid); returning to callTx');
-                return fin;
-            } catch (e) {
-                await revertRecipeBestEffort(caller, recipe, 'build-only caller');
-                throw e;
-            }
+            log('info', 'build-only: balancing shielded and unshielded value, signing and finalizing');
+            const fin = await openTx(await balanceAsCaller(caller, tx, ttl ?? new Date(Date.now() + 30 * 60 * 1000), 'build-only caller'));
+            log('info', 'build-only: finalized (fee-unpaid); returning to callTx');
+            return fin;
         },
         async submitTx(tx: FinalizedLedgerTx): Promise<string> {
             holder.captured = tx;

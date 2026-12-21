@@ -2,9 +2,10 @@
 // Keys come from the contract's files, or from the SDK for standard circuits. Proving blocks the thread.
 
 import type { KeyMaterialProvider } from '@midnightntwrk/zkir-v2';
-import type { ProofProvider, ZKConfigProvider } from '@midnightntwrk/midnight-js-types';
 import type * as MidnightJsTypes from '@midnightntwrk/midnight-js-types';
 import type * as CompactJs from '@midnightntwrk/compact-js';
+import { runtimeConfigEnum } from './runtime-config';
+import { errorMessage } from '../utils/errors';
 
 /** Supplies the standard circuits' keys and the BLS parameters, as the SDK's `makeDefaultKeyMaterialProvider` does. */
 export type StandardKeyMaterialProvider = KeyMaterialProvider;
@@ -54,9 +55,6 @@ export async function getSharedKeyMaterialProvider(): Promise<StandardKeyMateria
     return (await loadDeps()).fallbackKeys;
 }
 
-import { runtimeConfigEnum } from './runtime-config';
-import { errorMessage } from '../utils/errors';
-
 /** Uses runtime-config because this file also ships in the nightgate-tx package, which has no server config. */
 export function isWasmProvingMode(): boolean {
     return runtimeConfigEnum('NIGHTGATE_PROVING_MODE') === 'wasm';
@@ -64,7 +62,7 @@ export function isWasmProvingMode(): boolean {
 
 /** Drop-in for `httpClientProofProvider(url, zkConfigProvider)` without a proof server.
  *  `standardKeys` replaces the SDK's download-per-process provider for the standard circuits and parameters. */
-export async function buildWasmProofProvider(zkConfigProvider: Pick<ZKConfigProvider<string>, 'get'>, standardKeys?: StandardKeyMaterialProvider): Promise<ProofProvider> {
+export async function buildWasmProofProvider(zkConfigProvider: Pick<MidnightJsTypes.ZKConfigProvider<string>, 'get'>, standardKeys?: StandardKeyMaterialProvider): Promise<MidnightJsTypes.ProofProvider> {
     const deps = await loadDeps();
     const { zkir, zkirV3, createLedger9ProofProvider, zkConfigToProvingKeyMaterial, parseContractKeyLocation, hashVerifierKey } = deps;
     const fallbackKeys = standardKeys ?? deps.fallbackKeys;
@@ -72,7 +70,7 @@ export async function buildWasmProofProvider(zkConfigProvider: Pick<ZKConfigProv
     const keyMaterialProvider: KeyMaterialProvider = {
         lookupKey: async (keyLocation: string) => {
             // A contract call names its key as contract:<address>/<circuit>?vk=<hash of the deployed verifier key>.
-            const location = parseContractKeyLocation?.(keyLocation);
+            const location = parseContractKeyLocation(keyLocation);
             if (location) {
                 const zkConfig = await zkConfigProvider.get(location.circuitId);
                 const localHash = hashVerifierKey(zkConfig.verifierKey);

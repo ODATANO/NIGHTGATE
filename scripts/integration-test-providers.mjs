@@ -5,26 +5,15 @@ import WebSocket from 'ws';
 import { indexerPublicDataProvider } from '@midnightntwrk/midnight-js-indexer-public-data-provider';
 import { httpClientProofProvider }   from '@midnightntwrk/midnight-js-http-client-proof-provider';
 import { NodeZkConfigProvider }      from '@midnightntwrk/midnight-js-node-zk-config-provider';
-import path from 'node:path';
-import os from 'node:os';
 import { createRequire } from 'node:module';
+import { finish, ok } from './lib/checks.mjs';
 
 const { deriveIndexerWsUrl } = createRequire(import.meta.url)('../srv/utils/indexer-url.js');
 
-let failures = 0;
-function ok(name, value) {
-    if (value === undefined || value === null) {
-        console.error(`FAIL ${name}: undefined/null`);
-        failures++;
-    } else {
-        console.log(`OK   ${name}`);
-    }
-}
-
 // 1. zkConfigProvider, constructor takes a directory string
 const zkConfigProvider = new NodeZkConfigProvider('/tmp/managed/test');
-ok('NodeZkConfigProvider construct', zkConfigProvider);
-ok('NodeZkConfigProvider.directory', zkConfigProvider.directory);
+ok('NodeZkConfigProvider construct', zkConfigProvider != null);
+ok('NodeZkConfigProvider.directory', zkConfigProvider.directory != null);
 
 // 2. publicDataProvider, (httpUrl, wsUrl, optionalWsImpl); nothing is dialed here, so any well-formed URL does
 const indexerHttpUrl = process.env.NIGHTGATE_INDEXER_HTTP_URL || 'http://127.0.0.1:8088/api/v4/graphql';
@@ -33,17 +22,10 @@ const publicDataProvider = indexerPublicDataProvider(
     process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(indexerHttpUrl),
     WebSocket
 );
-ok('indexerPublicDataProvider', publicDataProvider);
+ok('indexerPublicDataProvider', publicDataProvider != null);
 
 // 3. proofProvider, (url, zkConfigProvider)
 const proofProvider = httpClientProofProvider('http://localhost:6300', zkConfigProvider);
-ok('httpClientProofProvider', proofProvider);
+ok('httpClientProofProvider', proofProvider != null);
 
-console.log();
-if (failures === 0) {
-    console.log('All provider constructors accept the shapes srv/midnight/providers.ts uses.');
-    process.exit(0);
-} else {
-    console.error(`${failures} integration check(s) failed.`);
-    process.exit(1);
-}
+finish('All provider constructors accept the shapes srv/midnight/providers.ts uses.');

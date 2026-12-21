@@ -51,8 +51,3 @@ export function formatErrWithCauses(err: unknown): string {
     }
     return parts.length ? `${head} <- ${parts.join(' <- ')}` : head;
 }
-
-/** The ledger error number in a node's 1010 reject (`Custom error: N`), or null. */
-export function ledgerErrorCode(haystack: string): string | null {
-    return /custom error:?\s*(\d+)/i.exec(haystack)?.[1] ?? null;
-}

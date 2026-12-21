@@ -1,6 +1,5 @@
 // Builds, proves and signs a Midnight transaction on your machine, with your key. The seed never leaves this process.
 // A NIGHTGATE server pays the fee and submits it. Proofs are made in this process by default, with keys cached on disk.
-// SPDX-License-Identifier: Apache-2.0
 
 import { createRequire } from 'node:module';
 import { mkdir, readFile, access, rm } from 'node:fs/promises';
@@ -45,6 +44,10 @@ import {
     vaultLineageOf, walletConfiguration, walletSyncMode, watchSync
 } from './internals.mjs';
 import { sealTx, openTx, shieldedKeysByEpoch, startOrStop, waitForWalletSync, ledger9Version } from './wallet-tx.mjs';
+import { shieldedIdentity } from '../shared/shielded-address.mjs';
+import { WALLET_COST_PARAMETERS } from '../shared/wallet-costs.mjs';
+import { MAX_BATCH_CALLS, batchCallsOf, runBatchInScope, tagBatchError } from '../shared/batch-call-scope.mjs';
+import { ATTESTATION_VAULT_CIRCUITS, prepareVaultBatch } from '../browser/attestation-vault-calls.mjs';
 export { sealTx, openTx, waitForWalletSync };
 import { createProverMaterialProvider, defaultProverMaterialDir, writeAtomically, sha256Hex } from './prover-material.mjs';
 export { createProverMaterialProvider, defaultProverMaterialDir };
@@ -61,12 +64,7 @@ export async function deriveRoleSeeds(seedHex, accountIndex = 0) {
     return require('../../srv/utils/wallet-hd.js').deriveRoleSeeds(new Uint8Array(Buffer.from(seedHex, 'hex')), accountIndex);
 }
 
-/** The circuits of the attestation vault contract. Their proving files are fetched by default. */
-export const ATTESTATION_VAULT_CIRCUITS = [
-    'attest', 'retract', 'anchorContentRoot', 'bindDocument', 'registerDocument',
-    'grantDisclosure', 'revokeDisclosure', 'proveFieldPredicate', 'proveFieldEquality',
-    'proveFieldMembership', 'proveDocumentComparison'
-];
+export { ATTESTATION_VAULT_CIRCUITS };
 
 const exists = (p) => access(p).then(() => true, () => false);
 
@@ -132,37 +130,35 @@ export async function ensureZkAssets(input) {
         ...circuits.flatMap(c => [[c, 'keys', '.prover'], [c, 'zkir', '.bzkir']]),
         ...verifierSet.map(c => [c, 'keys', '.verifier'])
     ];
-    {
-        for (const [circuit, dir, ext] of plan) {
-            const rel = dir + '/' + circuit + ext;
-            const dest = join(cacheDir, dir, circuit + ext);
-            const expected = expectedSha(dir, circuit, ext);
-            if (await exists(dest)) {
-                if (!expected || sha256Hex(await readFile(dest)) === expected) { cached++; continue; }
-                await rm(dest, { force: true });
-                refreshed++;
-            }
-            const { res, body } = await fetchBody(base + '/' + rel, { fetchFn: doFetch, delaysMs: retryDelaysMs });
-            if (!body) {
-                // A missing circuit is fine. Only the circuits you call must exist.
-                if (res.status === 404) continue;
-                throw new Error('ensureZkAssets: GET ' + base + '/' + rel + ' -> HTTP ' + res.status);
-            }
-            // With compression, content-length is the compressed size, so it can only be checked without it.
-            const encoding = String(res.headers?.get?.('content-encoding') ?? '').trim().toLowerCase();
-            const declared = encoding === '' || encoding === 'identity'
-                ? Number(res.headers?.get?.('content-length') ?? NaN)
-                : NaN;
-            if (Number.isFinite(declared) && declared !== body.length) {
-                throw new Error('ensureZkAssets: ' + rel + ' truncated (' + body.length + ' of ' + declared + ' bytes)');
-            }
-            if (expected && sha256Hex(body) !== expected) {
-                throw new Error('ensureZkAssets: ' + rel + ' does not match the sha256 in the served keys/manifest.json');
-            }
-            await writeAtomically(dest, body);
-            fetched++;
-            onProgress?.({ phase: 'zk-asset', circuit, file: rel, fetched, cached, refreshed });
+    for (const [circuit, dir, ext] of plan) {
+        const rel = dir + '/' + circuit + ext;
+        const dest = join(cacheDir, dir, circuit + ext);
+        const expected = expectedSha(dir, circuit, ext);
+        if (await exists(dest)) {
+            if (!expected || sha256Hex(await readFile(dest)) === expected) { cached++; continue; }
+            await rm(dest, { force: true });
+            refreshed++;
         }
+        const { res, body } = await fetchBody(base + '/' + rel, { fetchFn: doFetch, delaysMs: retryDelaysMs });
+        if (!body) {
+            // A missing circuit is fine. Only the circuits you call must exist.
+            if (res.status === 404) continue;
+            throw new Error('ensureZkAssets: GET ' + base + '/' + rel + ' -> HTTP ' + res.status);
+        }
+        // With compression, content-length is the compressed size, so it can only be checked without it.
+        const encoding = String(res.headers?.get?.('content-encoding') ?? '').trim().toLowerCase();
+        const declared = encoding === '' || encoding === 'identity'
+            ? Number(res.headers?.get?.('content-length') ?? NaN)
+            : NaN;
+        if (Number.isFinite(declared) && declared !== body.length) {
+            throw new Error('ensureZkAssets: ' + rel + ' truncated (' + body.length + ' of ' + declared + ' bytes)');
+        }
+        if (expected && sha256Hex(body) !== expected) {
+            throw new Error('ensureZkAssets: ' + rel + ' does not match the sha256 in the served keys/manifest.json');
+        }
+        await writeAtomically(dest, body);
+        fetched++;
+        onProgress?.({ phase: 'zk-asset', circuit, file: rel, fetched, cached, refreshed });
     }
     return { cacheDir, fetched, cached, refreshed, verified: Boolean(manifest), source: 'remote' };
 }
@@ -289,21 +285,21 @@ export async function describeLocalZkAssets(zkConfigDir, circuits = [], proveCir
     const zkirDir = join(zkConfigDir, 'zkir');
     const isDir = (d) => { try { return statSync(d).isDirectory(); } catch { return false; } };
     if (!isDir(keysDir) || !isDir(zkirDir)) {
-        throw new Error(`createTxBuilder: zkConfigDir ${zkConfigDir} must hold keys/ and zkir/ directories`);
+        throw new Error(`the zk assets directory ${zkConfigDir} must hold keys/ and zkir/ directories`);
     }
     // The ledger 8 compiler writes no such manifest.
     if (!ledger8 && !(await exists(join(zkConfigDir, COMPILER_MANIFEST)))) {
-        throw new Error(`createTxBuilder: zkConfigDir ${zkConfigDir} lacks ${COMPILER_MANIFEST}; compactc writes it next to keys/ and zkir/, and proving verifies every key against it`);
+        throw new Error(`the zk assets directory ${zkConfigDir} lacks ${COMPILER_MANIFEST}; compactc writes it next to keys/ and zkir/, and proving verifies every key against it`);
     }
     const files = readdirSync(keysDir);
     const zkirFiles = readdirSync(zkirDir);
     // Verifier keys are needed for every circuit. Prover keys and zkir only for the circuits that are proved.
     const missing = circuits.filter(c => !files.includes(`${c}.verifier`));
-    if (missing.length > 0) throw new Error(`createTxBuilder: zkConfigDir lacks verifier keys for ${missing.join(', ')}`);
+    if (missing.length > 0) throw new Error(`the zk assets directory ${zkConfigDir} lacks verifier keys for ${missing.join(', ')}`);
     const missingProver = proveCircuits.filter(c => !files.includes(`${c}.prover`));
-    if (missingProver.length > 0) throw new Error(`createTxBuilder: zkConfigDir lacks prover keys for ${missingProver.join(', ')} (keys/<circuit>.prover)`);
+    if (missingProver.length > 0) throw new Error(`the zk assets directory ${zkConfigDir} lacks prover keys for ${missingProver.join(', ')} (keys/<circuit>.prover)`);
     const missingZkir = proveCircuits.filter(c => !zkirFiles.includes(`${c}.bzkir`));
-    if (missingZkir.length > 0) throw new Error(`createTxBuilder: zkConfigDir lacks zkir for ${missingZkir.join(', ')} (zkir/<circuit>.bzkir)`);
+    if (missingZkir.length > 0) throw new Error(`the zk assets directory ${zkConfigDir} lacks zkir for ${missingZkir.join(', ')} (zkir/<circuit>.bzkir)`);
     const cached = circuits.length + proveCircuits.length * 2;
     return { cacheDir: zkConfigDir, fetched: 0, cached, source: 'local' };
 }
@@ -311,30 +307,22 @@ export async function describeLocalZkAssets(zkConfigDir, circuits = [], proveCir
 /** All keys derived from the seed. `deriveIdentity` is the public version without secret keys. */
 async function deriveKeyMaterial({ seedHex, networkId = 'mainnet', accountIndex = 0, attestationSecret: ownSecret }) {
     assertSeedHex(seedHex);
-    const [unshielded, { deriveAttestationSecret, computeAttesterId }, ledger, addressFormat] = await Promise.all([
+    const [unshielded, { deriveAttestationSecret, computeAttesterId }] = await Promise.all([
         import('@midnightntwrk/wallet-sdk-unshielded-wallet'),
-        import('../browser/witnesses.mjs'),
-        import('@midnightntwrk/ledger-v9'),
-        import('@midnightntwrk/wallet-sdk-address-format')
+        import('../browser/witnesses.mjs')
     ]);
     const { deriveRoleSeeds } = require('../../srv/utils/wallet-hd.js');
     const roleSeeds = await deriveRoleSeeds(new Uint8Array(Buffer.from(seedHex, 'hex')), accountIndex);
     const keystore = unshielded.createKeystore({ kind: 'schnorr', secret: roleSeeds.night }, networkId);
     const attestationSecret = ownSecret ?? deriveAttestationSecret(roleSeeds.zswap);
-    const zswapKeys = ledger.ZswapSecretKeys.fromSeed(roleSeeds.zswap);
-    const shieldedKeys = { coinPublicKey: String(zswapKeys.coinPublicKey), encryptionPublicKey: String(zswapKeys.encryptionPublicKey) };
-    const shielded = addressFormat.MidnightBech32m.encode(networkId, new addressFormat.ShieldedAddress(
-        addressFormat.ShieldedCoinPublicKey.fromHexString(shieldedKeys.coinPublicKey),
-        addressFormat.ShieldedEncryptionPublicKey.fromHexString(shieldedKeys.encryptionPublicKey)
-    )).toString();
-    zswapKeys.clear?.();
+    const { coinPublicKey, encryptionPublicKey, address: shielded } = await shieldedIdentity(roleSeeds.zswap, networkId);
     return {
         roleSeeds,
         keystore,
         attestationSecret,
         attesterId: await computeAttesterId(attestationSecret),
         addresses: { night: unshielded.PublicKey.fromKeyStore(keystore).address, shielded },
-        shieldedKeys
+        shieldedKeys: { coinPublicKey, encryptionPublicKey }
     };
 }
 
@@ -495,7 +483,7 @@ export async function createTxBuilder(opts) {
             : { kind: 'wasm', keyMaterialProvider: proverMaterial } },
         indexerClientConnection: hasIndexer ? { indexerHttpUrl, indexerWsUrl } : UNUSED_INDEXER,
         txHistoryStorage: new abstractions.InMemoryTransactionHistoryStorage(facadeSdk.WalletEntrySchema, facadeSdk.mergeWalletEntries),
-        costParameters: { additionalFeeOverhead: 1n, feeBlocksMargin: 5 }
+        costParameters: WALLET_COST_PARAMETERS
     });
     const configurationOf = (wallet) => walletConfiguration(wallet, synced, configuration, abstractions.ProtocolVersion.V9NativeForkVersion);
 
@@ -564,7 +552,6 @@ export async function createTxBuilder(opts) {
         else if (syncMode === 'shielded') await facade.shielded.start(await shieldedKeysByEpoch(roleSeeds.zswap));
     }, stopAll);
 
-
     // A deploy or a maintenance update the caller made needs no circuit proof, so the wallet's prover seals it.
     const proveLedgerParts = async (intent, label, bind, contractAddress) => {
         onProgress?.({ phase: 'build', circuit: label });
@@ -611,7 +598,7 @@ export async function createTxBuilder(opts) {
             if (!Array.isArray(callList) || callList.length === 0) {
                 throw new Error('buildSponsorable: call (or a non-empty calls array) is required');
             }
-            if (callList.length > 8) throw new Error('buildSponsorable: calls supports at most 8 entries per batch');
+            if (callList.length > MAX_BATCH_CALLS) throw new Error(`buildSponsorable: calls supports at most ${MAX_BATCH_CALLS} entries per batch`);
             for (const c of callList) {
                 if (!c?.circuitId) throw new Error('buildSponsorable: every call must come from a prepare* helper (or carry circuitId, args and witnesses)');
             }
@@ -627,17 +614,13 @@ export async function createTxBuilder(opts) {
                 // A contract instance takes its witnesses once, so all calls must share them.
                 const perCall = callList.map(c => c.witnesses).filter(w => w !== undefined);
                 const sameForAll = perCall.length === callList.length && perCall.every(w => w === perCall[0]);
-                if (sharedWitnesses) {
-                    witnesses = sharedWitnesses;
-                    scopeCalls = callList.map(c => ({ circuit: c.circuitId, args: c.args ?? [], ...(typeof c.before === 'function' ? { before: c.before } : {}) }));
-                } else if (sameForAll) {
-                    witnesses = perCall[0];
-                    scopeCalls = callList.map(c => ({ circuit: c.circuitId, args: c.args ?? [], ...(typeof c.before === 'function' ? { before: c.before } : {}) }));
+                if (sharedWitnesses || sameForAll) {
+                    witnesses = sharedWitnesses || perCall[0];
+                    scopeCalls = batchCallsOf(callList);
                 } else if (vaultLineage) {
-                    const { prepareVaultBatch } = await import('../browser/attestation-vault-calls.mjs');
                     const batch = prepareVaultBatch(callList, { attestationSecret: batchSecret ?? attestationSecret });
                     witnesses = batch.witnesses;
-                    scopeCalls = batch.calls.map(c => ({ circuit: c.circuitId, args: c.args ?? [], before: c.before }));
+                    scopeCalls = batchCallsOf(batch.calls);
                 } else {
                     throw new Error(
                         `buildSponsorable: a batch on '${contractName}' needs ONE shared witnesses object: pass \`witnesses\` on the input ` +
@@ -674,7 +657,6 @@ export async function createTxBuilder(opts) {
             if (isBatch) {
                 // The wallet provider throws at submit on purpose, so an error with a captured transaction is success.
                 // A call order the ledger would reject fails before proving. It gets the same error code as on the server.
-                const { runBatchInScope, tagBatchError } = await import('../shared/batch-call-scope.mjs');
                 try {
                     const report = (event) => onProgress?.(event.step === 'ordered'
                         ? { phase: 'batch-order', before: event.before, after: event.after, stageGrouped: event.stageGrouped }

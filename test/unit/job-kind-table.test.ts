@@ -1,17 +1,12 @@
-/**
- * The job-kind trait table (`srv/submission/job-kinds.ts`) is the ONE place a
- * kind's concurrency class, workflow-parent role and identifier keying are
- * declared; the runner derives its sets from the registrations. These tests
- * pin the declared traits and the guards that stop the table and the
- * registrations from drifting apart.
- */
+/** The job kind table of srv/submission/job-kinds.ts declares each kind's concurrency class, parent role and identifier keys.
+ *  The runner derives its sets from the registrations, and the checks keep table and registrations in step. */
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
     JOB_KIND_TRAITS, JOB_KINDS, LIGHT_KIND, HEAVY_KIND, WORKFLOW_PARENT_KIND, declaredJobKindTraits, jobKindOp, jobKindsOf
 } from '../../srv/submission/job-kinds';
 import {
     registerBackgroundJobProcessor, declareJobKind, jobKindTraits, kindsWithTrait,
-    undeclaredOrUnregisteredJobKinds, __workflowParentKindsForTests, __resetForTests
+    kindsWithoutProcessor, __workflowParentKindsForTests, __resetForTests
 } from '../../srv/submission/background-jobs';
 import { currentCommand, executePersistedCommand } from '../../srv/submission/job-registry';
 
@@ -83,10 +78,10 @@ describe('derived sets', () => {
 
     it('a declared kind nobody registered is reported, so the runner can refuse to start', () => {
         // This process registers nothing from the table by itself.
-        const missing = undeclaredOrUnregisteredJobKinds();
+        const missing = kindsWithoutProcessor();
         expect(missing).toContain('deployContract');
         registerBackgroundJobProcessor('deployContract', 1, declaredJobKindTraits('deployContract'), noop);
-        expect(undeclaredOrUnregisteredJobKinds()).not.toContain('deployContract');
+        expect(kindsWithoutProcessor()).not.toContain('deployContract');
     });
 });
 
@@ -107,10 +102,16 @@ describe('job definitions', () => {
         expect(jobKindsOf('wallet')).toEqual(['connectWalletForSigning', 'registerForDustGeneration', 'deregisterFromDustGeneration', 'sendToken']);
     });
 
-    it('only chain-effect kinds carry a reconciliation finalizer', () => {
-        const withFinalizer = Object.entries(JOB_KINDS).filter(([, d]) => d.finalizer).map(([k]) => k).sort();
-        expect(withFinalizer).toEqual(['anchorDocument', 'fieldPredicateBatchProof', 'grantDisclosure', 'mintFactoryToken', 'purgeExpired', 'registerDocument',
-            'retractAttestation', 'revokeDisclosure', 'sponsorFinalized', 'sponsorSwap', 'sponsorTransfer', 'sponsorUnbound', 'submitContractCallBatch']);
+    it('every kind that sends a transaction carries a reconciliation finalizer, and only those', () => {
+        const withoutFinalizer = Object.entries(JOB_KINDS).filter(([, d]) => !d.finalizer).map(([k]) => k).sort();
+        // A workflow parent finishes from its steps. The others send nothing.
+        expect(withoutFinalizer).toEqual(['buildSponsorable', 'connectWalletForSigning', 'proveClaims', 'proveDocumentDiff', 'proveDocumentIntegrity',
+            'proveFieldEquality', 'proveFieldMembership', 'proveFieldPredicate', 'reindexDisclosures']);
+        for (const [kind, d] of Object.entries(JOB_KINDS)) {
+            if (!d.finalizer) continue;
+            const expected = d.executor === 'wallet' ? 'wallet' : d.executor === 'contract' ? 'contract' : 'sponsored';
+            expect(d.finalizer, kind).toBe(expected);
+        }
     });
 });
 

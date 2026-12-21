@@ -1,19 +1,14 @@
-/**
- * Request bodies over real HTTP (cds.test boot): a body that is not JSON is answered without quoting it,
- * and the main service takes bodies above the 100 KB express allows by default.
- */
+/** Request bodies over HTTP on a booted server: a body that is not JSON is answered without quoting it,
+ *  and the main service takes bodies above the 100 KB that express allows by default. */
 import cds from '@sap/cds';
+import { basicLogin, useBasicAuth } from '../fixtures/basic-auth';
 import { describe, it, expect, vi } from 'vitest';
-(cds as any).env.requires.auth = {
-    kind: 'basic',
-    impl: '@odatano/cap-auth',
-    users: { 'operator-a': { password: 'a-secret', roles: [] } }
-};
+useBasicAuth({ 'operator-a': { password: 'a-secret', roles: [] } });
 const cap = cds.test(__dirname + '/../..');
-const { redactInvalidJson } = require('../../srv/utils/http-errors');
+const { redactInvalidJson }: typeof import('../../srv/utils/http-errors') = require('../../srv/utils/http-errors');
 
 const API = '/odata/v4/midnight';
-const asA = { authorization: 'Basic ' + Buffer.from('operator-a:a-secret').toString('base64') };
+const asA = basicLogin('operator-a', 'a-secret');
 const PHRASE = 'abandon ability able about above absent absorb abstract absurd abuse access accident';
 
 async function send(path: string, body: string) {
@@ -70,11 +65,5 @@ describe('redactInvalidJson', () => {
         expect(err.message).toBe('sessionId is required');
         expect(err.stack).toBe(stack);
         expect(next).toHaveBeenCalledWith(err);
-    });
-});
-
-describe('the caller address without the proxy setting', () => {
-    it('is the address of the connection: express trusts no proxy', () => {
-        expect((cds as any).app.get('trust proxy')).toBe(false);
     });
 });

@@ -4,18 +4,19 @@ import cds from '@sap/cds';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { errorMessage } from '../utils/errors';
 import { bareHex } from '../utils/hex-patterns';
-const { SELECT, INSERT, UPDATE } = cds.ql;
 import { MidnightNodeProvider, RpcBatchRefusedError, BlockHeader } from '../providers/MidnightNodeProvider';
 import { BlockProcessor, ProcessResult, type PreparedBlock } from './BlockProcessor';
 import { isTransientError, calcBackoff } from '../utils/retry';
 import { ensureSyncStateSingleton, SyncStateChainMismatchError } from '../utils/sync-state';
-const log = cds.log('nightgate:crawler');
 import { rollbackIndexedDataFromHeight } from './rollback';
 import { LedgerPayloadDecoder } from './LedgerPayloadDecoder';
 import { decodeLedgerPayloadInWorker } from '../midnight/decode-worker-client';
 import { IndexerSupplement } from './IndexerSupplement';
 import { contractStatePolicy } from './contract-state';
 import { SyncState, ReorgLog, Blocks, type Block } from '#cds-models/midnight';
+
+const { SELECT, INSERT, UPDATE } = cds.ql;
+const log = cds.log('nightgate:crawler');
 
 export interface CrawlerConfig {
     enabled: boolean;
@@ -43,7 +44,7 @@ interface ReorgInfo {
 }
 
 /** The lowest start of an empty index. Block 0 has no events and often no timestamp, so the first block that can be stored is block 1, the anchor. */
-export const FIRST_START_HEIGHT = 2;
+const FIRST_START_HEIGHT = 2;
 
 /** stop() waits this long in total for the background passes and the in-flight batch or live block. */
 const STOP_DRAIN_MS = 30_000;
@@ -80,7 +81,6 @@ export class MidnightCrawler {
     /** Background passes that run behind the indexed tip. Both are off unless configured. */
     private decoder: LedgerPayloadDecoder | null = null;
     private supplement: IndexerSupplement | null = null;
-    /** Rewrites blocks stored with the slot in `author`. Ends itself once none is left. */
 
     private config: Required<CrawlerConfig>;
 
@@ -134,25 +134,21 @@ export class MidnightCrawler {
 
             log.info('Starting...');
 
-            if (typeof this.nodeProvider.setOnReconnect === 'function') {
-                this.nodeProvider.setOnReconnect(async () => {
-                    if (!this.isRunning) return;
-                    log.info('Reconnected; re-driving ingest pipeline...');
-                    this.driveIngest();
-                });
-            }
-            if (typeof this.nodeProvider.setOnReconnectFailed === 'function') {
-                this.nodeProvider.setOnReconnectFailed(() => {
-                    log.error('Node reconnection abandoned; marking sync errored');
-                    void this.db.run(
-                        UPDATE.entity(SyncState).set({
-                            syncStatus: 'error',
-                            lastError: 'Node reconnection abandoned (max attempts reached)',
-                            lastErrorAt: new Date().toISOString()
-                        }).where({ ID: 'SINGLETON' })
-                    ).catch(() => { /* DB may be unavailable too */ });
-                });
-            }
+            this.nodeProvider.setOnReconnect(async () => {
+                if (!this.isRunning) return;
+                log.info('Reconnected; re-driving ingest pipeline...');
+                this.driveIngest();
+            });
+            this.nodeProvider.setOnReconnectFailed(() => {
+                log.error('Node unreachable; marking sync errored, reconnecting continues');
+                void this.db.run(
+                    UPDATE.entity(SyncState).set({
+                        syncStatus: 'error',
+                        lastError: 'Node unreachable, reconnecting continues',
+                        lastErrorAt: new Date().toISOString()
+                    }).where({ ID: 'SINGLETON' })
+                ).catch(() => { /* DB may be unavailable too */ });
+            });
 
             await this.startTrailingPasses();
             this.driveIngest();
@@ -255,7 +251,6 @@ export class MidnightCrawler {
         return this.isRunning;
     }
 
-
     async stop(finalStatus: 'stopped' | 'error' = 'stopped'): Promise<void> {
         log.info('Stopping...');
         const startedAt = Date.now();
@@ -322,6 +317,7 @@ export class MidnightCrawler {
             // Use the finalized head, not the chain tip, so no indexed block can be reverted.
             const finalizedHash = await this.withRetry('Finalized head', () => this.nodeProvider.getFinalizedHead());
             const finalizedHeader = await this.withRetry('Finalized header', () => this.nodeProvider.getHeader(finalizedHash));
+            if (!finalizedHeader) throw new Error(`No header for the finalized head ${finalizedHash} (pruned or racing node)`);
             const tipHeight = MidnightNodeProvider.parseBlockNumber(finalizedHeader.number);
 
             // Height 0 means nothing is indexed yet. Only then does startHeight apply.
@@ -404,7 +400,8 @@ export class MidnightCrawler {
         const concurrency = Math.max(1, this.config.fetchConcurrency);
         const rpcBatchSize = Math.max(1, this.config.rpcBatchSize);
         const batchStart = Date.now();
-        let processed = 0;
+        // Blocks stored by this run. A batch that is fetched again answers its stored blocks as already indexed.
+        let stored = 0;
         let nextHeightToFetch = startHeight;
         let nextHeightToPersist = startHeight;
 
@@ -467,14 +464,16 @@ export class MidnightCrawler {
                     acc.waitedForFetchMs += waitedForFetchMs / preps.length;
                     acc.samples++;
 
-                    processed++;
-                    this.blocksProcessed++;
                     nextHeightToPersist = h + 1;
-                    await this.pace(processed, batchStart);
+                    if (!prep.alreadyIndexed) {
+                        stored++;
+                        this.blocksProcessed++;
+                        await this.pace(stored, batchStart);
+                    }
 
-                    if (processed % this.config.batchSize === 0 || h === tipHeight) {
+                    if ((!prep.alreadyIndexed && stored % this.config.batchSize === 0) || h === tipHeight) {
                         const elapsed = (Date.now() - batchStart) / 1000;
-                        const bps = elapsed > 0 ? processed / elapsed : 0;
+                        const bps = elapsed > 0 ? stored / elapsed : 0;
                         const remaining = tipHeight - h;
                         const eta = bps > 0 ? remaining / bps : 0;
                         const avgFetch = acc.samples ? (acc.fetchMsTotal / acc.samples).toFixed(0) : '0';
@@ -493,7 +492,7 @@ export class MidnightCrawler {
                             UPDATE.entity(SyncState).set({
                                 // Progress against the whole chain, not this run, so it does not drop after a restart.
                                 // A chain with only genesis counts as 100%, because 0/0 would store null.
-                                syncProgress: tipHeight > 0 ? Math.min(100, (h / tipHeight) * 100) : 100,
+                                syncProgress: Math.min(100, (h / tipHeight) * 100),
                                 blocksPerSecond: bps,
                                 consecutiveErrors: 0
                             }).where({ ID: 'SINGLETON' })
@@ -501,15 +500,13 @@ export class MidnightCrawler {
                     }
                 }
             } catch (err) {
-                log.error(
-                    `Failed to process batch ${head.from}-${head.to}:`,
-                    (err as Error).message
-                );
-                await this.recordError((err as Error).message);
+                log.error(`Failed to process batch ${head.from}-${head.to}:`, errorMessage(err));
+                await this.recordError(errorMessage(err));
 
                 const state = await this.getSyncState();
                 if ((state?.consecutiveErrors || 0) > 10) {
                     log.error('Too many consecutive errors, stopping catch-up');
+                    await this.db.run(UPDATE.entity(SyncState).set({ syncStatus: 'error' }).where({ ID: 'SINGLETON' }));
                     break outer;
                 }
 
@@ -531,7 +528,7 @@ export class MidnightCrawler {
                     );
                     // Only a permanent error stops retries for this block.
                     // A node outage must stay retryable, so indexing resumes after a reconnect.
-                    if (!isTransientError(err)) this.haltAt(nextHeightToPersist, (err as Error).message);
+                    if (!isTransientError(err)) this.haltAt(nextHeightToPersist, errorMessage(err));
                     await this.db.run(
                         UPDATE.entity(SyncState).set({ syncStatus: 'error' }).where({ ID: 'SINGLETON' })
                     );
@@ -547,8 +544,15 @@ export class MidnightCrawler {
             item.data.catch(() => { /* discard */ });
         }
 
-        log.info(`Catch-up complete: ${processed} blocks in ${((Date.now() - batchStart) / 1000).toFixed(1)}s`);
-        return processed;
+        const seconds = ((Date.now() - batchStart) / 1000).toFixed(1);
+        if (nextHeightToPersist > tipHeight) {
+            // Every stored block writes `syncing`. The index is at the finalized head now.
+            await this.db.run(UPDATE.entity(SyncState).set({ syncStatus: 'synced' }).where({ ID: 'SINGLETON', syncStatus: 'syncing' }));
+            log.info(`Catch-up complete: ${stored} blocks in ${seconds}s`);
+        } else {
+            log.info(`Catch-up ended at height ${nextHeightToPersist - 1} of ${tipHeight}: ${stored} blocks in ${seconds}s`);
+        }
+        return stored;
     }
 
     private async fetchBlockBatchWithRetry(heights: number[]): Promise<PreparedBlock[]> {
@@ -559,11 +563,16 @@ export class MidnightCrawler {
     }
 
     /** A frame the node refuses as a whole is asked again in two halves. The same frame would be refused again. */
-    private async fetchInAcceptedFrames(heights: number[]): Promise<PreparedBlock[]> {
+    private async fetchInAcceptedFrames(heights: number[], askedAgain = false): Promise<PreparedBlock[]> {
         try {
             return await this.processor.fetchBlockBatch(heights);
         } catch (err) {
-            if (!(err instanceof RpcBatchRefusedError) || heights.length < 2) throw err;
+            if (!(err instanceof RpcBatchRefusedError)) throw err;
+            // A refusal names no frame and ends every frame in flight, so one block is asked once more.
+            if (heights.length < 2) {
+                if (askedAgain) throw err;
+                return this.fetchInAcceptedFrames(heights, true);
+            }
             log.warn(`Batch ${heights[0]}-${heights[heights.length - 1]}: ${err.message}; asking again in two halves`);
             const half = Math.ceil(heights.length / 2);
             const lower = await this.fetchInAcceptedFrames(heights.slice(0, half));
@@ -573,21 +582,21 @@ export class MidnightCrawler {
     }
 
     private async withRetry<T>(label: string, run: () => Promise<T>): Promise<T> {
-        let lastError: Error | null = null;
+        let lastError: unknown = null;
         for (let attempt = 1; attempt <= this.config.maxRetries; attempt++) {
             try {
                 return await run();
             } catch (err) {
-                lastError = err as Error;
-                if (!isTransientError(lastError)) {
-                    log.error(`${label} permanent error: ${lastError.message}`);
+                lastError = err;
+                if (!isTransientError(err)) {
+                    log.error(`${label} permanent error: ${errorMessage(err)}`);
                     break;
                 }
                 if (attempt < this.config.maxRetries) {
                     const delay = calcBackoff(attempt, this.config.retryDelay);
                     log.warn(
                         `${label} attempt ${attempt} failed (transient): ` +
-                        `${lastError.message}, retrying in ${Math.round(delay)}ms`
+                        `${errorMessage(err)}, retrying in ${Math.round(delay)}ms`
                     );
                     await this.sleep(delay);
                 }
@@ -730,17 +739,17 @@ export class MidnightCrawler {
                 `(${result.transactionCount} txs, ${result.processingTimeMs}ms)`
             );
         } catch (err) {
-            const error = err as Error;
-            const transient = isTransientError(error);
+            const message = errorMessage(err);
+            const transient = isTransientError(err);
             log.error(
                 `Live: failed to process block ${height} ` +
-                `(${transient ? 'transient' : 'permanent'}): ${error.message}`
+                `(${transient ? 'transient' : 'permanent'}): ${message}`
             );
-            await this.recordError(error.message);
+            await this.recordError(message);
 
             // A node outage stays retryable. A block that keeps failing for another reason halts indexing.
             const state = await this.getSyncState();
-            if ((state?.consecutiveErrors || 0) > 10 && !transient) this.haltAt(height, error.message);
+            if ((state?.consecutiveErrors || 0) > 10 && !transient) this.haltAt(height, message);
         }
     }
 
@@ -783,12 +792,13 @@ export class MidnightCrawler {
             // A head at or below our tip is on our chain if its parent is our block at newHeight - 1.
             // Only a different parent means a fork.
             if (newHeight === 0) return null; // never roll back genesis
-            const localParent: Block | null | undefined = await this.db.run(
+            const localParent: Pick<Block, 'hash'> | null | undefined = await this.db.run(
                 SELECT.one.from(Blocks).columns('hash').where({ height: newHeight - 1 })
             );
-            if (localParent?.hash === parentHash) {
+            // The lowest block of an index that starts mid-chain has no stored parent. Then only the block itself is compared.
+            if (!localParent || localParent.hash === parentHash) {
                 // Same parent, but our block at this height can still be a different child.
-                const local: Block | null | undefined = await this.db.run(
+                const local: Pick<Block, 'hash'> | null | undefined = await this.db.run(
                     SELECT.one.from(Blocks).columns('hash').where({ height: newHeight })
                 );
                 const canonical = local ? bareHex(await this.nodeProvider.getBlockHash(newHeight)) : null;
@@ -902,10 +912,7 @@ export class MidnightCrawler {
         }
     }
 
-    private getCatchUpStartHeight(syncState: {
-        lastIndexedHeight?: number | string | null;
-        lastIndexedHash?: string | null;
-    } | null | undefined): number {
+    private getCatchUpStartHeight(syncState: Pick<SyncState, 'lastIndexedHeight' | 'lastIndexedHash'> | null | undefined): number {
         if (!syncState?.lastIndexedHash) {
             return 0;
         }

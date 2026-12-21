@@ -1,7 +1,4 @@
-/**
- * The state readers decode a contract's state once per change: `queryLedger9ContractState` keeps the decoded
- * state per contract and reuses it while the indexer returns the same bytes.
- */
+/** `queryLedger9ContractState` keeps the decoded state per contract and reuses it while the indexer returns the same bytes. */
 import { queryLedger9ContractState, queryLedger9ContractStateAtTip, indexerTipHeight, __resetPublicDataProvidersForTests, type ContractStateReader } from '../../srv/midnight/public-data-provider';
 import { __resetConfigForTests } from '../../srv/utils/config';
 
@@ -22,12 +19,11 @@ function readerOf(answer: (address: string, at?: unknown) => unknown) {
 }
 
 beforeEach(() => {
-    delete process.env.NIGHTGATE_STATE_DECODE_CACHE_MB;
+    vi.stubEnv('NIGHTGATE_STATE_DECODE_CACHE_MB', undefined);
     __resetConfigForTests();
     __resetPublicDataProvidersForTests();
 });
 afterAll(() => {
-    delete process.env.NIGHTGATE_STATE_DECODE_CACHE_MB;
     __resetConfigForTests();
 });
 
@@ -192,7 +188,7 @@ describe('NIGHTGATE_STATE_DECODE_CACHE_MB', () => {
     const MB = 1024 * 1024;
 
     test('0 decodes on every read', async () => {
-        process.env.NIGHTGATE_STATE_DECODE_CACHE_MB = '0';
+        vi.stubEnv('NIGHTGATE_STATE_DECODE_CACHE_MB', '0');
         __resetConfigForTests();
         const first = serializedState(bytesOf(1));
         const again = serializedState(bytesOf(1));
@@ -205,7 +201,7 @@ describe('NIGHTGATE_STATE_DECODE_CACHE_MB', () => {
     });
 
     test('over the budget the state used longest ago goes first', async () => {
-        process.env.NIGHTGATE_STATE_DECODE_CACHE_MB = '1';
+        vi.stubEnv('NIGHTGATE_STATE_DECODE_CACHE_MB', '1');
         __resetConfigForTests();
         const big = (fill: number) => bytesOf(fill, 0.6 * MB);
         const reads: Record<string, ReturnType<typeof serializedState>[]> = {
@@ -227,7 +223,7 @@ describe('NIGHTGATE_STATE_DECODE_CACHE_MB', () => {
     });
 
     test('a state larger than the budget is not kept', async () => {
-        process.env.NIGHTGATE_STATE_DECODE_CACHE_MB = '1';
+        vi.stubEnv('NIGHTGATE_STATE_DECODE_CACHE_MB', '1');
         __resetConfigForTests();
         const first = serializedState(bytesOf(1, 1.5 * MB));
         const again = serializedState(bytesOf(1, 1.5 * MB));

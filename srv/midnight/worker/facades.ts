@@ -13,7 +13,7 @@ import { getSharedKeyMaterialProvider } from '../wasm-proof-provider';
 import { deriveAttestationSecret, deriveTokenFactoryIssuerSecret } from '../../submission/contract-witnesses';
 import { deriveRoleSeeds } from '../../utils/wallet-hd';
 import { parentPort } from 'node:worker_threads';
-import { FacadeEntry, InitArgs, PendingSave, SerializedBlobs, facades, replaceSubWallet, getSdkVersion, loadDustV2Sdk, loadSdk, log, resolveProvingMode } from './context';
+import { FacadeEntry, InitArgs, PendingSave, SerializedBlobs, facades, replaceSubWallet, loadDustV2Sdk, loadSdk, log, requireFacade, resolveProvingMode } from './context';
 import type { FacadeState, WalletFacade } from '@midnightntwrk/wallet-sdk-facade';
 import type { DustWalletState } from '@midnightntwrk/wallet-sdk-dust-wallet';
 import { dustKeysByEpoch, shieldedKeysByEpoch } from './wallet-tx';
@@ -27,8 +27,11 @@ import {
 } from './sync-replay';
 import { indexerQuery, indexerTimestampMs, IndexerHttpError } from '../../utils/indexer-graphql';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Observable, firstValueFrom, throwError, timeout } from 'rxjs';
+import { firstEmission } from './first-emission';
+import { oneShotSubscription, readLedgerEventStreamTip, type LedgerEventStream } from './indexer-subscription';
+import { initWalletFacade, walletConfiguration } from './wallet-configuration';
 import { withTimeout } from '../../utils/timeout';
+import { getWalletSdkVersion } from '../../utils/package-version';
 
 // Limit for the sync wait before building a tx, so a stuck indexer fails the job instead of hanging it.
 export const BALANCE_SYNC_TIMEOUT_MS = configMs('NIGHTGATE_BALANCE_SYNC_TIMEOUT_MS');
@@ -51,19 +54,19 @@ export async function waitForSyncedStateBounded(entry: FacadeEntry, site: string
 }
 
 // How many dust ledger events the wallet may lag and still count as synced. Event ids are not block heights.
-export const SYNC_TIP_GAP = BigInt(configNumber('NIGHTGATE_SYNC_TIP_GAP'));
+const SYNC_TIP_GAP = BigInt(configNumber('NIGHTGATE_SYNC_TIP_GAP'));
 // Max age of the indexer's latest block. Syncing to an old block makes the wallet spend dust
 // against tree roots the node no longer knows, which fails with error 117.
-export const SYNC_FRESHNESS_MS = configMs('NIGHTGATE_SYNC_FRESHNESS_MS');
+const SYNC_FRESHNESS_MS = configMs('NIGHTGATE_SYNC_FRESHNESS_MS');
 export const SYNC_POLL_MS = 3000;
-export const SYNC_PROGRESS_LOG_MS = 15_000;
+const SYNC_PROGRESS_LOG_MS = 15_000;
 // The sync rate is measured over at most this window, so it reflects the current speed.
-export const SYNC_RATE_WINDOW_MS = 60_000;
+const SYNC_RATE_WINDOW_MS = 60_000;
 // A sync that made no progress for this long is stuck. A sync that still moves is only slow
 // and may run up to the ceiling. 0 or less turns this off.
-export const SYNC_STALL_MS = configMs('NIGHTGATE_PREWARM_STALL_MS');
+const SYNC_STALL_MS = configMs('NIGHTGATE_PREWARM_STALL_MS');
 // Upper limit for the initial sync wait when the caller sets none.
-export const SYNC_CEILING_MS = 12 * 60 * 60 * 1000;
+const SYNC_CEILING_MS = 12 * 60 * 60 * 1000;
 
 /** Sync progress of one wallet, pushed to the main thread because a syncing worker cannot answer calls. Event ids are decimal strings. */
 export interface SyncProgressSnapshot {
@@ -94,7 +97,7 @@ export interface SyncProgressSnapshot {
     dust?: SyncDustFigures;
 }
 
-export interface SyncDustFigures {
+interface SyncDustFigures {
     balance: string;
     availableNotes: number;
     pendingNotes: number;
@@ -105,7 +108,7 @@ export interface SyncDustFigures {
 }
 
 /** Counts like `getBalance`. Undefined when the state has no dust wallet or cannot be read. */
-export function dustFiguresOf(state: FacadeState, entry: Pick<FacadeEntry, 'dustRestoresPersisted'>, now: number = Date.now()): SyncDustFigures | undefined {
+function dustFiguresOf(state: FacadeState, entry: Pick<FacadeEntry, 'dustRestoresPersisted'>, now: number = Date.now()): SyncDustFigures | undefined {
     try {
         const dust = state?.dust;
         if (!dust) return undefined;
@@ -128,7 +131,7 @@ export function dustFiguresOf(state: FacadeState, entry: Pick<FacadeEntry, 'dust
 
 export const syncProgress = new Map<string, SyncProgressSnapshot>();
 
-export function pushSyncProgress(snapshot: SyncProgressSnapshot, dust?: SyncDustFigures): void {
+function pushSyncProgress(snapshot: SyncProgressSnapshot, dust?: SyncDustFigures): void {
     if (dust) snapshot.dust = dust;
     parentPort?.postMessage({ kind: 'sync-progress', sessionId: snapshot.sessionId, snapshot });
 }
@@ -146,9 +149,6 @@ export interface IndexerTip {
 }
 
 const BLOCK_TIP_QUERY = '{ block { height timestamp ledgerParameters } }';
-
-/** Blocks of possible price rise a fee is priced for. 1 is too tight on quiet networks. */
-export const FEE_BLOCKS_MARGIN = 5;
 
 const tipParameters = (b: { ledgerParameters?: unknown } | null | undefined): Pick<IndexerTip, 'ledgerParameters'> =>
     (typeof b?.ledgerParameters === 'string' && b.ledgerParameters !== '' ? { ledgerParameters: b.ledgerParameters } : {});
@@ -168,7 +168,7 @@ async function readIndexerTipHttp(indexerHttpUrl: string): Promise<IndexerTip> {
 }
 
 async function readIndexerTipWs(indexerHttpUrl: string): Promise<IndexerTip | null> {
-    const b = await oneShotSubscription(indexerHttpUrl, 'subscription { blocks { height timestamp ledgerParameters } }', (data) => data?.blocks ?? null);
+    const b = await oneShotSubscription(indexerWsUrlOf(indexerHttpUrl), 'subscription { blocks { height timestamp ledgerParameters } }', (data) => data?.blocks ?? null);
     const timestampMs = indexerTimestampMs(b?.timestamp);
     if (timestampMs === null || !b) return null;
     return { height: b.height != null ? BigInt(String(b.height)) : null, timestampMs, error: null, via: 'ws', ...tipParameters(b) };
@@ -178,7 +178,7 @@ export const indexerTipCache = new Map<string, { tip: IndexerTip; at: number }>(
 const indexerTipVia = new Map<string, IndexerTip['via']>();
 
 /** How long a failed read may reuse the last successful one. 0 turns this off. */
-export function indexerTipGraceMs(): number {
+function indexerTipGraceMs(): number {
     return configMs('NIGHTGATE_INDEXER_TIP_GRACE_MS');
 }
 
@@ -211,15 +211,12 @@ export function indexerTipAgeMs(tip: IndexerTip, now: number = Date.now()): numb
     return tip.timestampMs != null ? Math.max(0, now - tip.timestampMs) : null;
 }
 
-export type LedgerEventStream = 'dust' | 'zswap';
-const STREAM_FIELD: Record<LedgerEventStream, string> = { dust: 'dustLedgerEvents', zswap: 'zswapLedgerEvents' };
-
 /** Last stream tip per indexer and stream, keyed by `streamTipKey`. */
 export const streamTipCache = new Map<string, { tip: bigint; at: number }>();
 export const streamTipKey = (indexerHttpUrl: string, stream: LedgerEventStream): string => `${stream} ${indexerHttpUrl}`;
 
 /** How long a failed read may reuse the last successful one. 0 turns this off. */
-export function streamTipGraceMs(): number {
+function streamTipGraceMs(): number {
     return configMs('NIGHTGATE_STREAM_TIP_GRACE_MS');
 }
 
@@ -228,67 +225,21 @@ export function getDustStreamTip(indexerHttpUrl: string): Promise<bigint | null>
     return getLedgerEventStreamTip(indexerHttpUrl, 'dust');
 }
 
-export async function getLedgerEventStreamTip(indexerHttpUrl: string, stream: LedgerEventStream): Promise<bigint | null> {
+async function getLedgerEventStreamTip(indexerHttpUrl: string, stream: LedgerEventStream): Promise<bigint | null> {
     const key = streamTipKey(indexerHttpUrl, stream);
     const cached = streamTipCache.get(key);
     if (cached && Date.now() - cached.at < 10_000) return cached.tip;
-    const field = STREAM_FIELD[stream];
-    const maxId = await oneShotSubscription(indexerHttpUrl, `subscription { ${field}(id: 0) { id maxId } }`, (data) => data?.[field]?.maxId ?? null);
-    if (maxId != null) {
-        const tip = BigInt(String(maxId));
+    const tip = await readLedgerEventStreamTip(indexerWsUrlOf(indexerHttpUrl), stream);
+    if (tip != null) {
         streamTipCache.set(key, { tip, at: Date.now() });
         return tip;
     }
     return staleStreamTip(stream, cached);
 }
 
-const importWs = () => import('ws');
-let wsModule: ReturnType<typeof importWs> | undefined;
-function loadWs(): ReturnType<typeof importWs> {
-    wsModule ??= importWs().catch((e) => { wsModule = undefined; throw e; });
-    return wsModule;
-}
-
 /** The configured WebSocket URL of each indexer a facade was built against; the derived one for any other. */
 const indexerWsUrls = new Map<string, string>();
-
-/** The `data` of a subscription message, as it comes off the wire. */
-type SubscriptionData = Record<string, { height?: unknown; timestamp?: unknown; ledgerParameters?: unknown; maxId?: string | number | null } | null | undefined>;
-
-/** Opens a GraphQL subscription on the indexer and returns its first answer. Null on any error or after 10 s. */
-async function oneShotSubscription<T>(indexerHttpUrl: string, query: string, pick: (data: SubscriptionData | undefined) => T | null): Promise<T | null> {
-    const wsUrl = indexerWsUrls.get(indexerHttpUrl) ?? deriveIndexerWsUrl(indexerHttpUrl);
-    try {
-        const { default: WebSocket } = await loadWs();
-        return await new Promise<T | null>((resolve) => {
-            const sock = new WebSocket(wsUrl, 'graphql-transport-ws');
-            let settled = false;
-            const done = (v: T | null) => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timer);
-                try { sock.close(); } catch { /* already closed */ }
-                resolve(v);
-            };
-            const timer = setTimeout(() => done(null), 10_000);
-            sock.on('open', () => sock.send(JSON.stringify({ type: 'connection_init' })));
-            sock.on('message', (buf: Buffer) => {
-                try {
-                    const m: { type?: string; payload?: { data?: SubscriptionData } } = JSON.parse(buf.toString());
-                    if (m.type === 'connection_ack') {
-                        sock.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query } }));
-                    } else if (m.type === 'next') {
-                        done(pick(m.payload?.data));
-                    } else if (m.type === 'error' || m.type === 'complete') {
-                        done(null);
-                    }
-                } catch { done(null); }
-            });
-            sock.on('error', () => done(null));
-            sock.on('close', () => done(null));
-        });
-    } catch { return null; }
-}
+const indexerWsUrlOf = (indexerHttpUrl: string): string => indexerWsUrls.get(indexerHttpUrl) ?? deriveIndexerWsUrl(indexerHttpUrl);
 
 function staleStreamTip(stream: LedgerEventStream, cached: { tip: bigint; at: number } | undefined): bigint | null {
     const age = cached ? Date.now() - cached.at : Infinity;
@@ -298,21 +249,8 @@ function staleStreamTip(stream: LedgerEventStream, cached: { tip: bigint; at: nu
 }
 
 /** True when the wallet is connected, close enough to the latest event, and the indexer is current. */
-export function isGenuinelyCaughtUp(r: { connected: boolean; applied: bigint; streamTip: bigint; indexerFresh: boolean }): boolean {
+function isGenuinelyCaughtUp(r: { connected: boolean; applied: bigint; streamTip: bigint; indexerFresh: boolean }): boolean {
     return r.connected && r.streamTip > 0n && r.applied >= 0n && r.applied >= r.streamTip - SYNC_TIP_GAP && r.indexerFresh;
-}
-
-/** Anything with an rxjs-style `subscribe`, as the wallet SDK returns. */
-interface Subscribable<T> { subscribe(observer: { next(v: T): void; error(e: unknown): void; complete(): void }): { unsubscribe?(): void } | undefined }
-
-/** The first value of an SDK observable. Rejects after `timeoutMs`; the subscription ends either way. */
-export function firstEmission<T>(source: Subscribable<T>, timeoutMs: number, what: string): Promise<T> {
-    // Wrapped, because the SDK may bring its own rxjs copy and `from()` only takes its own kind.
-    const observable = new Observable<T>(subscriber => {
-        const sub = source.subscribe({ next: v => subscriber.next(v), error: e => subscriber.error(e), complete: () => subscriber.complete() });
-        return () => sub?.unsubscribe?.();
-    });
-    return firstValueFrom(observable.pipe(timeout({ first: timeoutMs, with: () => throwError(() => new Error(`no ${what} within ${timeoutMs} ms`)) })));
 }
 
 /** The wallet's current state without waiting for a sync, or null on timeout or error. */
@@ -441,10 +379,10 @@ export async function waitForGenuineSync(entry: FacadeEntry, timeoutMs: number, 
     const tip = await getIndexerTip(indexerHttpUrl);
     const behind = lastHighest >= 0n && lastApplied >= 0n ? (lastHighest - lastApplied).toString() : '?';
     const rate = syncProgress.get(sessionId)?.eventsPerSecond;
-    throw new NightgateError('WALLET_NOT_SYNCED', `wallet not synced to tip after ${timeoutMs}ms (absolute ceiling): still ${behind} events behind at ${rate != null ? rate.toFixed(1) : '?'} events/s, dust appliedIndex=${lastApplied} streamTip=${lastHighest}, blockHeight=${tip.height}; the sync was moving (no stall detected), raise NIGHTGATE_PREWARM_SYNC_TIMEOUT_MS or wait for a quieter machine`);
+    throw new NightgateError('WALLET_NOT_SYNCED', `wallet not synced to tip after ${timeoutMs}ms: still ${behind} events behind at ${rate != null ? rate.toFixed(1) : '?'} events/s, dust appliedIndex=${lastApplied} streamTip=${lastHighest}, blockHeight=${tip.height}; the sync was moving (no stall detected), retry later or allow a longer wait`);
 }
 
-export async function buildFacade(args: InitArgs): Promise<FacadeEntry> {
+async function buildFacade(args: InitArgs): Promise<FacadeEntry> {
     const sdk = await loadSdk();
 
     // Each key type comes from its own HD path, as in the Lace wallet.
@@ -454,11 +392,7 @@ export async function buildFacade(args: InitArgs): Promise<FacadeEntry> {
     const zswapKeys = sdk.ledger.ZswapSecretKeys.fromSeed(roleSeeds.zswap);
     const dustKey = sdk.ledger.DustSecretKey.fromSeed(roleSeeds.dust);
 
-    const txHistoryStorage = new sdk.abstractions.InMemoryTransactionHistoryStorage(
-        sdk.facade.WalletEntrySchema,
-        sdk.facade.mergeWalletEntries
-    );
-    const { createKeystore, PublicKey } = sdk.unshielded;
+    const { createKeystore } = sdk.unshielded;
     const unshieldedKeystore = revocableKeystore(createKeystore({ kind: 'schnorr', secret: roleSeeds.night }, args.networkId));
     // The wallets derive the keys of each ledger version from these seeds, so they can follow a fork.
     const walletSeeds = { shielded: roleSeeds.zswap, unshielded: roleSeeds.night, dust: roleSeeds.dust };
@@ -471,41 +405,12 @@ export async function buildFacade(args: InitArgs): Promise<FacadeEntry> {
     }
 
     if (args.indexerWsUrl) indexerWsUrls.set(args.indexerHttpUrl, args.indexerWsUrl);
-    const configuration = sdk.facade.WalletFacade.resolveConfiguration({
-        networkId: args.networkId,
-        provingServerUrl: new URL(args.proofServerUrl),
-        ...(sharedKeys ? { provers: { v9: { kind: 'wasm', keyMaterialProvider: sharedKeys } } } : {}),
-        relayURL: new URL(args.relayUrl),
-        indexerClientConnection: {
-            indexerHttpUrl: args.indexerHttpUrl,
-            indexerWsUrl: args.indexerWsUrl
-        },
-        txHistoryStorage,
-        // A fee of 0 makes the SDK build an empty dust part, which the node rejects with 1010/117.
-        // additionalFeeOverhead of at least 1 prevents that.
-        costParameters: { additionalFeeOverhead: 1n, feeBlocksMargin: FEE_BLOCKS_MARGIN }
-    });
+    const configuration = walletConfiguration(sdk, args, sharedKeys ? { v9: { kind: 'wasm', keyMaterialProvider: sharedKeys } } : undefined);
 
-    const dustParameters = sdk.ledger.LedgerParameters.initialParameters().dust;
-    const ShieldedWallet = sdk.shielded.ShieldedWallet;
-    const UnshieldedWallet = sdk.unshielded.UnshieldedWallet;
-    const DustWallet = sdk.dust.DustWallet;
-    const restore = args.restoreBlobs;
-
-    const facade = await sdk.facade.WalletFacade.init({
-        configuration,
-        shielded: () => restore?.shielded
-            ? ShieldedWallet(configuration).restore(restore.shielded)
-            : ShieldedWallet(configuration).startWithSeed(walletSeeds.shielded),
-        unshielded: () => restore?.unshielded
-            ? UnshieldedWallet(configuration).restore(restore.unshielded)
-            : UnshieldedWallet(configuration).startWithPublicKey(PublicKey.fromKeyStore(unshieldedKeystore)),
-        // A restored dust state can refer to tree roots the node has forgotten, so its dust cannot be
-        // spent (error 117). NIGHTGATE_DUST_COLD_START syncs the dust wallet from scratch instead.
-        dust: () => (restore?.dust && !configFlag('NIGHTGATE_DUST_COLD_START'))
-            ? DustWallet(configuration).restore(restore.dust)
-            : DustWallet(configuration).startWithSeed(walletSeeds.dust, dustParameters)
-    });
+    // A restored dust state can refer to tree roots the node has forgotten, so its dust cannot be
+    // spent (error 117). NIGHTGATE_DUST_COLD_START syncs the dust wallet from scratch instead.
+    const restore = args.restoreBlobs && configFlag('NIGHTGATE_DUST_COLD_START') ? { ...args.restoreBlobs, dust: undefined } : args.restoreBlobs;
+    const facade = await initWalletFacade(sdk, configuration, walletSeeds, unshieldedKeystore, restore);
 
     await facade.start(walletSeeds);
     log('info', `facade started for ${args.sessionId.slice(0, 16)} (restored=${!!restore})`);
@@ -515,9 +420,9 @@ export async function buildFacade(args: InitArgs): Promise<FacadeEntry> {
         facade,
         restoredSubWallets: {
             shielded: !!restore?.shielded,
-            dust: !!restore?.dust && !configFlag('NIGHTGATE_DUST_COLD_START')
+            dust: !!restore?.dust
         },
-        sdkVersion: getSdkVersion(),
+        sdkVersion: getWalletSdkVersion(),
         zswapKeys,
         dustKey,
         walletSeeds,
@@ -530,17 +435,17 @@ export async function buildFacade(args: InitArgs): Promise<FacadeEntry> {
     };
 }
 
-export let saveSeqCounter = 0;
+let saveSeqCounter = 0;
 
 // Keyed by save number and not by wallet, so a wallet unloaded before the
 // confirmation arrives does not leave a waiter hanging.
-export const saveAckWaiters = new Map<number, () => void>();
+const saveAckWaiters = new Map<number, () => void>();
 
 export function resolveSaveAckWaiter(seq: number): void {
     saveAckWaiters.get(seq)?.();
 }
 
-export interface PushStateSaveOptions {
+interface PushStateSaveOptions {
     /** Runs before sending, so a waiter is registered before any confirmation can arrive. */
     beforePost?: (seq: number) => void;
     /** `dustSaveKey` of the dust blob, remembered on confirmation so an unchanged state skips the next collapse. */
@@ -548,7 +453,7 @@ export interface PushStateSaveOptions {
 }
 
 /** `lastSavedBlobs` changes only on confirmation, so a lost save is sent again on the next tick. */
-export function pushStateSave(sessionId: string, entry: FacadeEntry, blobs: SerializedBlobs, options: PushStateSaveOptions = {}): number {
+function pushStateSave(sessionId: string, entry: FacadeEntry, blobs: SerializedBlobs, options: PushStateSaveOptions = {}): number {
     const seq = ++saveSeqCounter;
     entry.pendingSaves ??= new Map();
     // The epochs let applySaveAck ignore saves of a wallet that was replaced since.
@@ -617,7 +522,7 @@ export function applySaveAck(entry: FacadeEntry, seq: number): void {
 /** Reports sync progress while no job waits, because `waitForGenuineSync` reports only during a wait. */
 export const PROGRESS_WATCH_MS = configMs('NIGHTGATE_PROGRESS_WATCH_MS');
 
-export function startProgressWatch(sessionId: string, entry: FacadeEntry): void {
+function startProgressWatch(sessionId: string, entry: FacadeEntry): void {
     if (entry.progressTimer) return;
     let busy = false;
     entry.progressTimer = setInterval(async () => {
@@ -635,7 +540,7 @@ export function startProgressWatch(sessionId: string, entry: FacadeEntry): void 
 }
 
 /** Logs once when the SDK's comparison of indexer and node changes its result. The SDK only keeps that result in the wallet state. */
-export function noteIndexerLiveness(sessionId: string, entry: FacadeEntry, state: FacadeState): void {
+function noteIndexerLiveness(sessionId: string, entry: FacadeEntry, state: FacadeState): void {
     const liveness = state?.unshielded?.progress?.indexerLiveness;
     if (!liveness || liveness._tag === entry.lastIndexerLiveness) return;
     const before = entry.lastIndexerLiveness;
@@ -654,7 +559,7 @@ export function noteIndexerLiveness(sessionId: string, entry: FacadeEntry, state
 export async function progressWatchTick(sessionId: string, entry: FacadeEntry, now: number = Date.now()): Promise<void> {
     if (facades.get(sessionId) !== entry) return;
     const last = syncProgress.get(sessionId);
-    const refreshedByWait = !!last && now - Date.parse(last.updatedAt) < PROGRESS_WATCH_MS;
+    const refreshedByWait = !!last && last.label !== 'idle' && now - Date.parse(last.updatedAt) < PROGRESS_WATCH_MS;
     const replayArmed = snapshotReplayResetMs() > 0 && !!(entry.restoredSubWallets?.dust || entry.restoredSubWallets?.shielded);
     if (refreshedByWait && !replayArmed) return;
     const state = await peekFacadeState(entry.facade, 5_000);
@@ -689,7 +594,7 @@ export async function progressWatchTick(sessionId: string, entry: FacadeEntry, n
 }
 
 /** How long a restored wallet part may be stuck before it is replaced. 0 turns this off. */
-export function snapshotReplayResetMs(): number {
+function snapshotReplayResetMs(): number {
     return configMs('NIGHTGATE_SNAPSHOT_REPLAY_RESET_MS');
 }
 
@@ -724,7 +629,7 @@ export async function checkSnapshotReplay(sessionId: string, entry: FacadeEntry,
 }
 
 /** Replaces a wallet part with a fresh one under the submit lock. Saves it and raises the epoch, so no restart or old save brings the broken state back. */
-export async function resetRestoredSubWallet(entry: FacadeEntry, kind: ReplayKind, reason: string): Promise<boolean> {
+async function resetRestoredSubWallet(entry: FacadeEntry, kind: ReplayKind, reason: string): Promise<boolean> {
     return withSessionLocks([entry.sessionId], async () => {
         if (facades.get(entry.sessionId) !== entry) return false;
         const id = entry.sessionId.slice(0, 16);
@@ -771,12 +676,12 @@ export async function resetRestoredSubWallet(entry: FacadeEntry, kind: ReplayKin
     });
 }
 
-export function syncStateLogMs(): number {
+function syncStateLogMs(): number {
     return configMs('NIGHTGATE_SYNC_STATE_LOG_MS');
 }
 
 /** Logs the positions the saved state resumes from, so a problem shows before a restart needs them. */
-export async function maybeLogSyncState(sessionId: string, entry: FacadeEntry, now: number = Date.now()): Promise<void> {
+async function maybeLogSyncState(sessionId: string, entry: FacadeEntry, now: number = Date.now()): Promise<void> {
     const interval = syncStateLogMs();
     if (interval <= 0 || now - (entry.lastSyncStateLogAt ?? 0) < interval) return;
     entry.lastSyncStateLogAt = now;
@@ -786,7 +691,7 @@ export async function maybeLogSyncState(sessionId: string, entry: FacadeEntry, n
 }
 
 /** Each save serializes several MB, so a short interval costs much GC. The interval only limits how much sync a crash redoes. */
-export function saveIntervalMs(): number {
+function saveIntervalMs(): number {
     return configMs('NIGHTGATE_SAVE_INTERVAL_MS');
 }
 
@@ -797,7 +702,7 @@ let saveLane: Promise<void> = Promise.resolve();
 /** How long one tick may hold the lane. A tick that hangs keeps running, but the other wallets get their saves. */
 const saveLaneHoldMs = (intervalMs: number): number => Math.max(5 * 60_000, 2 * intervalMs);
 
-export function startPeriodicSave(sessionId: string, entry: FacadeEntry): void {
+function startPeriodicSave(sessionId: string, entry: FacadeEntry): void {
     if (entry.saveTimer) return;
     let tickCount = 0;
     const intervalMs = saveIntervalMs();
@@ -842,6 +747,8 @@ async function saveTick(sessionId: string, entry: FacadeEntry, tickCount: number
         const { blobs, dustKey, dustCollapse } = await collectSerializedStates(entry.facade, entry);
         if (dustCollapse) parentPort?.postMessage({ kind: 'save-stats', sessionId, dust: dustCollapse });
         if (dustCollapse?.verifyMs != null) entry.lastDustVerifyMs = dustCollapse.verifyMs;
+        // The last await of the tick. An unload or a replaced part after the checks below would go unseen.
+        if (facades.get(sessionId) === entry && hasAnyBlob(blobs)) await maybeLogSyncState(sessionId, entry);
         // An unloaded wallet has made its final save. A push from this older collect would overwrite it.
         if (facades.get(sessionId) !== entry) return;
         if ((entry.dustEpoch ?? 0) !== epochAtCollect && blobs.dust) {
@@ -862,7 +769,6 @@ async function saveTick(sessionId: string, entry: FacadeEntry, tickCount: number
         log('debug', `save-tick #${tickCount} collect returned in ${collectMs}ms: ${shape}`);
 
         if (!hasAnyBlob(blobs)) return;
-        await maybeLogSyncState(sessionId, entry);
         // Send only the parts that differ from the last confirmed save, so a failed save is retried.
         const changed = diffAgainstConfirmed(entry, blobs);
         if (!hasAnyBlob(changed)) {
@@ -876,7 +782,7 @@ async function saveTick(sessionId: string, entry: FacadeEntry, tickCount: number
     }
 }
 
-export interface CollectedStates {
+interface CollectedStates {
     blobs: SerializedBlobs;
     /** `dustSaveKey` of `blobs.dust`, when the state exposed one. */
     dustKey?: string;
@@ -885,12 +791,18 @@ export interface CollectedStates {
 }
 
 /** The last confirmed dust save, so an unchanged dust state is not serialized again. */
-export type SaveSkipContext = Pick<FacadeEntry, 'dustEpoch' | 'lastSavedDustKey' | 'lastDustVerifyMs'>;
+type SaveSkipContext = Pick<FacadeEntry, 'dustEpoch' | 'lastSavedDustKey' | 'lastDustVerifyMs'>;
 
-/** `deadline` is when the thread ends. A dust check that cannot finish by then is left out, and the last confirmed dust save stands. */
+/** Time a stop keeps after collecting, for the push and its confirmation. */
+const STOP_PUSH_RESERVE_MS = 3_000;
+
+/** `deadline` is when the thread ends. A part that has not answered shortly before it is left out, and its last confirmed save stands.
+ *  Under a deadline a failed dust collapse is left out as well, because a full dust blob takes minutes to restore. */
 export async function collectSerializedStates(facade: Pick<WalletFacade, 'shielded' | 'unshielded' | 'dust'>, skip?: SaveSkipContext, deadline?: number): Promise<CollectedStates> {
     const blobs: SerializedBlobs = {};
     const out: CollectedStates = { blobs };
+    // Closed once the result is handed out, so a part that answers late changes nothing.
+    let open = true;
     const tryOne = async (key: 'shielded' | 'unshielded' | 'dust') => {
         try {
             const sub = facade?.[key];
@@ -898,25 +810,31 @@ export async function collectSerializedStates(facade: Pick<WalletFacade, 'shield
                 const started = Date.now();
                 try {
                     const collapsed = await collapsedDustSave(facade.dust, skip, deadline);
+                    if (!open) return;
                     out.dustCollapse = collapsed.sample;
                     if (collapsed.skipped) return;
                     blobs.dust = collapsed.blob;
                     if (collapsed.dustKey !== null) out.dustKey = collapsed.dustKey;
                     return;
                 } catch (err) {
-                    noteDustCollapseFallback(errorMessage(err));
+                    if (!open) return;
+                    noteDustCollapseFallback(errorMessage(err), deadline === undefined);
                     out.dustCollapse = { outcome: 'uncollapsed', ms: Date.now() - started, verifyMs: null, fullBytes: null, bytes: null, at: new Date().toISOString() };
+                    if (deadline !== undefined) return;
                 }
             }
             if (sub && typeof sub.serializeState === 'function') {
                 const blob = await sub.serializeState();
-                if (typeof blob === 'string') blobs[key] = blob;
+                if (open && typeof blob === 'string') blobs[key] = blob;
             }
         } catch {
             // One missing part must not block the others.
         }
     };
-    await Promise.all([tryOne('shielded'), tryOne('unshielded'), tryOne('dust')]);
+    const parts = Promise.all([tryOne('shielded'), tryOne('unshielded'), tryOne('dust')]);
+    if (deadline === undefined) await parts;
+    else await Promise.race([parts, sleep(Math.max(0, deadline - STOP_PUSH_RESERVE_MS - Date.now()), undefined, { ref: false })]);
+    open = false;
     return out;
 }
 
@@ -924,18 +842,15 @@ export async function collectSerializedStates(facade: Pick<WalletFacade, 'shield
 const dustCollapseNoted = new Set<string>();
 const DUST_COLLAPSE_NOTED_MAX = 64;
 
-
 // A collapse slower than this is logged at INFO, so the operator sees the cost grow.
-export const DUST_COLLAPSE_SLOW_MS = 5000;
+const DUST_COLLAPSE_SLOW_MS = 5000;
 
 type CollapsedDustSave =
     | { skipped: true; sample: DustCollapseSample }
     | { skipped: false; blob: string; dustKey: string | null; sample: DustCollapseSample };
 
-/** Time a stop keeps after the dust check, for the push and its confirmation. */
-const STOP_PUSH_RESERVE_MS = 3_000;
-
-/** Like `serializeState()` with the dust tree shrunk. Skips an unchanged state. Saves the full blob if the restore check fails or times out. */
+/** Like `serializeState()` with the dust tree shrunk. Skips an unchanged state.
+ *  When the restore check fails, it returns the full blob, or nothing under a deadline. */
 async function collapsedDustSave(dust: WalletFacade['dust'], skip?: SaveSkipContext, deadline?: number): Promise<CollapsedDustSave> {
     const started = Date.now();
     const skipped = (): CollapsedDustSave => ({ skipped: true, sample: { outcome: 'skipped', ms: Date.now() - started, verifyMs: null, fullBytes: null, bytes: null, at: new Date().toISOString() } });
@@ -965,27 +880,30 @@ async function collapsedDustSave(dust: WalletFacade['dust'], skip?: SaveSkipCont
     const verifyMs = Date.now() - verifyStarted;
     const ms = Date.now() - started;
     if (!verdict.ok) {
-        noteDustCollapseFallback(verdict.reason);
-        return { skipped: false, blob: collapsed.fullBlob, dustKey, sample: { outcome: 'uncollapsed', ms, verifyMs, fullBytes: collapsed.fullBytes, bytes: collapsed.fullBytes, at: new Date().toISOString() } };
+        noteDustCollapseFallback(verdict.reason, deadline === undefined);
+        const sample: DustCollapseSample = { outcome: 'uncollapsed', ms, verifyMs, fullBytes: collapsed.fullBytes, bytes: collapsed.fullBytes, at: new Date().toISOString() };
+        if (deadline !== undefined) return { skipped: true, sample };
+        return { skipped: false, blob: collapsed.fullBlob, dustKey, sample };
     }
     const bytes = collapsed.bytes.length;
     log(ms > DUST_COLLAPSE_SLOW_MS ? 'info' : 'debug', `dust snapshot collapsed ${collapsed.fullBytes} -> ${bytes} bytes in ${ms}ms (verify ${verifyMs}ms, ${collapsed.ranges} ranges, ${collapsed.ownLeaves} own leaves)`);
     return { skipped: false, blob: collapsedDustBlob(collapsed.fullBlob, collapsed.bytes), dustKey, sample: { outcome: 'collapsed', ms, verifyMs, fullBytes: collapsed.fullBytes, bytes, at: new Date().toISOString() } };
 }
 
-function noteDustCollapseFallback(reason: string): void {
-    const kind = reason.replace(/(0x)?[0-9a-f]{16,}/gi, '<hex>');
+function noteDustCollapseFallback(reason: string, savedFull: boolean): void {
+    const text = savedFull ? `dust snapshot saved uncollapsed: ${reason}` : `dust part left out of the final save, the last confirmed one stands: ${reason}`;
+    const kind = text.replace(/(0x)?[0-9a-f]{16,}/gi, '<hex>');
     if (dustCollapseNoted.has(kind)) return;
     if (dustCollapseNoted.size >= DUST_COLLAPSE_NOTED_MAX) dustCollapseNoted.clear();
     dustCollapseNoted.add(kind);
-    log('warn', `dust snapshot saved uncollapsed: ${reason}`);
+    log('warn', text);
 }
 
-export function hasAnyBlob(b: SerializedBlobs): boolean {
+function hasAnyBlob(b: SerializedBlobs): boolean {
     return !!(b.shielded || b.unshielded || b.dust);
 }
 
-export function diffAgainstConfirmed(entry: FacadeEntry, blobs: SerializedBlobs): SerializedBlobs {
+function diffAgainstConfirmed(entry: FacadeEntry, blobs: SerializedBlobs): SerializedBlobs {
     const saved = entry.lastSavedBlobs ?? {};
     const changed: SerializedBlobs = {};
     if (blobs.shielded && blobs.shielded !== saved.shielded) changed.shielded = blobs.shielded;
@@ -1040,6 +958,7 @@ export async function init(args: InitArgs, build: (args: InitArgs) => Promise<Fa
         const entry = await running;
         return { facadeReady: true, alreadyExisted: true, sdkVersion: entry.sdkVersion };
     }
+    if (args.onlyIfLoaded) return { facadeReady: false, alreadyExisted: false };
     evictedWhileBuilding.delete(args.sessionId);
     const building = (async () => {
         const entry = await build(args);
@@ -1069,21 +988,21 @@ async function zeroEntry(entry: FacadeEntry, sessionId: string): Promise<void> {
         try { entry.attestationSecret?.fill?.(0); } catch { /* not a buffer */ }
         try { entry.tokenFactoryIssuerSecret?.fill?.(0); } catch { /* not a buffer */ }
         await entry.facade?.stop?.();
-        for (const seed of Object.values(entry.walletSeeds ?? {})) seed.fill(0);
     } catch (err) {
         log('warn', `evict cleanup failed for ${sessionId.slice(0, 16)}: ${errorMessage(err)}`);
+    } finally {
+        for (const seed of Object.values(entry.walletSeeds ?? {})) seed.fill(0);
     }
 }
 
-export async function cpuProfile({ seconds, dir }: { seconds?: number; dir?: string }) {
+async function cpuProfile({ seconds, dir }: { seconds?: number; dir?: string }) {
     const p = await profileCurrentThread(seconds ?? 20, { dir, filePrefix: 'worker' });
     log('info', `cpuProfile: ${p.seconds}s sampled, idle ${p.idlePercent}%, gc ${p.gcPercent}% (${p.gc.count} collections, ${p.gc.totalMs}ms), wasm ${p.wasmPercent}%, heap ${p.heapAfter.usedMb}/${p.heapAfter.limitMb} MB, external ${p.heapAfter.externalMb} MB, top: ${p.topFunctions.slice(0, 3).map((f: { label: string; percent: number }) => `${f.label.split('  ')[0]} ${f.percent}%`).join(', ')}`);
-    return { thread: 'worker', facadeCount: facades.size, ...p };
+    return { thread: 'worker' as const, facadeCount: facades.size, ...p };
 }
 
-export async function waitForSyncedState({ sessionId, timeoutMs, stallMs }: { sessionId: string; timeoutMs?: number; stallMs?: number }) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+export async function waitForSyncedState({ sessionId, timeoutMs, stallMs }: { sessionId: string; timeoutMs?: number; stallMs?: number }): Promise<{ synced: true }> {
+    const entry = requireFacade(sessionId);
     // The SDK's isSynced is always true when highestIndex is 0, so use our own check.
     await waitForGenuineSync(entry, timeoutMs ?? SYNC_CEILING_MS, 'prewarm', stallMs ?? SYNC_STALL_MS);
     return { synced: true };

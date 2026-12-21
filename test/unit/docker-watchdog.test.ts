@@ -12,6 +12,8 @@ import { promisify } from 'node:util';
 const run = promisify(execFile);
 const SCRIPT = path.resolve(__dirname, '../../docker/watchdog.sh').replace(/\\/g, '/');
 const hasShell = spawnSync('sh', ['-c', 'exit 0']).status === 0;
+const LOCK_PROBE = path.join(os.tmpdir(), `nightgate-watchdog-flock-${process.pid}`).replace(/\\/g, '/');
+const hasFlock = spawnSync('sh', ['-c', `exec 9>"${LOCK_PROBE}"; flock -n 9; rc=$?; rm -f "${LOCK_PROBE}"; exit $rc`]).status === 0;
 
 const FAKE_DOCKER = `#!/bin/sh
 case "$1" in
@@ -21,7 +23,7 @@ case "$1" in
             *StartedAt*) echo "$FAKE_STARTED" ;;
         esac ;;
     exec) shift 2; exec "$@" ;;
-    restart) echo "$*" >> "$FAKE_CALLS" ;;
+    restart) echo "$*" >> "$FAKE_CALLS"; [ -z "$FAKE_RESTART_SECONDS" ] || sleep "$FAKE_RESTART_SECONDS" ;;
 esac
 `;
 
@@ -238,6 +240,19 @@ describe.skipIf(!hasShell)('docker/watchdog.sh', () => {
         await minute();
         expect(restarts()).toEqual([]);
         expect(logLines().at(-1)).toContain('the server check fails, restart skipped: load 41 on 8 cores');
+    });
+
+    it.skipIf(!hasFlock)('does nothing in a run that starts while another run restarts the container', async () => {
+        scenario.checks = { ...PASSING, database: false };
+        env.FAKE_RESTART_SECONDS = '5';
+        fs.writeFileSync(file('nightgate-watchdog.count'), '2\n');
+        const restarting = run('sh', [SCRIPT], { env });
+        await vi.waitFor(() => expect(restarts()).toHaveLength(1), { timeout: 60_000, interval: 100 });
+
+        await minute();
+        await restarting;
+        expect(restarts()).toEqual(['restart -t 90 odatano-nightgate']);
+        expect(read('nightgate-watchdog.count').trim()).toBe('0');
     });
 
     it('says so when the container is not there', async () => {

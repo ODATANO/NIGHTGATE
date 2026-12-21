@@ -4,6 +4,8 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { bech32m } from '@scure/base';
+import { indexerCheck, withSdk, fakeAddressFormat } from '../fixtures/txbuilder-fakes';
+import { offerBalance } from '../fixtures/ledger-balance';
 
 const NIGHT = '00'.repeat(32);
 const CREDIT = 'cc'.repeat(32);
@@ -18,20 +20,12 @@ vi.mock('@midnightntwrk/ledger-v9', () => ({
     addressFromKey: (k: { value: string }) => (k.value === '11'.repeat(32) ? 'a1'.repeat(32) : 'ee'.repeat(32))
 }));
 
-// The wallet's sealed handles are plain records here: `{ sealed, tx }` going in, `{ stage, tx }` coming out.
-vi.mock('../../src/txbuilder/wallet-tx.mjs', async (importOriginal) => ({
-    ...(await importOriginal<Record<string, unknown>>()),
-    sealTx: async (stage: string, tx: unknown) => ({ sealed: stage, tx }),
-    openTx: async (handle: { tx: unknown }) => handle.tx,
-    shieldedKeysByEpoch: async () => ({ v8: 'keys-v8', v9: 'keys-v9' })
-}));
-
-// The one question to the indexer before a wallet starts is answered here; its own tests ask a stand-in indexer.
-const indexerCheck = vi.hoisted(() => ({ calls: [] as Array<[string, string]>, fail: null as Error | null }));
-vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) => ({
-    ...(await importOriginal<Record<string, unknown>>()),
-    assertIndexerAnswers: async (url: string, who: string) => { indexerCheck.calls.push([url, who]); if (indexerCheck.fail) throw indexerCheck.fail; }
-}));
+vi.mock('../../src/txbuilder/wallet-tx.mjs', async (importOriginal) =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).walletTxWithPlainHandles(await importOriginal<object>()));
+vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).apiProviderWithIndexerCheck(await importOriginal<object>()));
+vi.mock('../../src/txbuilder/wallet-sdk.mjs', async () =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).walletSdkFromSeam());
 
 const importTxBuilder = () => import('../../src/txbuilder/index.mjs' as string);
 
@@ -41,7 +35,8 @@ const output = (value: bigint, owner: string, type = NIGHT) => ({ value, owner, 
 function paymentTx(offer: Record<string, unknown> = {}, intent: Record<string, unknown> = {}, top: Record<string, unknown> = {}): any {
     const inputs = [input(5000n)];
     const body = { inputs, outputs: [output(700n, TO_RAW), output(4300n, OWN)], signatures: inputs.map(() => ({})), ...offer };
-    return { guaranteedOffer: undefined, fallibleOffer: undefined, intents: new Map([[1, { actions: [], fallibleUnshieldedOffer: body, ...intent }]]), ...top };
+    const intents = new Map([[1, { actions: [], fallibleUnshieldedOffer: body, ...intent }]]);
+    return { guaranteedOffer: undefined, fallibleOffer: undefined, intents, imbalances: (segment: number) => offerBalance(intents, segment), ...top };
 }
 
 describe('readUnshieldedTransfer', () => {
@@ -63,10 +58,10 @@ describe('readUnshieldedTransfer', () => {
         await refused(paymentTx({}, {}, { guaranteedOffer: { inputs: [] } }), /not an unshielded transfer: it carries a shielded offer/);
         await refused({ intents: new Map() }, /carries 0 intents/);
         await refused(paymentTx({}, { actions: [{}] }), /carries a contract action/);
-        await refused(paymentTx({}, { dustActions: { spends: [] } }), /carries dust actions/);
-        await refused(paymentTx({}, { guaranteedUnshieldedOffer: { inputs: [], outputs: [] } }), /carries 2 unshielded offers/);
+        await refused(paymentTx({}, { dustActions: { spends: [{}], registrations: [] } }), /carries dust actions/);
+        await refused(paymentTx({}, { guaranteedUnshieldedOffer: { inputs: [input(1n)], outputs: [], signatures: [{}] } }), /carries a guaranteed and a fallible unshielded offer/);
         await refused(paymentTx({ inputs: [] }), /spends nothing/);
-        await refused(paymentTx({ outputs: [output(1n, TO_RAW), output(1n, TO_RAW), output(4998n, OWN)] }), /creates 3 coins/);
+        await refused(paymentTx({ outputs: [output(1n, TO_RAW), output(1n, TO_RAW), output(4998n, OWN)] }), /carries 3 outputs/);
         await refused(paymentTx({ signatures: [] }), /is not signed: 0 signature\(s\) for 1 input\(s\)/);
         await refused(paymentTx({ outputs: [output(5000n, TO_RAW, CREDIT)] }), /creates a token type it does not spend/);
         await refused(paymentTx({ outputs: [output(700n, TO_RAW), output(4300n, OTHER)] }), /pays two addresses/);
@@ -117,26 +112,19 @@ describe('createUnshieldedWallet', () => {
             },
             abstractions: { InMemoryTransactionHistoryStorage: class { /* stand-in */ } },
             facade: { WalletEntrySchema: {}, mergeWalletEntries: () => ({}), DefaultForkSchedule: { v9: 2_000_000n } },
-            addressFormat: {
-                mainnet: Symbol('Mainnet'),
-                MidnightBech32m: class {
-                    static prefix = 'mn';
-                    constructor(readonly type: string, readonly network: string | symbol, readonly data: Buffer) { /* records the parts */ }
-                },
-                UnshieldedAddress: { codec: { decode: (network: string, repr: { type: string; network: string; data: Buffer }) => { calls.decoded.push([network, repr.type, repr.network]); return { data: repr.data }; } } }
-            },
+            addressFormat: fakeAddressFormat(calls.decoded),
             deriveRoleSeeds: async () => ({ zswap: new Uint8Array(32), dust: new Uint8Array(32), night: new Uint8Array(32) }),
             provingService: { prove: vi.fn(async () => proven) }
         };
         return { sdk, wallet, calls };
     }
 
-    beforeEach(() => { vi.clearAllMocks(); indexerCheck.calls.length = 0; indexerCheck.fail = null; });
+    beforeEach(() => indexerCheck.reset());
 
     it('syncs the unshielded wallet of the seed and shows its coins', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
         const { sdk, wallet, calls } = fakeSdk();
-        const w = await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk });
+        const w = await createUnshieldedWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         expect(calls.configuration).toMatchObject({ networkId: 'preprod', forks: { v9: 2_000_000n }, indexerClientConnection: { indexerHttpUrl: URLS.indexerHttpUrl, indexerWsUrl: URLS.indexerWsUrl } });
         expect(wallet.start).toHaveBeenCalledTimes(1);
         expect(w).toMatchObject({ address: OWN_ADDRESS, nightTokenType: NIGHT });
@@ -151,16 +139,19 @@ describe('createUnshieldedWallet', () => {
         expect(wallet.stop).toHaveBeenCalledTimes(1);
 
         const resumed = fakeSdk();
-        await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk: resumed.sdk, walletState: '{"saved":true}' });
+        await createUnshieldedWallet(withSdk(resumed.sdk, { ...URLS, seedHex: SEED, walletState: '{"saved":true}' }));
         expect(resumed.calls.restored).toEqual(['{"saved":true}']);
     });
 
     it('is not synced and builds nothing while the wallet reads the chain before ledger 9', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
         const { sdk, wallet } = fakeSdk(paymentTx(), 1_000_000n);
-        const w = await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk });
-        const waited = await Promise.race([w.sync().then(() => 'synced'), new Promise((resolve) => setTimeout(() => resolve('waiting'), 30))]);
-        expect(waited).toBe('waiting');
+        const w = await createUnshieldedWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
+        // The fake wallet sends its one state at once, so a sync that would settle has settled after one turn.
+        let synced = false;
+        void w.sync().then(() => { synced = true; });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(synced).toBe(false);
         await expect(w.buildTransfer({ amount: 700n, to: TO })).rejects.toThrow(/does not read the chain at ledger 9 yet/);
         expect(wallet.transferTransaction).not.toHaveBeenCalled();
     });
@@ -168,32 +159,32 @@ describe('createUnshieldedWallet', () => {
     it('asks the indexer once before the wallet starts, and does not start against one that does not answer', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
         const alive = fakeSdk();
-        await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk: alive.sdk });
+        await createUnshieldedWallet(withSdk(alive.sdk, { ...URLS, seedHex: SEED }));
         expect(indexerCheck.calls).toEqual([[URLS.indexerHttpUrl, 'createUnshieldedWallet']]);
 
         indexerCheck.fail = new Error('createUnshieldedWallet: no indexer answers at indexer.example (HTTP 410: decommissioned)');
         const dead = fakeSdk();
-        await expect(createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk: dead.sdk })).rejects.toThrow(/no indexer answers at indexer\.example \(HTTP 410: decommissioned\)/);
+        await expect(createUnshieldedWallet(withSdk(dead.sdk, { ...URLS, seedHex: SEED }))).rejects.toThrow(/no indexer answers at indexer\.example \(HTTP 410: decommissioned\)/);
         expect(dead.wallet.start).not.toHaveBeenCalled();
         expect(dead.calls.configuration).toBeUndefined();
     });
 
     it('needs an indexer or a gateway key', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
-        await expect(createUnshieldedWallet({ seedHex: SEED, sdk: fakeSdk().sdk })).rejects.toThrow(/indexerHttpUrl and indexerWsUrl are required, or api/);
+        await expect(createUnshieldedWallet(withSdk(fakeSdk().sdk, { seedHex: SEED }))).rejects.toThrow(/indexerHttpUrl and indexerWsUrl are required, or api/);
         const viaGateway = fakeSdk();
-        await createUnshieldedWallet({ seedHex: SEED, sdk: viaGateway.sdk, api: { baseUrl: 'https://gateway.example', token: `oda_${'a'.repeat(40)}` } });
+        await createUnshieldedWallet(withSdk(viaGateway.sdk, { seedHex: SEED, api: { baseUrl: 'https://gateway.example', token: `oda_${'a'.repeat(40)}` } }));
         expect(viaGateway.calls.configuration.indexerClientConnection.indexerHttpUrl).toMatch(/^https:\/\/gateway\.example\/indexer\/api\/v4\/graphql\?key=oda_/);
-        await expect(createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk: fakeSdk().sdk, ttlMinutes: 0 })).rejects.toThrow(/ttlMinutes must be a positive number/);
+        await expect(createUnshieldedWallet(withSdk(fakeSdk().sdk, { ...URLS, seedHex: SEED, ttlMinutes: 0 }))).rejects.toThrow(/ttlMinutes must be a positive number/);
     });
 
     it('builds, signs and proves a NIGHT payment to the decoded recipient and returns the bound bytes', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
         const { sdk, calls } = fakeSdk();
-        const w = await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk, ttlMinutes: 10 });
+        const w = await createUnshieldedWallet(withSdk(sdk, { ...URLS, seedHex: SEED, ttlMinutes: 10 }));
         const before = Date.now();
         const built = await w.buildTransfer({ amount: '700', to: TO });
-        expect(calls.decoded).toEqual([['preprod', 'addr', 'preprod']]);
+        expect(calls.decoded).toEqual([['preprod', 'addr', 'preprod', 32]]);
         expect(calls.transfers[0].outputs).toEqual([{ type: NIGHT, receiverAddress: { data: Buffer.from(TO_RAW, 'hex') }, amount: 700n }]);
         expect(calls.transfers[0].ttl.getTime() - before).toBeGreaterThanOrEqual(10 * 60_000);
         expect(calls.transfers[0].ttl.getTime() - before).toBeLessThan(11 * 60_000);
@@ -203,7 +194,7 @@ describe('createUnshieldedWallet', () => {
         expect(built.tx.isBound).toBe(true);
         expect(built.txB64).toBe(Buffer.from(Uint8Array.from({ length: 40 }, (_, i) => i)).toString('base64'));
         await built.revert();
-        expect(calls.reverted).toEqual([{ sealed: 'Finalized', tx: built.tx }]);
+        expect(calls.reverted).toEqual([{ sealed: 'Finalized', tx: built.tx, forks: sdk.facade.DefaultForkSchedule }]);
         const unbound = await w.buildTransfer({ amount: 700n, to: TO, bind: false });
         expect(unbound.bound).toBe(false);
         await unbound.revert();
@@ -213,7 +204,7 @@ describe('createUnshieldedWallet', () => {
     it('refuses a bad address, its own address and an amount it does not hold, before the wallet books anything', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
         const { sdk, calls } = fakeSdk();
-        const w = await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk });
+        const w = await createUnshieldedWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         await expect(w.buildTransfer({ amount: 1n, to: 'addr_test1xyz' })).rejects.toThrow(/not an unshielded address of preprod/);
         await expect(w.buildTransfer({ amount: 1n, to: '' })).rejects.toThrow(/to must be an unshielded address/);
         await expect(w.buildTransfer({ amount: 1n, to: OWN_ADDRESS })).rejects.toThrow(/to is this wallet's own address/);
@@ -228,7 +219,7 @@ describe('createUnshieldedWallet', () => {
     it('gives the coins back when the built transaction is not what was asked', async () => {
         const { createUnshieldedWallet } = await importTxBuilder();
         const odd = fakeSdk(paymentTx({ outputs: [output(699n, TO_RAW), output(4301n, OWN)] }));
-        const w = await createUnshieldedWallet({ ...URLS, seedHex: SEED, sdk: odd.sdk });
+        const w = await createUnshieldedWallet(withSdk(odd.sdk, { ...URLS, seedHex: SEED }));
         await expect(w.buildTransfer({ amount: 700n, to: TO })).rejects.toThrow(/built a transfer of 699 of 0000000000000000 to b2b2b2b2b2b2b2b2, not what was asked/);
         expect(odd.calls.reverted).toEqual([{ stage: 'Unproven', tx: { unproven: true } }]);
     });

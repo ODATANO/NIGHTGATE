@@ -1,22 +1,32 @@
 // A failed node readiness check stays out of the log and still reaches the caller. Runs on the real polkadot packages.
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { firstValueFrom } from 'rxjs';
+import assert from 'node:assert/strict';
+import { firstValueFrom, type Observable } from 'rxjs';
 import { muteNodeProbeLog } from '../../srv/midnight/worker/context';
+
+/** RpcCore adds its sections at runtime, so its type leaves them out. @polkadot/api names them the same way. */
+type SystemRpc = { system: Record<'chain' | 'name', () => Observable<unknown>> };
 
 async function probeOnClosedSocket(method: 'chain' | 'name'): Promise<{ message: string; logged: string[] }> {
     const [{ RpcCore }, { TypeRegistry }, { WsProvider }] = await Promise.all([
-        import('@polkadot/rpc-core' as string),
-        import('@polkadot/types' as string),
-        import('@polkadot/rpc-provider' as string)
+        import('@polkadot/rpc-core'),
+        import('@polkadot/types'),
+        import('@polkadot/rpc-provider')
     ]);
     const provider = new WsProvider('ws://127.0.0.1:1', false);
-    const rpc = new RpcCore('probe', new TypeRegistry(), { provider });
+    const rpc = new RpcCore('probe', new TypeRegistry(), { provider }) as InstanceType<typeof RpcCore> & SystemRpc;
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const err: Error = await firstValueFrom<never>(rpc.system[method]()).catch((e: Error) => e);
+    const err = await firstValueFrom(rpc.system[method]()).then(() => { throw new Error('the probe answered on a closed socket'); }, (e: unknown) => e);
+    assert(err instanceof Error);
     return { message: err.message, logged: spy.mock.calls.map((c) => c.join(' ')) };
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(async () => {
+    vi.restoreAllMocks();
+    // Muting changes a process-wide polkadot definition. Every test starts from polkadot's own.
+    const { rpcDefinitions } = await import('@polkadot/types');
+    delete rpcDefinitions.system.chain.noErrorLog;
+});
 
 describe('muteNodeProbeLog', () => {
     it('polkadot logs the failed probe unless muted', async () => {

@@ -2,7 +2,7 @@
 // The package's `exports` do not name this file, so nothing in it is public API.
 
 import { createRequire } from 'node:module';
-import { decodeOffer } from './swap.mjs';
+import { decodeOffer, revertProven } from './swap.mjs';
 import { sealTx, openTx } from './wallet-tx.mjs';
 
 const require = createRequire(import.meta.url);
@@ -91,7 +91,7 @@ export function watchSync(facade, wallets, onProgress, intervalMs = 1000, now = 
 /** Releases what a built transaction reserved, in all sub-wallets whatever they sync, and drops it from the pending list. */
 export async function revertBuilt(facade, input, forks) {
     const { tx, bound } = await decodeOffer(input);
-    await facade.revertTransaction(await sealTx(bound ? 'Finalized' : 'Unbound', tx, forks));
+    await revertProven(facade, tx, bound, forks);
 }
 
 /** Builds one call and hands it to the SDK to prove, balance and submit. `built.nextPrivateState` gets the private state after the call.
@@ -103,8 +103,7 @@ export async function buildSingleCall(contracts, providers, options, circuitId, 
     return contracts.submitTx(providers, { unprovenTx, circuitId });
 }
 
-/** Builds a deploy and hands it to the SDK to prove, balance and submit. `built.nextPrivateState` gets the private state after the constructor.
- *  */
+/** Builds a deploy and hands it to the SDK to prove, balance and submit. `built.nextPrivateState` gets the private state after the constructor. */
 export async function buildDeploy(contracts, providers, options, built) {
     const data = await contracts.createUnprovenDeployTx(providers, options);
     built.nextPrivateState = data.private.initialPrivateState;
@@ -130,19 +129,22 @@ export function buildOnlyWalletProvider(facade, zswapKeys, keystore, holder, ttl
                 await sealTx('Unbound', tx, forks),
                 { ttl: effectiveTtl, tokenKindsToBalance: ['shielded', 'unshielded'] }
             );
-            const signed = await facade.signRecipe(recipe, async (payload) => keystore.signData(payload));
-            if (bind === false) {
-                // The SDK only takes a finalized answer here, so an unbound transaction is captured and the build stops.
+            try {
+                const signed = await facade.signRecipe(recipe, async (payload) => keystore.signData(payload));
+                if (bind !== false) return await openTx(await facade.finalizeRecipe(signed));
                 // If the wallet had to add its own coins, there is a second transaction.
                 // The sponsor would only seal the first one, so this case needs bind: true.
                 if (signed?.balancingTransaction) {
-                    await facade.revert(signed).catch(() => { /* the refusal is the error to report */ });
                     throw new Error('buildSponsorable({ bind: false }): this call needs a balancing transaction (it moves value); use the bound handover (bind: true / sponsorFinalized) for it');
                 }
                 holder.captured = await openTx(signed.baseTransaction);
-                throw new Error('BUILD_ONLY_STOP');
+            } catch (e) {
+                // The SDK frees nothing after a failed signature and only part after a failed proof.
+                await facade.revert(recipe).catch(() => { /* the build error is the one to report */ });
+                throw e;
             }
-            return openTx(await facade.finalizeRecipe(signed));
+            // The SDK only takes a finalized answer here, so the unbound transaction is captured and the build stops.
+            throw new Error('BUILD_ONLY_STOP');
         },
         async submitTx(tx) {
             holder.captured = tx;

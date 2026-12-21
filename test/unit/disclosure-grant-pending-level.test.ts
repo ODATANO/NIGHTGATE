@@ -1,19 +1,11 @@
-/**
- * grantDisclosure on an EXISTING grant row: the confirmed `level` is the
- * off-chain read ACL, so a level request must not widen it before the chain
- * accepted the change, and nothing may be written for a caller who does not
- * hold the session.
- *
- * Runs the real handler, executor and reconciliation finalizer against the
- * in-memory CAP DB (cds.test()); only job admission, the contract resolver,
- * the wallet material and the transaction submitter are stand-ins.
- */
+/** grantDisclosure on an existing grant: the confirmed `level` controls reads, so it rises only after the chain accepted the change,
+ *  and nothing is written for a caller who does not hold the session. The handler, executor and finalizer run on the in-memory database. */
 import cds from '@sap/cds';
+import assert from 'node:assert/strict';
 import path from 'node:path';
+import type { StartJobArgs } from '../../srv/submission/background-jobs';
 
-const registeredProcessors = vi.hoisted(() => new Map<string, (command: unknown, row: any) => Promise<unknown>>());
-const registeredFinalizers = vi.hoisted(() => new Map<string, (command: unknown, row: any, evidence: any) => Promise<unknown>>());
-const admitted = vi.hoisted(() => [] as any[]);
+const admitted = vi.hoisted(() => [] as StartJobArgs<unknown>[]);
 const admissionFailure = vi.hoisted(() => ({ error: null as Error | null }));
 
 vi.mock('../../srv/submission/background-jobs', async (importOriginal) => {
@@ -23,29 +15,28 @@ vi.mock('../../srv/submission/background-jobs', async (importOriginal) => {
         // Admission only: the job is recorded, never executed, so the row can
         // be inspected in the admitted state; the executor and the finalizer
         // are driven explicitly below.
-        startJob: async (args: any) => {
+        startJob: async (args: StartJobArgs<unknown>) => {
             if (admissionFailure.error) throw admissionFailure.error;
             admitted.push(args);
             return { jobId: `job-${admitted.length}`, status: 'pending' as const };
         },
-        registerBackgroundJobProcessor: (kind: string, version: number, _traits: unknown, processor: (command: unknown, row: any) => Promise<unknown>) => {
-            registeredProcessors.set(`${kind}\0${version}`, processor);
-        },
-        registerBackgroundJobReconciliationFinalizer: (kind: string, version: number, finalizer: (command: unknown, row: any, evidence: any) => Promise<unknown>) => {
-            registeredFinalizers.set(`${kind}\0${version}`, finalizer);
-        }
+        ...(await vi.importActual<typeof import('../fixtures/job-registrations')>('../fixtures/job-registrations')).jobRegistrations
     };
 });
 
 import { registerSubmissionHandlers } from '../../srv/submission/handlers';
 import { SessionNotFoundError } from '../../srv/submission/wallet-material-factory';
 import { registerContract, unregisterContract, getArtifactGenerationDigest } from '../../srv/submission/contract-registry';
-import { runFinalizer } from '../fixtures/run-finalizer';
+import { evidenceOf, runFinalizer } from '../fixtures/run-finalizer';
+import { jobRow } from '../fixtures/job-rows';
+import { DisclosureGrants, type DisclosureGrant } from '#cds-models/midnight';
+import type { grantDisclosure } from '#cds-models/NightgateService';
+import type { TransactionSubmitter } from '../../srv/submission/TransactionSubmitter';
+import { finalizerOf, processorOf } from '../fixtures/job-registrations';
+import { fakeService, type FakeHandler } from '../fixtures/fake-request';
 
 cds.test(__dirname + '/../..');
 
-const GRANTS = 'midnight.DisclosureGrants';
-const IDENTITIES = 'midnight.GranteeIdentities';
 const OWNER = 'grant-owner';
 const SESSION = 'grant-session';
 const CONTRACT = 'c'.repeat(64);
@@ -54,12 +45,13 @@ const GRANTEE = 'b'.repeat(64);
 const ATTESTER = 'e'.repeat(64);
 const VAULT = 'attestation-vault';
 
-let db: any;
-let handlers: Record<string, (req: any) => Promise<unknown>>;
+let db: cds.DatabaseService;
+let handlers: Record<string, FakeHandler>;
 let submitterBehaviour: { call: () => Promise<{ txHash: string }> };
+type GrantAnswer = NonNullable<Awaited<typeof grantDisclosure.__returns>>;
 
 function walletMaterial() {
-    return { accountId: 'acct', privateStoragePasswordProvider: () => '0123456789ABCDEFG', walletAndMidnightProvider: { getCoinPublicKey: () => '', getEncryptionPublicKey: () => '' } };
+    return { accountId: 'acct', privateStoragePasswordProvider: () => '0123456789ABCDEFG', ensureFacade: async () => {} };
 }
 
 function resolvedContract() {
@@ -77,7 +69,7 @@ function makeReq(user: string, level: number) {
         event: 'grantDisclosure',
         data: { payloadHash: PAYLOAD, grantee: GRANTEE, level, sessionId: SESSION, contractAddress: CONTRACT }
     });
-    req.user = new cds.User({ id: user } as any);
+    req.user = new cds.User(user);
     return req;
 }
 
@@ -91,33 +83,37 @@ function grantCommand(disclosureGrantId: string, level: number) {
 async function seedActiveGrant(level: number): Promise<string> {
     const ID = cds.utils.uuid();
     const now = new Date().toISOString();
-    await db.run(cds.ql.INSERT.into(GRANTS).entries({
+    await db.run(cds.ql.INSERT.into(DisclosureGrants).entries({
         ID, contractAddress: CONTRACT, payloadHash: PAYLOAD, attesterId: ATTESTER, grantee: GRANTEE, level, pendingLevel: null,
         grantedTxHash: '0x01', revokedTxHash: null, isActive: true, createdAt: now, modifiedAt: now
     }));
     return ID;
 }
 
-async function grantRow(ID: string): Promise<any> {
-    return db.run(cds.ql.SELECT.one.from(GRANTS).where({ ID }));
+async function grantRow(ID: string): Promise<DisclosureGrant> {
+    const row = await db.run(cds.ql.SELECT.one.from(DisclosureGrants).where({ ID }));
+    assert(row, `no grant ${ID}`);
+    return row;
 }
 
 beforeAll(async () => {
-    db = await cds.connect.to('db');
+    await cds.connect.to('db');
+    db = cds.db;
     registerContract(VAULT, {
         artifactPath: path.resolve(__dirname, '../fixtures/fake-vault-artifact.mjs'),
         privateStateId: 'test',
         zkConfigPath: path.resolve(__dirname, '../fixtures')
     });
-    handlers = {};
-    registerSubmissionHandlers({ on: (event: string, fn: any) => { handlers[event] = fn; } } as any, db, {
+    const srv = fakeService();
+    handlers = srv.handlers;
+    registerSubmissionHandlers(srv, db, {
         resolveContractImpl: async () => resolvedContract(),
         attesterIdResolver: async () => ATTESTER,
-        walletMaterialFactory: async ({ sessionId, expectedUserId }: any) => {
+        walletMaterialFactory: async ({ sessionId, expectedUserId }) => {
             if (expectedUserId !== OWNER) throw new SessionNotFoundError(sessionId);
             return walletMaterial();
         },
-        submitterFactory: () => ({ call: () => submitterBehaviour.call() }) as any,
+        submitterFactory: () => ({ call: () => submitterBehaviour.call() }) as unknown as TransactionSubmitter,
         disclosureReindexer: async () => ({ indexed: 0, deactivated: 0, snapshotHeight: null })
     });
 });
@@ -130,25 +126,22 @@ beforeEach(async () => {
     admitted.length = 0;
     admissionFailure.error = null;
     submitterBehaviour = { call: async () => ({ txHash: '0xincluded' }) };
-    await db.run(cds.ql.DELETE.from(GRANTS));
-    await db.run(cds.ql.DELETE.from(IDENTITIES));
+    await db.run(cds.ql.DELETE.from(DisclosureGrants));
 });
 
 describe('level request on an existing active grant', () => {
     test('keeps the confirmed level until the finalizer sees the inclusion', async () => {
         const ID = await seedActiveGrant(1);
 
-        const result: any = await handlers.grantDisclosure(makeReq(OWNER, 2));
+        const result: GrantAnswer = await handlers.grantDisclosure(makeReq(OWNER, 2));
         expect(result).toMatchObject({ status: 'pending', disclosureGrantId: ID });
         expect(admitted).toHaveLength(1);
 
         const pending = await grantRow(ID);
         expect(pending).toMatchObject({ level: 1, pendingLevel: 2, isActive: true });
 
-        const finalizer = registeredFinalizers.get('grantDisclosure\x001')!;
-        await runFinalizer(finalizer, grantCommand(ID, 2), { ID: 'job-1', kind: 'grantDisclosure' }, {
-            submissionId: null, txHash: '0xincluded', contractAddress: CONTRACT, finalizedAt: null, blockHeight: 0
-        }, db);
+        await runFinalizer(finalizerOf('grantDisclosure'), grantCommand(ID, 2), jobRow('job-1', { kind: 'grantDisclosure' }),
+            evidenceOf({ txHash: '0xincluded', contractAddress: CONTRACT, blockHeight: 0 }), db);
 
         const confirmed = await grantRow(ID);
         expect(confirmed).toMatchObject({ level: 2, pendingLevel: null, grantedTxHash: '0xincluded', isActive: true });
@@ -160,10 +153,8 @@ describe('level request on an existing active grant', () => {
         expect(await grantRow(ID)).toMatchObject({ level: 1, pendingLevel: 2 });
 
         submitterBehaviour = { call: async () => { throw new Error('not attester'); } };
-        const processor = registeredProcessors.get('grantDisclosure\x001')!;
-        await expect(processor(grantCommand(ID, 2), {
-            ID: 'job-1', kind: 'grantDisclosure', sessionId: SESSION, requestedBy: OWNER, commandVersion: 1
-        })).rejects.toThrow(/not attester/);
+        await expect(processorOf('grantDisclosure')(grantCommand(ID, 2), jobRow('job-1', { kind: 'grantDisclosure', sessionId: SESSION, requestedBy: OWNER })))
+            .rejects.toThrow(/not attester/);
 
         expect(await grantRow(ID)).toMatchObject({ level: 1, pendingLevel: null, isActive: true });
     });
@@ -172,7 +163,7 @@ describe('level request on an existing active grant', () => {
         const ID = await seedActiveGrant(1);
         const before = await grantRow(ID);
 
-        await expect(handlers.grantDisclosure(makeReq('someone-else', 2))).rejects.toSatisfy((err: any) =>
+        await expect(handlers.grantDisclosure(makeReq('someone-else', 2))).rejects.toSatisfy((err) =>
             err.status === 404 && err.code === 'SESSION_NOT_FOUND');
 
         expect(admitted).toHaveLength(0);
@@ -189,14 +180,26 @@ describe('level request on an existing active grant', () => {
         expect(await grantRow(ID)).toMatchObject({ level: 1, pendingLevel: null });
     });
 
+    test('a failed admission keeps the pending level of a request that is still running', async () => {
+        const ID = await seedActiveGrant(0);
+        await handlers.grantDisclosure(makeReq(OWNER, 1));
+        expect(await grantRow(ID)).toMatchObject({ level: 0, pendingLevel: 1 });
+
+        admissionFailure.error = new Error('queue full');
+        await expect(handlers.grantDisclosure(makeReq(OWNER, 2))).rejects.toThrow();
+
+        expect(await grantRow(ID)).toMatchObject({ level: 0, pendingLevel: 1 });
+    });
+
     test('a new grant starts inactive and a failed admission removes it again', async () => {
         admissionFailure.error = new Error('queue full');
         await expect(handlers.grantDisclosure(makeReq(OWNER, 2))).rejects.toThrow();
-        const rows = await db.run(cds.ql.SELECT.from(GRANTS).where({ contractAddress: CONTRACT }));
+        const rows = await db.run(cds.ql.SELECT.from(DisclosureGrants).where({ contractAddress: CONTRACT }));
         expect(rows).toHaveLength(0);
 
         admissionFailure.error = null;
-        const result: any = await handlers.grantDisclosure(makeReq(OWNER, 2));
+        const result: GrantAnswer = await handlers.grantDisclosure(makeReq(OWNER, 2));
+        assert(result.disclosureGrantId);
         expect(await grantRow(result.disclosureGrantId)).toMatchObject({ level: 2, pendingLevel: null, isActive: false, userId: OWNER, sessionId: SESSION });
     });
 
@@ -206,7 +209,7 @@ describe('level request on an existing active grant', () => {
         await handlers.grantDisclosure(makeReq(OWNER, 2));
         expect(await grantRow(fromChain)).toMatchObject({ userId: OWNER, sessionId: SESSION, pendingLevel: 2 });
 
-        await db.run(cds.ql.UPDATE.entity(GRANTS).set({ userId: 'first-owner', sessionId: null }).where({ ID: fromChain }));
+        await db.run(cds.ql.UPDATE.entity(DisclosureGrants).set({ userId: 'first-owner', sessionId: null }).where({ ID: fromChain }));
         await handlers.grantDisclosure(makeReq(OWNER, 1));
         expect(await grantRow(fromChain)).toMatchObject({ userId: 'first-owner', sessionId: null });
     });
@@ -221,17 +224,14 @@ describe('retracting an attestation (mode 0) ends its disclosure grants', () => 
     test('the executor marks the grants inactive with the retract transaction', async () => {
         const ID = await seedActiveGrant(1);
         submitterBehaviour = { call: async () => ({ txHash: 'ab'.repeat(32) }) };
-        const processor = registeredProcessors.get('retractAttestation\x001')!;
-        await processor(retractCommand(), { ID: 'job-r', kind: 'retractAttestation', sessionId: SESSION, requestedBy: OWNER, commandVersion: 1 });
+        await processorOf('retractAttestation')(retractCommand(), jobRow('job-r', { kind: 'retractAttestation', sessionId: SESSION, requestedBy: OWNER }));
         expect(await grantRow(ID)).toMatchObject({ isActive: false, revokedTxHash: 'ab'.repeat(32) });
     });
 
     test('the reconciliation finalizer does the same for a landed retract', async () => {
         const ID = await seedActiveGrant(1);
-        const finalizer = registeredFinalizers.get('retractAttestation\x001')!;
-        await runFinalizer(finalizer, retractCommand(), { ID: 'job-r', kind: 'retractAttestation' }, {
-            submissionId: null, txHash: 'cd'.repeat(32), contractAddress: CONTRACT, finalizedAt: null, blockHeight: 0
-        }, db);
+        await runFinalizer(finalizerOf('retractAttestation'), retractCommand(), jobRow('job-r', { kind: 'retractAttestation' }),
+            evidenceOf({ txHash: 'cd'.repeat(32), contractAddress: CONTRACT, blockHeight: 0 }), db);
         expect(await grantRow(ID)).toMatchObject({ isActive: false, revokedTxHash: 'cd'.repeat(32) });
     });
 });

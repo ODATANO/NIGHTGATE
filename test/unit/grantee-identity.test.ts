@@ -3,7 +3,7 @@
  */
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { deriveGranteeId, resolveGranteeId } from '../../srv/submission/grantee-identity';
+import { deriveGranteeId } from '../../srv/submission/grantee-identity';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
 
 describe('deriveGranteeId', () => {
@@ -57,50 +57,5 @@ describe('deriveGranteeId', () => {
 
     test('empty input throws', () => {
         expect(() => deriveGranteeId('did', '')).toThrow(/required/);
-    });
-});
-
-describe('resolveGranteeId', () => {
-    const ID_GLOBAL = 'a'.repeat(64);
-    const ID_SCOPED = 'b'.repeat(64);
-    const dbWith = (rows: any[]) => ({ run: vi.fn().mockResolvedValue(rows) });
-    const reqFor = (id?: string) => ({ user: id ? { id } : undefined } as any);
-
-    test('null for anonymous principal (no db hit)', async () => {
-        const db = dbWith([]);
-        expect(await resolveGranteeId(reqFor(undefined), db)).toBeNull();
-        expect(db.run).not.toHaveBeenCalled();
-    });
-
-    test('null when the principal has no rows', async () => {
-        expect(await resolveGranteeId(reqFor('u1'), dbWith([]))).toBeNull();
-    });
-
-    test('no scope requested → global row', async () => {
-        const db = dbWith([{ granteeId: ID_GLOBAL, scope: null }]);
-        expect(await resolveGranteeId(reqFor('u1'), db)).toBe(ID_GLOBAL);
-    });
-
-    test('no scope requested → null when only a scoped row exists', async () => {
-        const db = dbWith([{ granteeId: ID_SCOPED, scope: '0xVAULT' }]);
-        expect(await resolveGranteeId(reqFor('u1'), db)).toBeNull();
-    });
-
-    test('scoped row wins over global (precedence)', async () => {
-        const db = dbWith([
-            { granteeId: ID_GLOBAL, scope: null },
-            { granteeId: ID_SCOPED, scope: '0xVAULT' }
-        ]);
-        expect(await resolveGranteeId(reqFor('u1'), db, { scope: '0xVAULT' })).toBe(ID_SCOPED);
-    });
-
-    test('falls back to global when scope requested has no exact row', async () => {
-        const db = dbWith([{ granteeId: ID_GLOBAL, scope: null }]);
-        expect(await resolveGranteeId(reqFor('u1'), db, { scope: '0xVAULT' })).toBe(ID_GLOBAL);
-    });
-
-    test('null when scope requested and neither scoped nor global match', async () => {
-        const db = dbWith([{ granteeId: ID_SCOPED, scope: '0xOTHER' }]);
-        expect(await resolveGranteeId(reqFor('u1'), db, { scope: '0xVAULT' })).toBeNull();
     });
 });

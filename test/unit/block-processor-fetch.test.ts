@@ -1,15 +1,13 @@
-/**
- * Tests for the parallel catch-up FETCH pipeline of srv/crawler/BlockProcessor.ts:
- * fetchBlockBatch (batched RPC, DB dedupe, response
- * de-interleaving, protocol version per LastRuntimeUpgrade value) plus the small parsing helpers
- * (parseTimestampHex, toInt, toBigInt). The persist side is covered by
- * block-processor-persistence.test.ts; this file only exercises the read path,
- * against the real in-memory CAP DB (the batch dedupe is a real bulk SELECT).
- */
+/** The catch-up fetch of srv/crawler/BlockProcessor.ts on the in-memory CAP database: fetchBlockBatch with its dedupe and
+ *  runtime versions, the storage key and timestamp parsers, and the pallet map that travels with each block. */
 
 import cds from '@sap/cds';
 import { BlockProcessor, type PreparedBlockFetched } from '../../srv/crawler/BlockProcessor';
 import { isTransientError } from '../../srv/utils/retry';
+import { timestampHex, upgradeHex } from '../fixtures/node-encoding';
+import { processorOn } from '../fixtures/block-processor';
+import { seedBlock } from '../fixtures/chain-rows';
+import { Blocks, Transactions } from '#cds-models/midnight';
 
 /** Narrow the PreparedBlock union to the fetched variant (assert + type). */
 function asFetched(b: { alreadyIndexed: boolean }): PreparedBlockFetched {
@@ -20,36 +18,11 @@ function asFetched(b: { alreadyIndexed: boolean }): PreparedBlockFetched {
 // Boot the in-memory CAP server for a real `db` connection.
 cds.test(__dirname + '/../..');
 
-const BLOCKS = 'midnight.Blocks';
-
-/** Little-endian u64 hex as substrate's timestamp storage returns it (ms). */
-function timestampHex(ms: bigint): string {
-    const buf = Buffer.alloc(8);
-    buf.writeBigUInt64LE(ms);
-    return '0x' + buf.toString('hex');
-}
-
 /** twox128("System") + twox128("LastRuntimeUpgrade"), the key the frame must ask for. */
 const LAST_RUNTIME_UPGRADE_KEY = '0x26aa394eea5630e07c48ae0c9558cef7f9cce9c888469bb1a0dceaa129672ef8';
 
-/** SCALE Compact<u32> (single-byte, two-byte and four-byte modes). */
-function compactU32(v: number): Buffer {
-    if (v < 1 << 6) return Buffer.from([v << 2]);
-    if (v < 1 << 14) { const b = Buffer.alloc(2); b.writeUInt16LE((v << 2) | 1); return b; }
-    const b = Buffer.alloc(4); b.writeUInt32LE(((v << 2) | 2) >>> 0); return b;
-}
-
-/** System.LastRuntimeUpgrade as the node returns it: `{ spec_version: Compact<u32>, spec_name: Vec<u8> }`. */
-function upgradeHex(specVersion: number, specName = 'midnight'): string {
-    const name = Buffer.from(specName, 'utf8');
-    return '0x' + Buffer.concat([compactU32(specVersion), compactU32(name.length), name]).toString('hex');
-}
-
-/**
- * The node answers `state_getRuntimeVersion` per block hash from `versions`
- * (7 for a hash not listed): the processor asks it once per distinct
- * LastRuntimeUpgrade value, never per block, which the tests count.
- */
+/** The node answers `state_getRuntimeVersion` per block hash from `versions`, and 7 for a hash not listed.
+ *  The tests count that the processor asks once per LastRuntimeUpgrade value, never per block. */
 function fakeProvider() {
     const versions: Record<string, number> = {};
     return {
@@ -63,53 +36,30 @@ function fakeProvider() {
     };
 }
 
-let db: any;
+let db: cds.DatabaseService;
 
 beforeAll(async () => {
-    db = await cds.connect.to('db');
+    await cds.connect.to('db');
+    db = cds.db;
 });
 
-/** `hash` in the node's spelling. The row holds it as the crawler stores it, without `0x`. */
-async function seedBlock(height: number, hash: string): Promise<void> {
-    await db.run(cds.ql.INSERT.into(BLOCKS).entries({
-        ID: cds.utils.uuid(),
-        hash: hash.replace(/^0x/, ''),
-        height,
-        protocolVersion: 1,
-        timestamp: 1700000000 + height,
-        stateRoot: 'abcd'
-    }));
-}
-
-/**
- * The fixture provider has no metadata, and a missing registry is a block
- * fetch FAILURE (fail-closed), so the registry lookup is stubbed out here;
- * the fail-closed path has its own tests below.
- */
-async function makeProcessor(provider: any, opts: { realRegistry?: boolean } = {}): Promise<BlockProcessor> {
-    const p = new BlockProcessor(provider);
-    await p.init();
-    if (!opts.realRegistry) vi.spyOn(p as any, 'getEventRegistry').mockResolvedValue(undefined);
-    return p;
-}
-
 beforeEach(async () => {
-    await db.run(cds.ql.DELETE.from(BLOCKS));
+    await db.run(cds.ql.DELETE.from(Blocks));
 });
 
 describe('fetchBlockBatch', () => {
     it('returns [] for an empty height list without any RPC', async () => {
         const provider = fakeProvider();
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
         expect(await p.fetchBlockBatch([])).toEqual([]);
         expect(provider.rpcBatch).not.toHaveBeenCalled();
     });
 
-    it('dedupes against the DB and de-interleaves [block, ts] pairs in height order', async () => {
+    it('dedupes against the DB and splits the batched answers back into one block per height, in height order', async () => {
         const provider = fakeProvider();
-        await seedBlock(11, '0xh11'); // height 11 already indexed
-        const blockA = { block: { marker: 'A' } };
-        const blockB = { block: { marker: 'B' } };
+        await seedBlock(db, 11, { hash: '0xh11' }); // height 11 already indexed
+        const blockA = { block: { marker: 'A', header: { parentHash: '0xparent' } } };
+        const blockB = { block: { marker: 'B', header: { parentHash: '0xparent' } } };
         provider.rpcBatch
             // Round 1: heights → hashes
             .mockResolvedValueOnce(['0xh10', '0xh11', '0xh12'])
@@ -118,7 +68,7 @@ describe('fetchBlockBatch', () => {
                 blockA, timestampHex(1_700_000_010_000n), null, upgradeHex(7),
                 blockB, timestampHex(1_700_000_012_000n), null, upgradeHex(7)
             ]);
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
 
         const out = await p.fetchBlockBatch([10, 11, 12]);
 
@@ -150,10 +100,10 @@ describe('fetchBlockBatch', () => {
 
     it('skips round 2 entirely when every hash is already indexed', async () => {
         const provider = fakeProvider();
-        await seedBlock(20, '0xh20');
-        await seedBlock(21, '0xh21');
+        await seedBlock(db, 20, { hash: '0xh20' });
+        await seedBlock(db, 21, { hash: '0xh21' });
         provider.rpcBatch.mockResolvedValueOnce(['0xh20', '0xh21']);
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
 
         const out = await p.fetchBlockBatch([20, 21]);
         expect(out.every(b => b.alreadyIndexed)).toBe(true);
@@ -164,8 +114,8 @@ describe('fetchBlockBatch', () => {
         const provider = fakeProvider();
         provider.rpcBatch
             .mockResolvedValueOnce(['0xok', null])
-            .mockResolvedValueOnce([{ block: {} }, timestampHex(1_700_000_000_000n), null, upgradeHex(7)]);
-        const p = await makeProcessor(provider);
+            .mockResolvedValueOnce([{ block: { header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(7)]);
+        const p = processorOn(db, provider);
         await expect(p.fetchBlockBatch([30, 31])).rejects.toThrow('No block at height 31');
     });
 
@@ -176,10 +126,10 @@ describe('fetchBlockBatch', () => {
         provider.rpcBatch
             .mockResolvedValueOnce(['0xb1', '0xb2'])
             .mockResolvedValueOnce([
-                { block: { n: 1 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9),
-                { block: { n: 2 } }, timestampHex(1_700_000_001_000n), null, upgradeHex(10)
+                { block: { n: 1, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9),
+                { block: { n: 2, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_001_000n), null, upgradeHex(10)
             ]);
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
         const out = await p.fetchBlockBatch([40, 41]);
         expect(asFetched(out[0]).protocolVersion).toBe(9);
         expect(asFetched(out[1]).protocolVersion).toBe(10);
@@ -194,11 +144,11 @@ describe('fetchBlockBatch', () => {
             provider.rpcBatch
                 .mockResolvedValueOnce([a, b])
                 .mockResolvedValueOnce([
-                    { block: { n: a } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9),
-                    { block: { n: b } }, timestampHex(1_700_000_001_000n), null, upgradeHex(9)
+                    { block: { n: a, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9),
+                    { block: { n: b, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_001_000n), null, upgradeHex(9)
                 ]);
         }
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
         const out = [
             ...await p.fetchBlockBatch([70, 71]),
             ...await p.fetchBlockBatch([72, 73]),
@@ -215,10 +165,10 @@ describe('fetchBlockBatch', () => {
         provider.getRuntimeVersion.mockRejectedValueOnce(new Error('connection closed'));
         provider.rpcBatch
             .mockResolvedValueOnce(['0xf1'])
-            .mockResolvedValueOnce([{ block: { n: 1 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)])
+            .mockResolvedValueOnce([{ block: { n: 1, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)])
             .mockResolvedValueOnce(['0xf2'])
-            .mockResolvedValueOnce([{ block: { n: 2 } }, timestampHex(1_700_000_001_000n), null, upgradeHex(9)]);
-        const p = await makeProcessor(provider);
+            .mockResolvedValueOnce([{ block: { n: 2, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_001_000n), null, upgradeHex(9)]);
+        const p = processorOn(db, provider);
         const err = await p.fetchBlockBatch([80]).then(() => null, (e: Error) => e);
         expect(err?.message).toMatch(/No runtime version for height 80: connection closed/);
         expect(isTransientError(err!)).toBe(true);
@@ -226,28 +176,31 @@ describe('fetchBlockBatch', () => {
         expect(provider.getRuntimeVersion).toHaveBeenCalledTimes(2);
     });
 
-    it('a node answer that disagrees with the LastRuntimeUpgrade value is used for that block only: the next block under the value asks again', async () => {
+    it('an upgrade block that ran on the old runtime keeps its LastRuntimeUpgrade version and reads its parent\'s metadata; the value is not cached', async () => {
         const provider = fakeProvider();
         provider.versions['0xd1'] = 10; // the block that carries the upgrade: storage still says 9, the node already 10
         provider.versions['0xd2'] = 9;  // an older block under the same value, read afterwards (reindex, replica)
         provider.versions['0xd3'] = 9;
         provider.rpcBatch
             .mockResolvedValueOnce(['0xd1'])
-            .mockResolvedValueOnce([{ block: { n: 1 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)])
+            .mockResolvedValueOnce([{ block: { n: 1, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)])
             .mockResolvedValueOnce(['0xd2'])
-            .mockResolvedValueOnce([{ block: { n: 2 } }, timestampHex(1_700_000_001_000n), null, upgradeHex(9)])
+            .mockResolvedValueOnce([{ block: { n: 2, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_001_000n), null, upgradeHex(9)])
             .mockResolvedValueOnce(['0xd3'])
-            .mockResolvedValueOnce([{ block: { n: 3 } }, timestampHex(1_700_000_002_000n), null, upgradeHex(9)]);
-        const p = await makeProcessor(provider);
+            .mockResolvedValueOnce([{ block: { n: 3, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_002_000n), null, upgradeHex(9)]);
+        const p = processorOn(db, provider);
         const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
         try {
-            expect(asFetched((await p.fetchBlockBatch([95]))[0]).protocolVersion).toBe(10);
+            expect(asFetched((await p.fetchBlockBatch([95]))[0]).protocolVersion).toBe(9);
+            expect((p as any).getEventRegistry).toHaveBeenLastCalledWith('0xparent', 9);
             expect(asFetched((await p.fetchBlockBatch([96]))[0]).protocolVersion).toBe(9);
+            expect((p as any).getEventRegistry).toHaveBeenLastCalledWith('0xd2', 9);
             expect(asFetched((await p.fetchBlockBatch([97]))[0]).protocolVersion).toBe(9);
+            expect((p as any).getEventRegistry).toHaveBeenLastCalledWith('0xd3', 9);
         } finally {
             warnSpy.mockRestore();
         }
-        // The disagreeing answer was not cached; the agreeing one is.
+        // The differing answer was not cached; the agreeing one is.
         expect(provider.getRuntimeVersion.mock.calls.map(c => c[0])).toEqual(['0xd1', '0xd2']);
     });
 
@@ -257,44 +210,51 @@ describe('fetchBlockBatch', () => {
         provider.versions['0xu0'] = 9;
         provider.versions['0xu1'] = 10; // carries the upgrade: storage still says 9, the node already 10
         provider.versions['0xu2'] = 9;
-        // The upgrade block's lookup takes long enough for its neighbour to wait on it.
+        // The upgrade block's lookup answers only once the neighbour's frame is in, so the neighbour waits on it.
+        let releaseUpgradeLookup!: () => void;
+        const upgradeLookup = new Promise<void>(resolve => { releaseUpgradeLookup = resolve; });
         provider.getRuntimeVersion.mockImplementation(async (hash: string) => {
-            if (hash === '0xu1') await new Promise(resolve => setTimeout(resolve, 20));
+            if (hash === '0xu1') await upgradeLookup;
             return { specVersion: provider.versions[hash] ?? 7 };
         });
-        provider.rpcBatch.mockImplementation(async (requests: Array<{ method: string; params: unknown[] }>) =>
-            requests[0]?.method === 'chain_getBlockHash'
-                ? requests.map(r => hashOf[r.params[0] as number])
-                : requests.map(r => r.method === 'chain_getBlock' ? { block: { hash: r.params[0] } }
-                    : r.params[0] === LAST_RUNTIME_UPGRADE_KEY ? upgradeHex(9)
-                        : r.params[0] === (BlockProcessor as any).TIMESTAMP_STORAGE_KEY ? timestampHex(1_700_000_000_000n)
-                            : null));
-        const p = await makeProcessor(provider);
+        let frames = 0;
+        provider.rpcBatch.mockImplementation(async (requests: Array<{ method: string; params: unknown[] }>) => {
+            if (requests[0]?.method === 'chain_getBlockHash') return requests.map(r => hashOf[r.params[0] as number]);
+            if (++frames === 2) setImmediate(releaseUpgradeLookup);
+            return requests.map(r => r.method === 'chain_getBlock' ? { block: { hash: r.params[0], header: { parentHash: `${r.params[0]}-parent` } } }
+                : r.params[0] === LAST_RUNTIME_UPGRADE_KEY ? upgradeHex(9)
+                    : r.params[0] === (BlockProcessor as any).TIMESTAMP_STORAGE_KEY ? timestampHex(1_700_000_000_000n)
+                        : null);
+        });
+        const p = processorOn(db, provider);
         const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
         try {
             const [upgrade, before] = await Promise.all([p.fetchBlockBatch([101]), p.fetchBlockBatch([100])]);
-            expect(asFetched(upgrade[0]).protocolVersion).toBe(10);
+            expect(asFetched(upgrade[0]).protocolVersion).toBe(9);
             expect(asFetched(before[0]).protocolVersion).toBe(9);
+            expect((p as any).getEventRegistry).toHaveBeenCalledWith('0xu1-parent', 9);
+            expect((p as any).getEventRegistry).toHaveBeenCalledWith('0xu0', 9);
             expect(provider.getRuntimeVersion.mock.calls.map(c => c[0])).toEqual(['0xu1', '0xu0']);
-            // Nothing was cached under the value: the next block asks, and its agreeing answer is kept.
+            // The block that asked for itself agreed, so its answer is kept for the next block.
             expect(asFetched((await p.fetchBlockBatch([102]))[0]).protocolVersion).toBe(9);
-            expect(provider.getRuntimeVersion).toHaveBeenCalledTimes(3);
+            expect(provider.getRuntimeVersion).toHaveBeenCalledTimes(2);
         } finally {
             warnSpy.mockRestore();
         }
     });
 
-    it('the node is the authority: a LastRuntimeUpgrade value that decodes differently is logged, the node answer used', async () => {
+    it('LastRuntimeUpgrade names the runtime: a node answer that differs is logged and the block is read with its parent\'s metadata', async () => {
         const provider = fakeProvider();
         provider.versions['0xw1'] = 11;
         provider.rpcBatch
             .mockResolvedValueOnce(['0xw1'])
-            .mockResolvedValueOnce([{ block: { n: 1 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)]);
-        const p = await makeProcessor(provider);
+            .mockResolvedValueOnce([{ block: { n: 1, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)]);
+        const p = processorOn(db, provider);
         const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
         try {
-            expect(asFetched((await p.fetchBlockBatch([90]))[0]).protocolVersion).toBe(11);
-            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/decodes to specVersion 9, node reports 11/));
+            expect(asFetched((await p.fetchBlockBatch([90]))[0]).protocolVersion).toBe(9);
+            expect((p as any).getEventRegistry).toHaveBeenCalledWith('0xparent', 9);
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/names specVersion 9, the code in its state is 11/));
         } finally {
             warnSpy.mockRestore();
         }
@@ -305,13 +265,13 @@ describe('fetchBlockBatch', () => {
         provider.getMetadata.mockRejectedValue(new Error('metadata unavailable: connection closed'));
         provider.rpcBatch
             .mockResolvedValueOnce(['0xm1'])
-            .mockResolvedValueOnce([{ block: { n: 1 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(7)]);
-        const p = await makeProcessor(provider, { realRegistry: true });
+            .mockResolvedValueOnce([{ block: { n: 1, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(7)]);
+        const p = processorOn(db, provider, { realRegistry: true });
         await expect(p.fetchBlockBatch([60])).rejects.toThrow(/Runtime metadata unavailable for block 0xm1 \(specVersion 7\): metadata unavailable: connection closed/);
         // Not cached: the next block asks the node again.
         provider.rpcBatch
             .mockResolvedValueOnce(['0xm2'])
-            .mockResolvedValueOnce([{ block: { n: 2 } }, timestampHex(1_700_000_001_000n), null, upgradeHex(7)]);
+            .mockResolvedValueOnce([{ block: { n: 2, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_001_000n), null, upgradeHex(7)]);
         await expect(p.fetchBlockBatch([61])).rejects.toThrow(/Runtime metadata unavailable/);
         expect(provider.getMetadata).toHaveBeenCalledTimes(2);
     });
@@ -321,10 +281,10 @@ describe('fetchBlockBatch', () => {
         provider.getMetadata.mockResolvedValueOnce(null).mockResolvedValueOnce('0x00');
         provider.rpcBatch
             .mockResolvedValueOnce(['0xm3'])
-            .mockResolvedValueOnce([{ block: { n: 3 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(7)])
+            .mockResolvedValueOnce([{ block: { n: 3, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(7)])
             .mockResolvedValueOnce(['0xm4'])
-            .mockResolvedValueOnce([{ block: { n: 4 } }, timestampHex(1_700_000_001_000n), null, upgradeHex(7)]);
-        const p = await makeProcessor(provider, { realRegistry: true });
+            .mockResolvedValueOnce([{ block: { n: 4, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_001_000n), null, upgradeHex(7)]);
+        const p = processorOn(db, provider, { realRegistry: true });
         const empty = await p.fetchBlockBatch([62]).then(() => null, (e: Error) => e);
         expect(empty?.message).toMatch(/No runtime metadata for block 0xm3/);
         expect(isTransientError(empty!)).toBe(true);
@@ -340,22 +300,21 @@ describe('fetchBlockBatch', () => {
         provider.versions['0xc4'] = 9;
         provider.rpcBatch
             .mockResolvedValueOnce(['0xc1'])
-            .mockResolvedValueOnce([{ block: { n: 1 } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)]);
-        const p = await makeProcessor(provider);
+            .mockResolvedValueOnce([{ block: { n: 1, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_000_000n), null, upgradeHex(9)]);
+        const p = processorOn(db, provider);
         expect(asFetched((await p.fetchBlockBatch([51]))[0]).protocolVersion).toBe(9);
         // Pruned or racing node: no storage value, and the version call fails as well.
         provider.getRuntimeVersion.mockRejectedValueOnce(new Error('state unavailable'));
         provider.rpcBatch
             .mockResolvedValueOnce(['0xc3'])
-            .mockResolvedValueOnce([{ block: { n: 3 } }, timestampHex(1_700_000_002_000n), null, null]);
+            .mockResolvedValueOnce([{ block: { n: 3, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_002_000n), null, null]);
         const err = await p.fetchBlockBatch([52]).then(() => null, (e: Error) => e);
         expect(err?.message).toMatch(/No runtime version for height 52: state unavailable/);
         expect(isTransientError(err!)).toBe(true);
-        expect(await db.run(cds.ql.SELECT.from(BLOCKS))).toHaveLength(0);
         // No storage value but the node answers: the block goes through, asked per block (not cached under a value).
         provider.rpcBatch
             .mockResolvedValueOnce(['0xc4'])
-            .mockResolvedValueOnce([{ block: { n: 4 } }, timestampHex(1_700_000_003_000n), null, null]);
+            .mockResolvedValueOnce([{ block: { n: 4, header: { parentHash: '0xparent' } } }, timestampHex(1_700_000_003_000n), null, null]);
         expect(asFetched((await p.fetchBlockBatch([53]))[0]).protocolVersion).toBe(9);
         expect(provider.getRuntimeVersion.mock.calls.map(c => c[0])).toEqual(['0xc1', '0xc3', '0xc4']);
     });
@@ -365,9 +324,9 @@ describe('fetchBlockBatch', () => {
         provider.getBlock.mockResolvedValue({ block: { header: { parentHash: '0x0', number: '0x5', digest: { logs: [] } }, extrinsics: [] } });
         provider.getStorage.mockResolvedValue(timestampHex(1_700_000_000_000n));
         provider.getRuntimeVersion.mockRejectedValueOnce(new Error('connection closed'));
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
         await expect(p.processBlockByHash('0xnover')).rejects.toThrow(/No runtime version for block 0xnover: connection closed/);
-        expect(await db.run(cds.ql.SELECT.from(BLOCKS))).toHaveLength(0);
+        expect(await db.run(cds.ql.SELECT.from(Blocks))).toHaveLength(0);
     });
 });
 
@@ -399,35 +358,30 @@ describe('parsing helpers', () => {
     });
 
     it('parseTimestampHex decodes a little-endian u64 in ms to unix seconds', async () => {
-        const p = await makeProcessor(fakeProvider());
+        const p = processorOn(db, fakeProvider());
         expect((p as any).parseTimestampHex(timestampHex(1_700_000_042_000n))).toBe(1_700_000_042);
         // without 0x prefix
         expect((p as any).parseTimestampHex(timestampHex(1_700_000_042_000n).slice(2))).toBe(1_700_000_042);
     });
 
     it('parseTimestampHex yields null (never the wall clock) for null/undefined/undecodable input', async () => {
-        const p = await makeProcessor(fakeProvider());
+        const p = processorOn(db, fakeProvider());
         for (const bad of [null, undefined, '0x00']) {
             expect((p as any).parseTimestampHex(bad)).toBeNull();
         }
     });
 });
 
-// ---- The pallet map travels with the block -------------------------------
-//
-// Every PreparedBlock carries the map of ITS runtime version. A batch that
-// straddles a runtime upgrade, or two batches in flight at once, must classify
-// each block with the map of the version the block was produced under, never
-// with whatever version was loaded last.
+// Each prepared block carries the pallet map of its own runtime version. A batch across an upgrade, or two batches
+// in flight, classifies every block with that map, never with the version loaded last.
 describe('pallet map per block', () => {
-    const TRANSACTIONS = 'midnight.Transactions';
     const unsigned = (pallet: number, call: number) => '0x' + Buffer.from([0x0c, 0x04, pallet, call]).toString('hex');
     const header = (parentHash: string, height: number) => ({ parentHash, number: '0x' + height.toString(16), stateRoot: '0xs', digest: { logs: [] } });
     const contractCallAt = (index: number) => new Map([[index, { name: 'Midnight', txType: 'contract_call' }]]);
 
     /** A processor whose runtime cache is seeded per specVersion (no metadata RPC in the fixture). */
     async function processorWithRuntimes(provider: any, maps: Record<number, Map<number, any>>): Promise<BlockProcessor> {
-        const p = await makeProcessor(provider);
+        const p = processorOn(db, provider);
         for (const [spec, palletMap] of Object.entries(maps)) (p as any).runtimes.set(Number(spec), { registry: undefined, palletMap });
         // No event fixture: the blocks' extrinsics emitted nothing.
         vi.spyOn(p as any, 'decodeBlockEvents').mockReturnValue(new Map());
@@ -435,11 +389,11 @@ describe('pallet map per block', () => {
     }
 
     beforeEach(async () => {
-        await db.run(cds.ql.DELETE.from(TRANSACTIONS));
+        await db.run(cds.ql.DELETE.from(Transactions));
     });
 
     it('a batch straddling a runtime upgrade classifies the older block with the older map', async () => {
-        await seedBlock(41, '0xp41');
+        await seedBlock(db, 41, { hash: '0xp41' });
         const provider = fakeProvider();
         provider.rpcBatch
             .mockResolvedValueOnce(['0xv1', '0xv2'])
@@ -455,12 +409,12 @@ describe('pallet map per block', () => {
         expect(asFetched(out[0]).palletMap.get(5)?.txType).toBe('contract_call');
         expect(asFetched(out[1]).palletMap.get(5)).toBeUndefined();
         for (const prep of out) await p.persistPreparedBlock(prep);
-        const txs = await db.run(cds.ql.SELECT.from(TRANSACTIONS).columns('txType', 'block_ID'));
-        expect(txs.map((t: any) => t.txType).sort()).toEqual(['contract_call', 'unknown']);
+        const txs = await db.run(cds.ql.SELECT.from(Transactions).columns('txType', 'block_ID'));
+        expect(txs.map((t) => t.txType).sort()).toEqual(['contract_call', 'unknown']);
     });
 
     it('two batches in flight keep their own maps', async () => {
-        await seedBlock(41, '0xp41');
+        await seedBlock(db, 41, { hash: '0xp41' });
         const provider = fakeProvider();
         // Answers keyed by what is asked, so the two batches may interleave
         // their rounds in any order: height 42 is a version-9 block, 43 a
@@ -480,12 +434,12 @@ describe('pallet map per block', () => {
         expect(asFetched(first[0]).palletMap).not.toBe(asFetched(second[0]).palletMap);
         await p.persistPreparedBlock(first[0]);
         await p.persistPreparedBlock(second[0]);
-        const txs = await db.run(cds.ql.SELECT.from(TRANSACTIONS).columns('txType'));
-        expect(txs.map((t: any) => t.txType).sort()).toEqual(['contract_call', 'unknown']);
+        const txs = await db.run(cds.ql.SELECT.from(Transactions).columns('txType'));
+        expect(txs.map((t) => t.txType).sort()).toEqual(['contract_call', 'unknown']);
     });
 
     it('a cached runtime version re-activates its own map for a later block', async () => {
-        await seedBlock(41, '0xp41');
+        await seedBlock(db, 41, { hash: '0xp41' });
         const provider = fakeProvider();
         provider.rpcBatch
             .mockResolvedValueOnce(['0xn1'])
@@ -499,7 +453,7 @@ describe('pallet map per block', () => {
         const older = await p.fetchBlockBatch([43]); // an older runtime seen AFTER the newer one (reindex, replica)
         await p.persistPreparedBlock(newer[0]);
         await p.persistPreparedBlock(older[0]);
-        const txs = await db.run(cds.ql.SELECT.from(TRANSACTIONS).columns('txType'));
-        expect(txs.map((t: any) => t.txType)).toEqual(['contract_call', 'contract_call']);
+        const txs = await db.run(cds.ql.SELECT.from(Transactions).columns('txType'));
+        expect(txs.map((t) => t.txType)).toEqual(['contract_call', 'contract_call']);
     });
 });

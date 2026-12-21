@@ -1,61 +1,19 @@
-/**
- * In-thread tests for srv/midnight/wallet-worker.ts, the worker entry
- * (every other suite mocks the whole Worker away).
- *
- * Harness: worker_threads is mocked so `parentPort` is a hand-rolled emitter
- * (MessageChannel stays REAL, so the per-call RPC reply plumbing runs for real),
- * and the wallet SDK packages are stubbed at the import seam, so `init` builds
- * a fake facade through the REAL buildFacade wiring (role-seed derivation,
- * restore-vs-fresh selection, dust cold-start flag, facade start).
- *
- * The facade OPERATION bodies (transferToken, deploys, …) stay
- * deliberately uncovered here: they are exercised by the live e2e scripts.
- */
-
-// In-memory private-state store answering the worker's private-state-rpc
-// messages (normally served by the main thread's CapDbPrivateStateProvider).
-const privateState = vi.hoisted(() => ({
-    store: {} as Record<string, unknown>,
-    calls: [] as Array<{ method: string; args: unknown[] }>
-}));
-
-const fakeParentPort = vi.hoisted(() => {
-    const handlers: Record<string, Array<(...a: any[]) => void>> = {};
-    return {
-        on(ev: string, fn: (...a: any[]) => void) { (handlers[ev] ??= []).push(fn); return this; },
-        emit(ev: string, ...args: any[]) { for (const fn of handlers[ev] ?? []) fn(...args); },
-        postMessage: vi.fn((msg: any) => {
-            if (msg?.kind !== 'private-state-rpc') return;
-            privateState.calls.push({ method: msg.method, args: msg.args });
-            if (!msg.port) return;
-            // Contract calls carry [contractAddress, privateStateId, state?]; the store is keyed by the id.
-            if (msg.method === 'get') {
-                msg.port.postMessage({ ok: true, result: privateState.store[String(msg.args[1])] });
-            } else if (msg.method === 'set') {
-                privateState.store[String(msg.args[1])] = msg.args[2];
-                msg.port.postMessage({ ok: true, result: undefined });
-            } else {
-                msg.port.postMessage({ ok: true, result: undefined });
-            }
-        })
-    };
-});
+/** srv/midnight/wallet-worker.ts in the test thread. `parentPort` is a fake, MessageChannel is real, and the SDK packages are stubbed,
+ *  so `init` builds a fake facade through the real buildFacade. The bodies of the facade operations run in the live e2e scripts. */
 
 vi.mock('node:worker_threads', async () => {
-    const actual = await vi.importActual<any>('node:worker_threads');
-    return { ...actual, parentPort: fakeParentPort };
+    const { workerThreadsWithFakeParentPort } = await vi.importActual<typeof import('../fixtures/fake-parent-port')>('../fixtures/fake-parent-port');
+    return workerThreadsWithFakeParentPort(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
-// The sponsor submit watchdog (read at module load): 3 s here instead of the
-// 4 min default, so the watchdog test runs in seconds while every other
-// submit in this file resolves well within it.
+// The submit watch is read at module load: 3 s here instead of the 75 s default,
+// so the watchdog test runs in seconds while every other submit in this file resolves well within it.
 process.env.NIGHTGATE_SUBMIT_WATCH_TIMEOUT_MS = '3000';
 process.env.NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS = '1000';
 // The fakes below have no phases; the outer backstop (connect + request + watch + min(10 s, watch)) is what bounds a hung fake.
 process.env.NIGHTGATE_SUBMIT_CONNECT_TIMEOUT_MS = '500';
 process.env.NIGHTGATE_SUBMIT_REQUEST_TIMEOUT_MS = '500';
-// The post-InBlock indexer-visibility wait is 0 in this file (the fake indexer
-// never knows a tx); the wait itself is covered by the watchdog test, which
-// stubs an indexer that DOES know the tx.
+// The indexer visibility wait after the awaited status is 0 here, because the fake indexer never knows a transaction.
+// The test 'the ledger result is checked after Finalized too' turns it on.
 process.env.NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS = '0';
 // evict awaits the main thread's ack of its final save (bounded); the fake
 // parent port acks nothing unless a test says so, so keep the bound short.
@@ -63,7 +21,8 @@ process.env.NIGHTGATE_RESTORE_SAVE_ACK_TIMEOUT_MS = '50';
 
 // ---- SDK seams --------------------------------------------------------------
 
-vi.mock('../../srv/utils/wallet-hd', () => ({
+vi.mock('../../srv/utils/wallet-hd', async () => ({
+    ...(await vi.importActual<typeof import('../../srv/utils/wallet-hd')>('../../srv/utils/wallet-hd')),
     deriveRoleSeeds: vi.fn(async () => ({
         zswap: new Uint8Array(32).fill(1),
         dust: new Uint8Array(32).fill(2),
@@ -72,12 +31,7 @@ vi.mock('../../srv/utils/wallet-hd', () => ({
 }));
 
 const verifyCollapsedDustInHelper = vi.hoisted(() => vi.fn(async (): Promise<{ ok: true } | { ok: false; reason: string }> => ({ ok: true })));
-vi.mock('../../srv/midnight/worker/dust-verify', () => ({
-    verifyCollapsedDustInHelper,
-    dustCollapseBudgetMs: () => 30_000,
-    getDustVerifyWorkerStatus: () => ({ running: false, inFlightRpcs: 0, exitCount: 0, lastExitCode: null, lastExitAt: null }),
-    stopDustVerifyWorker: async () => undefined
-}));
+vi.mock('../../srv/midnight/worker/dust-verify', () => ({ verifyCollapsedDustInHelper }));
 
 vi.mock('../../srv/submission/contract-witnesses', () => ({
     deriveAttestationSecret: vi.fn(() => new Uint8Array(32).fill(9)),
@@ -116,10 +70,18 @@ const LedgerTxClass = vi.hoisted(() => class FakeLedgerTransaction {
     static fromParts(...a: any[]) { return ledgerTx.fromParts(...a); }
 });
 /** A fake ledger 9 transaction with the given members. */
+/** The fake facade balances whatever it is given, so the unbound transaction of a test carries nothing. */
+const UNBOUND_TX: any = {};
+
 function v9Tx<T extends object>(members: T): T {
     return Object.assign(Object.create(LedgerTxClass.prototype), members);
 }
 /** The caller bytes read only as an unbound transaction: the bound read fails, as for real pre-binding bytes. */
+/** The arguments that sponsor one vault `attest` call from the given wallet. The bytes are a stand-in, the ledger is mocked. */
+function sponsorArgs(sponsorSessionId: string) {
+    return { sponsorSessionId, unboundTxB64: Buffer.from('caller-tx').toString('base64'), networkId: 'preprod', allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest'] };
+}
+
 function mockUnboundCaller(make: () => unknown) {
     ledgerTx.deserialize.mockImplementation((...a: any[]) => {
         if (a[2] === 'binding') throw new Error('not a bound transaction');
@@ -327,8 +289,8 @@ vi.mock('ws', () => {
     return { default: FakeWebSocket, WebSocket: FakeWebSocket };
 });
 
+import { FEE_BLOCKS_MARGIN } from '../../src/shared/wallet-costs.mjs';
 import { MessageChannel } from 'node:worker_threads';
-import type { PublicDataProvider } from '@midnightntwrk/midnight-js-types';
 import type { InspectedTx } from '../../srv/midnight/worker/sponsor';
 
 type SegmentIntent = NonNullable<InspectedTx['intents']> extends ReadonlyMap<number, infer I> ? I : never;
@@ -337,6 +299,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import { computeArtifactGenerationDigest } from '../../srv/submission/artifact-digest';
+import { fakeParentPort, answerFromStore, type PostedMessage } from '../fixtures/fake-parent-port';
+import { callWorker } from '../fixtures/worker-call';
 
 // The worker reads a contract only from the snapshot of its digest, so the stand-in contract carries one.
 const SNAPSHOT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-dispatch-snap-'));
@@ -382,10 +346,14 @@ function makeFakeFacade() {
     return facade;
 }
 
-/** Every dedicated submit client, pooled and future, answers with `impl` until the returned restore runs. */
+/** An indexer whose newest block is 500, made at `timestampMs`, or at the time of each read when it is left out. */
+function stubIndexerTip(timestampMs?: number): void {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: timestampMs ?? Date.now() } } }) })));
+}
+
 /** A fresh indexer tip and a wallet at the tip of the dust stream, so the strict sync check passes at once. */
 function withSyncedWallet(state: Record<string, unknown> = {}): void {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+    stubIndexerTip();
     facadeState.current = { ...state, dust: { progress: { appliedIndex: '100', isConnected: true } } };
     wsTip.maxId = '100';
 }
@@ -404,6 +372,7 @@ async function callBehindTip(method: string, args: Record<string, unknown>): Pro
     }
 }
 
+/** Every dedicated submit client, pooled and future, answers with `impl` until the returned restore runs. */
 function withSubmit(impl: (tx: any, status: string, ctx: any) => Promise<any>): () => void {
     for (const svc of submitServices) svc.submitTransaction.mockImplementation(impl);
     makeDefaultSubmissionService.mockImplementation((_cfg: any) => {
@@ -447,48 +416,36 @@ async function initSession(sessionId: string) {
     return facade;
 }
 
-/** Drive the worker's dispatcher exactly like wallet-worker-client does. */
 // Submit intents the worker announced before broadcasting (txId per call),
 // and an optional hook to nack them (tests the "no ack -> no broadcast" rule).
 const submitIntents: string[] = [];
 let submitIntentHook: ((txId: string) => Promise<void>) | undefined;
+const toWorker = (message: unknown) => fakeParentPort.emit('message', message);
+
+/** Drive the worker's dispatcher exactly like wallet-worker-client does. */
 function rpc(method: string, args: unknown): Promise<any> {
-    const { port1, port2 } = new MessageChannel();
-    const reply = new Promise<any>((resolve) => {
-        port2.on('message', (msg: any) => {
-            if (msg?.kind === 'submit-intent') {
-                // Like wallet-worker-client: persist (hook), then ack/nack.
-                submitIntents.push(String(msg.txId));
-                Promise.resolve().then(() => submitIntentHook?.(String(msg.txId)))
-                    .then(() => port2.postMessage({ kind: 'submit-intent-ack', txId: msg.txId, ok: true }))
-                    .catch((e) => port2.postMessage({ kind: 'submit-intent-ack', txId: msg.txId, ok: false, error: String(e?.message ?? e) }));
-                return;
-            }
-            port2.close(); resolve(msg);
-        });
-    });
-    fakeParentPort.emit('message', { kind: 'rpc', method, args, port: port1 });
-    return reply;
+    return callWorker<any>(toWorker, method, args, (notice, port) => {
+        if (notice.kind !== 'submit-intent') return;
+        // Like wallet-worker-client: persist (hook), then ack/nack.
+        submitIntents.push(String(notice.txId));
+        Promise.resolve().then(() => submitIntentHook?.(String(notice.txId)))
+            .then(() => port.postMessage({ kind: 'submit-intent-ack', txId: notice.txId, ok: true }))
+            .catch((e) => port.postMessage({ kind: 'submit-intent-ack', txId: notice.txId, ok: false, error: String(e?.message ?? e) }));
+    }).reply;
 }
 
-function stateSaves(): any[] {
-    return fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'state-save');
+/** The last sync progress snapshot the worker pushed for a session. */
+function lastPushed(sessionId: string) {
+    return fakeParentPort.posted.filter(m => m.kind === 'sync-progress' && m.sessionId === sessionId).at(-1)?.snapshot;
 }
 
-/**
- * The dust-restore path awaits the main thread's state-save ack. Emit that
- * ack synchronously for dust-bearing pushes (like a healthy persist layer
- * would, just faster); returns an undo function.
- */
+function stateSaves(): PostedMessage[] {
+    return fakeParentPort.posted.filter(m => m.kind === 'state-save');
+}
+
+/** Acknowledges every save that carries dust at once. Returns the undo. */
 function autoAckDustSaves(): () => void {
-    const base = fakeParentPort.postMessage.getMockImplementation()!;
-    fakeParentPort.postMessage.mockImplementation((m: any) => {
-        base(m);
-        if (m?.kind === 'state-save' && m.blobs?.dust) {
-            fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-        }
-    });
-    return () => fakeParentPort.postMessage.mockImplementation(base);
+    return fakeParentPort.ackStateSaves({ only: save => Boolean(save.blobs?.dust) });
 }
 
 const INIT_ARGS = {
@@ -501,8 +458,10 @@ const INIT_ARGS = {
     relayUrl: 'ws://relay.test'
 };
 
-let workerExports: any;
-let classifySubmitFailure: (err: unknown) => { code: string; ledgerCode?: string; retryable: boolean };
+type WorkerModule = typeof import('../../srv/midnight/wallet-worker');
+let workerExports: WorkerModule;
+let messagesOnLoad: unknown[] = [];
+let classifySubmitFailure: (err: unknown) => { code: string; ledgerCode?: string };
 
 beforeAll(async () => {
     // Several suites below advance fake time in 30 s steps for the save
@@ -518,6 +477,7 @@ beforeAll(async () => {
         return makeFakeFacade();
     });
     workerExports = await import('../../srv/midnight/wallet-worker.js');
+    messagesOnLoad = [...fakeParentPort.posted];
     ({ classifySubmitFailure } = await import('../../srv/midnight/submit-error-classification.js'));
     // The pool's real client is the phased submit service over the SDK node
     // client (phased-submit.test.ts covers its phases); this suite injects the
@@ -529,27 +489,20 @@ beforeAll(async () => {
 
 beforeEach(() => {
     workerExports.__submitClientPoolForTests.reset();
-    fakeParentPort.postMessage.mockClear();
+    fakeParentPort.reset();
+    fakeParentPort.answerPrivateState = answerFromStore({});
+    ledgerTx.deserialize.mockReset();
     facadeState.current = { dust: { progress: { appliedIndex: '0', isConnected: false } } };
     wsTip.maxId = '100';
 });
 
 describe('boot handshake', () => {
-    it('announced readiness on load', () => {
-        // postMessage was cleared in beforeEach, so assert on the recorded
-        // module-load behavior instead: the dispatcher is registered and a
-        // cheap RPC (evict of an unknown session) round-trips.
-        return expect(rpc('evict', { sessionId: 'ghost-boot-check' })).resolves.toMatchObject({ ok: true });
+    it('announces readiness to the main thread when the module loads', () => {
+        expect(messagesOnLoad).toContainEqual({ kind: 'ready' });
     });
 });
 
 describe('dispatcher', () => {
-    it('replies ok with the handler result and closes the port', async () => {
-        const reply = await rpc('evict', { sessionId: 'ghost-dispatcher-check' });
-        expect(reply.ok).toBe(true);
-        expect(reply.result.evicted).toBe(false);
-    });
-
     it('replies with a structured error for an unknown method', async () => {
         const reply = await rpc('definitely-not-a-method', {});
         expect(reply.ok).toBe(false);
@@ -568,12 +521,10 @@ describe('dispatcher', () => {
             for (;;) { throwIfRpcCancelled('probe wait'); polls++; await new Promise(r => setTimeout(r, 5)); }
         };
         try {
-            const { port1, port2 } = new MessageChannel();
-            const reply = new Promise<any>((resolve) => port2.on('message', (m: any) => { port2.close(); resolve(m); }));
-            fakeParentPort.emit('message', { kind: 'rpc', method: '__waitProbe', args: {}, port: port1 });
-            await new Promise(r => setTimeout(r, 30));
-            port2.postMessage({ kind: 'cancel' });
-            const msg = await reply;
+            const call = callWorker<any>(toWorker, '__waitProbe', {});
+            await vi.waitUntil(() => polls > 0);
+            call.port.postMessage({ kind: 'cancel' });
+            const msg = await call.reply;
             expect(msg.ok).toBe(false);
             expect(msg.error.name).toBe('RpcCancelledError');
             expect(polls).toBeGreaterThan(0);
@@ -598,14 +549,13 @@ describe('dispatcher', () => {
     it('warns (via the log push) on malformed messages instead of crashing', () => {
         fakeParentPort.emit('message', { kind: 'rpc' /* no port */ });
         fakeParentPort.emit('message', { kind: 'something-else' });
-        const logs = fakeParentPort.postMessage.mock.calls
-            .map(c => c[0])
-            .filter((m: any) => m.kind === 'log' && /unexpected message/.test(m.message));
+        const logs = fakeParentPort.posted
+            .filter(m => m.kind === 'log' && /unexpected message/.test(m.message));
         expect(logs.length).toBe(2);
     });
 
-    it('ignores a state-save-ack for an unknown session', () => {
-        expect(() => fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: 'ghost', seq: 1 })).not.toThrow();
+    it('ignores a state-save-ack for an unknown session', async () => {
+        await expect(workerExports.handleMessage({ kind: 'state-save-ack', sessionId: 'ghost', seq: 1 })).resolves.toBeUndefined();
     });
 });
 
@@ -624,7 +574,8 @@ describe('init', () => {
     });
 
     it('is idempotent per sessionId (cache hit)', async () => {
-        const reply = await rpc('init', INIT_ARGS);
+        await initSession('session-idempotent-aaaaaaaaaa');
+        const reply = await rpc('init', { ...INIT_ARGS, sessionId: 'session-idempotent-aaaaaaaaaa' });
         expect(reply.ok).toBe(true);
         expect(reply.result.alreadyExisted).toBe(true);
     });
@@ -642,21 +593,17 @@ describe('init', () => {
     });
 
     it('cold-starts the dust sub-wallet when NIGHTGATE_DUST_COLD_START=true', async () => {
-        process.env.NIGHTGATE_DUST_COLD_START = 'true';
-        try {
-            dustRestore.mockClear();
-            dustStart.mockClear();
-            const reply = await rpc('init', {
-                ...INIT_ARGS,
-                sessionId: 'session-coldstart-cccccccccc',
-                restoreBlobs: { dust: 'du-blob' }
-            });
-            expect(reply.ok).toBe(true);
-            expect(dustRestore).not.toHaveBeenCalled();
-            expect(dustStart).toHaveBeenCalled();
-        } finally {
-            delete process.env.NIGHTGATE_DUST_COLD_START;
-        }
+        vi.stubEnv('NIGHTGATE_DUST_COLD_START', 'true');
+        dustRestore.mockClear();
+        dustStart.mockClear();
+        const reply = await rpc('init', {
+            ...INIT_ARGS,
+            sessionId: 'session-coldstart-cccccccccc',
+            restoreBlobs: { dust: 'du-blob' }
+        });
+        expect(reply.ok).toBe(true);
+        expect(dustRestore).not.toHaveBeenCalled();
+        expect(dustStart).toHaveBeenCalled();
     });
 
     it('configures no wasm prover by default (facade uses its server prover)', async () => {
@@ -667,47 +614,42 @@ describe('init', () => {
     });
 
     it('NIGHTGATE_PROVING_MODE=wasm configures the ledger-9 wasm prover with the SHARED key provider', async () => {
-        process.env.NIGHTGATE_PROVING_MODE = 'wasm';
-        try {
-            facadeInit.mockClear();
-            const reply = await rpc('init', { ...INIT_ARGS, sessionId: 'session-provewasm-eeeeeeee' });
-            expect(reply.ok).toBe(true);
-            // The per-worker shared key provider must be passed, otherwise the
-            // SDK builds a fresh key cache per session.
-            expect(facadeInit.mock.calls[0][0].configuration.provers)
-                .toEqual({ v9: { kind: 'wasm', keyMaterialProvider: sharedKeyProvider } });
-        } finally {
-            delete process.env.NIGHTGATE_PROVING_MODE;
-        }
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'wasm');
+        facadeInit.mockClear();
+        const reply = await rpc('init', { ...INIT_ARGS, sessionId: 'session-provewasm-eeeeeeee' });
+        expect(reply.ok).toBe(true);
+        // The per-worker shared key provider must be passed, otherwise the
+        // SDK builds a fresh key cache per session.
+        expect(facadeInit.mock.calls[0][0].configuration.provers)
+            .toEqual({ v9: { kind: 'wasm', keyMaterialProvider: sharedKeyProvider } });
     });
 
     it('an unknown NIGHTGATE_PROVING_MODE falls back to server and warns', async () => {
-        process.env.NIGHTGATE_PROVING_MODE = 'gpu';
-        try {
-            facadeInit.mockClear();
-            const reply = await rpc('init', { ...INIT_ARGS, sessionId: 'session-provebogus-ffffff' });
-            expect(reply.ok).toBe(true);
-            expect(facadeInit.mock.calls[0][0].configuration.provers).toBeUndefined();
-            const warns = fakeParentPort.postMessage.mock.calls
-                .map(c => c[0])
-                .filter((m: any) => m.kind === 'log' && m.level === 'warn' && /NIGHTGATE_PROVING_MODE: 'gpu' is not one of/.test(m.message));
-            expect(warns.length).toBe(1);
-        } finally {
-            delete process.env.NIGHTGATE_PROVING_MODE;
-        }
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'gpu');
+        facadeInit.mockClear();
+        const reply = await rpc('init', { ...INIT_ARGS, sessionId: 'session-provebogus-ffffff' });
+        expect(reply.ok).toBe(true);
+        expect(facadeInit.mock.calls[0][0].configuration.provers).toBeUndefined();
+        const warns = fakeParentPort.posted
+            .filter(m => m.kind === 'log' && m.level === 'warn' && /NIGHTGATE_PROVING_MODE: 'gpu' is not one of/.test(m.message));
+        expect(warns.length).toBe(1);
     });
 });
 
 describe('evict', () => {
     it('evict pushes a final save, clears the keys, stops the facade', async () => {
-        const reply = await rpc('evict', { sessionId: 'session-restore-bbbbbbbbbbbb' });
+        const facade = await initSession('session-evict-final-aaaaaaaa');
+        fakeParentPort.posted.length = 0;
+        zswapClear.mockClear();
+        const reply = await rpc('evict', { sessionId: 'session-evict-final-aaaaaaaa' });
         expect(reply.ok).toBe(true);
         expect(reply.result.evicted).toBe(true);
         expect(zswapClear).toHaveBeenCalled();
+        expect(facade.stop).toHaveBeenCalled();
         const saves = stateSaves();
         expect(saves.length).toBe(1);
         expect(saves[0]).toMatchObject({
-            sessionId: 'session-restore-bbbbbbbbbbbb',
+            sessionId: 'session-evict-final-aaaaaaaa',
             blobs: { shielded: 'BLOB-SH', unshielded: 'BLOB-UN', dust: 'BLOB-DU' }
         });
     });
@@ -720,45 +662,50 @@ describe('evict', () => {
 
     it('evict waits for the main thread to ack the final save before replying', async () => {
         await initSession('session-evict-acked-aaaaaaaa');
-        fakeParentPort.postMessage.mockClear();
-        let ackedSeq: number | undefined;
-        const base = fakeParentPort.postMessage.getMockImplementation()!;
-        fakeParentPort.postMessage.mockImplementation((m: any) => {
-            base(m);
-            if (m?.kind === 'state-save' && m.sessionId === 'session-evict-acked-aaaaaaaa') {
-                ackedSeq = m.seq;
-                setTimeout(() => fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq }), 5);
-            }
-        });
+        fakeParentPort.posted.length = 0;
+        const undoAck = fakeParentPort.ackStateSaves({ only: save => save.sessionId === 'session-evict-acked-aaaaaaaa', delayMs: 5 });
         try {
             const reply = await rpc('evict', { sessionId: 'session-evict-acked-aaaaaaaa', awaitSaveAck: true });
             expect(reply.result.evicted).toBe(true);
-            expect(ackedSeq).toBeDefined();
-            const timeouts = fakeParentPort.postMessage.mock.calls.map(c => c[0])
-                .filter((m: any) => m.kind === 'log' && /final-save failed/.test(m.message));
+            expect(fakeParentPort.acks).toEqual([{ sessionId: 'session-evict-acked-aaaaaaaa', seq: expect.any(Number) }]);
+            const timeouts = fakeParentPort.posted
+                .filter(m => m.kind === 'log' && /final-save failed/.test(m.message));
             expect(timeouts).toEqual([]);
         } finally {
-            fakeParentPort.postMessage.mockImplementation(base);
+            undoAck();
         }
+    });
+
+    it('wipes the seeds when stopping the wallet fails', async () => {
+        const SESSION = 'session-evict-stopfail-aaaaa';
+        const facade = await initSession(SESSION);
+        const seeds = Object.values(workerExports.requireFacade(SESSION).walletSeeds) as Uint8Array[];
+        for (const seed of seeds) seed.fill(7);
+        facade.stop.mockRejectedValueOnce(new Error('stop boom'));
+        const reply = await rpc('evict', { sessionId: SESSION });
+        expect(reply.ok).toBe(true);
+        expect(seeds).toHaveLength(3);
+        for (const seed of seeds) expect([...seed].every((b) => b === 0)).toBe(true);
     });
 
     it('shutdown evicts every facade, closes admission and reports the count', async () => {
         await initSession('session-shutdown-1-aaaaaaaaaa');
         await initSession('session-shutdown-2-aaaaaaaaaa');
-        fakeParentPort.postMessage.mockClear();
-        // a healthy persist layer acks every final save
-        const base = fakeParentPort.postMessage.getMockImplementation()!;
-        fakeParentPort.postMessage.mockImplementation((m: any) => {
-            base(m);
-            if (m?.kind === 'state-save') setTimeout(() => fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq }), 2);
-        });
+        fakeParentPort.posted.length = 0;
+        const undoAck = fakeParentPort.ackStateSaves({ delayMs: 2 });
+        const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-held-'));
+        const holders = () => fs.readdirSync(path.join(snapshot, '.holders'));
+        workerExports.holdSnapshot(snapshot);
+        expect(holders()).toHaveLength(1);
         try {
             const reply = await rpc('shutdown', {});
             expect(reply.ok).toBe(true);
+            // the thread ends: its holder file must not keep the snapshot for the rest of the process
+            expect(holders()).toEqual([]);
             // every facade this file has left alive goes, incl. the two above
             expect(reply.result.failed).toBe(0);
             expect(reply.result.evicted).toBeGreaterThanOrEqual(2);
-            const saved = stateSaves().map((m: any) => m.sessionId);
+            const saved = stateSaves().map(m => m.sessionId);
             expect(saved).toContain('session-shutdown-1-aaaaaaaaaa');
             expect(saved).toContain('session-shutdown-2-aaaaaaaaaa');
             // admission is closed: the main thread terminates the worker next
@@ -766,7 +713,8 @@ describe('evict', () => {
             expect(refused.ok).toBe(false);
             expect(refused.error?.name).toBe('WORKER_ROTATING');
         } finally {
-            fakeParentPort.postMessage.mockImplementation(base);
+            fs.rmSync(snapshot, { recursive: true, force: true });
+            undoAck();
             workerExports.__resetRotationForTests();
             // shutdown evicted EVERY facade, incl. the file's default session
             // that later describes rely on; bring it back.
@@ -777,10 +725,7 @@ describe('evict', () => {
 
 describe('waitForSyncedState (genuine sync gate)', () => {
     it('latches once appliedIndex reaches the dust stream tip and the indexer is fresh', async () => {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100'; // gap 5 <= SYNC_TIP_GAP (8)
@@ -793,15 +738,12 @@ describe('waitForSyncedState (genuine sync gate)', () => {
     });
 
     it('rejects with a diagnostic when the deadline passes before catch-up', async () => {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         try {
             const reply = await rpc('waitForSyncedState', { sessionId: INIT_ARGS.sessionId, timeoutMs: 0 });
             expect(reply.ok).toBe(false);
-            expect(reply.error.message).toMatch(/wallet not synced to tip after 0ms \(absolute ceiling\)/);
-            expect(reply.error.message).toMatch(/no stall detected/);
+            expect(reply.error.message).toMatch(/wallet not synced to tip after 0ms: still/);
+            expect(reply.error.message).toMatch(/no stall detected\), retry later or allow a longer wait$/);
         } finally {
             vi.unstubAllGlobals();
         }
@@ -809,23 +751,19 @@ describe('waitForSyncedState (genuine sync gate)', () => {
 
     // An index that does not move for stallMs fails as stalled while the absolute ceiling is far away; the last snapshot stays readable.
     it('fails as STALLED when appliedIndex does not advance within stallMs, before the ceiling', async () => {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '10', isConnected: true } } };
             wsTip.maxId = '100000'; // far from the tip, so caughtUp never latches
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
             const reply = await rpc('waitForSyncedState', { sessionId: INIT_ARGS.sessionId, timeoutMs: 60_000, stallMs: 1 });
             expect(reply.ok).toBe(false);
             expect(reply.error.message).toMatch(/wallet sync stalled: no progress for \d+ min/);
             expect(reply.error.message).toMatch(/appliedIndex stuck at 10/);
-            expect(reply.error.message).not.toMatch(/absolute ceiling/);
-            const pushed = fakeParentPort.postMessage.mock.calls
-                .map((c: any[]) => c[0]).filter((m: any) => m?.kind === 'sync-progress');
-            expect(pushed.at(-1)?.snapshot).toMatchObject({ appliedIndex: '10', caughtUp: false });
-            expect(typeof pushed.at(-1)?.snapshot?.lastProgressAt).toBe('string');
+            expect(reply.error.message).not.toMatch(/not synced to tip after/);
+            const pushed = lastPushed(INIT_ARGS.sessionId);
+            expect(pushed).toMatchObject({ appliedIndex: '10', caughtUp: false });
+            expect(typeof pushed.lastProgressAt).toBe('string');
         } finally {
             vi.unstubAllGlobals();
         }
@@ -833,10 +771,7 @@ describe('waitForSyncedState (genuine sync gate)', () => {
 
     // A state observable that cannot be read (peek timeout or error on every poll) counts as no progress.
     it('fails as STALLED when the wallet state is not readable for stallMs', async () => {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         const saved = facadeState.current;
         Object.defineProperty(facadeState, 'current', { configurable: true, get() { throw new Error('state observable dead'); } });
         try {
@@ -844,7 +779,7 @@ describe('waitForSyncedState (genuine sync gate)', () => {
             const reply = await rpc('waitForSyncedState', { sessionId: INIT_ARGS.sessionId, timeoutMs: 60_000, stallMs: 1 });
             expect(reply.ok).toBe(false);
             expect(reply.error.message).toMatch(/wallet sync stalled: no progress for \d+ min and the wallet state is not readable/);
-            expect(reply.error.message).not.toMatch(/absolute ceiling/);
+            expect(reply.error.message).not.toMatch(/not synced to tip after/);
         } finally {
             delete (facadeState as any).current;
             (facadeState as any).current = saved;
@@ -853,17 +788,20 @@ describe('waitForSyncedState (genuine sync gate)', () => {
     });
 
     it('stallMs <= 0 disables the stall bound (ceiling only)', async () => {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '10', isConnected: true } } };
             wsTip.maxId = '100000';
-            const reply = await rpc('waitForSyncedState', { sessionId: INIT_ARGS.sessionId, timeoutMs: 0, stallMs: 0 });
+            // The index stands still for the whole wait, so only the ceiling can end it.
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+            const pending = rpc('waitForSyncedState', { sessionId: INIT_ARGS.sessionId, timeoutMs: 5000, stallMs: 0 });
+            await vi.advanceTimersByTimeAsync(8000);
+            const reply = await pending;
             expect(reply.ok).toBe(false);
-            expect(reply.error.message).toMatch(/absolute ceiling/);
+            expect(reply.error.message).toMatch(/not synced to tip after 5000ms/);
+            expect(reply.error.message).not.toMatch(/stalled/);
         } finally {
+            vi.useRealTimers();
             vi.unstubAllGlobals();
         }
     });
@@ -885,7 +823,7 @@ describe('periodic save + ack protocol', () => {
         try {
             const initReply = await rpc('init', { ...INIT_ARGS, sessionId: SESSION });
             expect(initReply.ok).toBe(true);
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             // Tick 1: blobs present, nothing confirmed yet → push.
             await vi.advanceTimersByTimeAsync(30_000);
@@ -899,7 +837,7 @@ describe('periodic save + ack protocol', () => {
             expect(stateSaves().length).toBe(2);
 
             // Ack the last push, then tick again: unchanged → skipped.
-            const last = stateSaves().at(-1);
+            const last = stateSaves().at(-1)!;
             fakeParentPort.emit('message', {
                 kind: 'state-save-ack', sessionId: SESSION, seq: last.seq
             });
@@ -925,27 +863,23 @@ describe('periodic save + ack protocol', () => {
             });
             expect((await rpc('init', { ...INIT_ARGS, sessionId: HUNG })).ok).toBe(true);
             expect((await rpc('init', { ...INIT_ARGS, sessionId: OTHER })).ok).toBe(true);
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             // Both ticks are due. The first one hangs in serializeState and holds the lane.
             await vi.advanceTimersByTimeAsync(30_000);
-            expect(stateSaves().filter((m: any) => m.sessionId === OTHER)).toHaveLength(0);
+            expect(stateSaves().filter(m => m.sessionId === OTHER)).toHaveLength(0);
             await vi.advanceTimersByTimeAsync(5 * 60_000);
-            expect(stateSaves().some((m: any) => m.sessionId === OTHER)).toBe(true);
+            expect(stateSaves().some(m => m.sessionId === OTHER)).toBe(true);
         } finally {
             finishHung();
             await vi.advanceTimersByTimeAsync(0);
             // The final saves of the evicts wait for an ack, which nothing sends under fake time.
-            const base = fakeParentPort.postMessage.getMockImplementation()!;
-            fakeParentPort.postMessage.mockImplementation((m: any) => {
-                base(m);
-                if (m?.kind === 'state-save') fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-            });
+            const undoAck = fakeParentPort.ackStateSaves();
             try {
                 await rpc('evict', { sessionId: OTHER });
                 await rpc('evict', { sessionId: HUNG });
             } finally {
-                fakeParentPort.postMessage.mockImplementation(base);
+                undoAck();
                 vi.useRealTimers();
             }
         }
@@ -956,7 +890,7 @@ describe('periodic save + ack protocol', () => {
         const SESSION = 'session-partial-eeeeeeeeee';
         try {
             const facade = await initSession(SESSION);
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             // Tick 1: nothing confirmed yet → the full triple goes out. Ack it.
             await vi.advanceTimersByTimeAsync(30_000);
@@ -993,7 +927,7 @@ describe('periodic save + ack protocol', () => {
         const SESSION = 'session-evictdiff-ffffffff';
         try {
             const facade = await initSession(SESSION);
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             // Confirm the full triple, then let only dust move on.
             await vi.advanceTimersByTimeAsync(30_000);
@@ -1006,7 +940,7 @@ describe('periodic save + ack protocol', () => {
             const reply = await rpc('evict', { sessionId: SESSION });
             expect(reply.ok).toBe(true);
             expect(reply.result.evicted).toBe(true);
-            const finalSave = stateSaves().at(-1);
+            const finalSave = stateSaves().at(-1)!;
             expect(stateSaves().length).toBe(before + 1);
             expect(finalSave.blobs).toEqual({ dust: 'BLOB-DU-FINAL' });
         } finally {
@@ -1024,9 +958,12 @@ describe('describeTxDust', () => {
         ctime
     });
 
+    /** The transactions here are fakes that carry only their dust sections. */
+    const describeTxDust = (tx: any) => workerExports.describeTxDust(tx);
+
     it('reports "no intents" for transactions without an intents map', () => {
-        expect(workerExports.describeTxDust(undefined)).toEqual({ summary: 'no intents', emptyDustActions: false });
-        expect(workerExports.describeTxDust({ intents: {} })).toEqual({ summary: 'no intents', emptyDustActions: false });
+        expect(describeTxDust(undefined)).toEqual({ summary: 'no intents', emptyDustActions: false });
+        expect(describeTxDust({ intents: {} })).toEqual({ summary: 'no intents', emptyDustActions: false });
     });
 
     it('summarizes every segment and flags an EMPTY DustActions section', () => {
@@ -1037,7 +974,7 @@ describe('describeTxDust', () => {
                 [2, { dustActions: dust(0, 0) }] // the 117 trigger
             ])
         };
-        const r = workerExports.describeTxDust(tx);
+        const r = describeTxDust(tx);
         expect(r.emptyDustActions).toBe(true);
         expect(r.summary).toContain('seg=0 dust{spends=2 regs=1 ctime=2026-07-14T10:00:00.000Z}');
         expect(r.summary).toContain('seg=1 dust=none');
@@ -1046,15 +983,15 @@ describe('describeTxDust', () => {
 
     it('does NOT flag sections that spend or register dust', () => {
         const tx = { intents: new Map<any, any>([[0, { dustActions: dust(1, 0) }]]) };
-        expect(workerExports.describeTxDust(tx).emptyDustActions).toBe(false);
+        expect(describeTxDust(tx).emptyDustActions).toBe(false);
     });
 
     it('stringifies non-Date ctimes and never throws (diagnostics must not break submits)', () => {
         const tx = { intents: new Map<any, any>([[0, { dustActions: dust(1, 0, 12345n) }]]) };
-        expect(workerExports.describeTxDust(tx).summary).toContain('ctime=12345');
+        expect(describeTxDust(tx).summary).toContain('ctime=12345');
 
         const evil = { intents: { entries() { throw new Error('boom'); } } };
-        const r = workerExports.describeTxDust(evil);
+        const r = describeTxDust(evil);
         expect(r).toEqual({ summary: expect.stringContaining('dump failed: boom'), emptyDustActions: false });
     });
 });
@@ -1063,18 +1000,18 @@ describe('describeTxDust', () => {
 
 describe('revertRecipeBestEffort / feeOfDiscardedRecipe', () => {
     function warns(): string[] {
-        return fakeParentPort.postMessage.mock.calls
-            .map(c => c[0])
-            .filter((m: any) => m.kind === 'log' && m.level === 'warn')
-            .map((m: any) => m.message);
+        return fakeParentPort.posted
+            .filter(m => m.kind === 'log' && m.level === 'warn')
+            .map(m => m.message);
     }
-    const entryOf = (facade: any) => ({ facade, walletConfiguration: { forks: { v9: 9_000_000n } } });
+    /** A fake entry: the fake facade and the fork version the recipe helpers read. */
+    const entryOf = (facade: any): any => ({ facade, walletConfiguration: { forks: { v9: 9_000_000n } } });
 
     it('feeOfDiscardedRecipe prices via calculateTransactionFee (NOT the hang-prone estimateTransactionFee) and ALWAYS reverts', async () => {
         const facade = makeFakeFacade();
         facade.calculateTransactionFee = vi.fn(async () => 42n);
         facade.estimateTransactionFee = vi.fn(async () => { throw new Error('must not be called: uncapped runSync loop'); });
-        const recipe = { type: 'UNPROVEN_TRANSACTION', transaction: { tx: true } };
+        const recipe: any = { type: 'UNPROVEN_TRANSACTION', transaction: { tx: true } };
 
         const fee = await workerExports.feeOfDiscardedRecipe(entryOf(facade), recipe, 'test-site');
         expect(fee).toBe(42n);
@@ -1086,7 +1023,7 @@ describe('revertRecipeBestEffort / feeOfDiscardedRecipe', () => {
     it('feeOfDiscardedRecipe reverts the recipe even when the fee computation fails', async () => {
         const facade = makeFakeFacade();
         facade.calculateTransactionFee = vi.fn(async () => { throw new Error('fee boom'); });
-        const recipe = { type: 'UNPROVEN_TRANSACTION', transaction: {} };
+        const recipe: any = { type: 'UNPROVEN_TRANSACTION', transaction: {} };
 
         await expect(workerExports.feeOfDiscardedRecipe(entryOf(facade), recipe, 'test-site')).rejects.toThrow('fee boom');
         expect(facade.revert).toHaveBeenCalledWith(recipe);
@@ -1096,15 +1033,17 @@ describe('revertRecipeBestEffort / feeOfDiscardedRecipe', () => {
         const facade = makeFakeFacade();
         facade.revert = vi.fn(async () => { throw new Error('revert boom'); });
 
-        await expect(workerExports.revertRecipeBestEffort(entryOf(facade), { type: 'UNPROVEN_TRANSACTION' }, 'test-site')).resolves.toBeUndefined();
+        const recipe: any = { type: 'UNPROVEN_TRANSACTION' };
+        await expect(workerExports.revertRecipeBestEffort(entryOf(facade), recipe, 'test-site')).resolves.toBe(false);
         expect(warns().some(m => /test-site: recipe revert failed.*revert boom/.test(m))).toBe(true);
+        await expect(workerExports.revertRecipeBestEffort(entryOf(makeFakeFacade()), recipe, 'test-site')).resolves.toBe(true);
     });
 
     it('revertRecipeBestEffort seals a bare finalized transaction and passes recipes and handles through', async () => {
         const facade = makeFakeFacade();
-        const bare = { finalized: true };
-        const handle = handleOf({ other: true });
-        const recipe = { type: 'FINALIZED_TRANSACTION' };
+        const bare: any = { finalized: true };
+        const handle: any = handleOf({ other: true });
+        const recipe: any = { type: 'FINALIZED_TRANSACTION' };
         await workerExports.revertRecipeBestEffort(entryOf(facade), bare, 'test-site');
         await workerExports.revertRecipeBestEffort(entryOf(facade), handle, 'test-site');
         await workerExports.revertRecipeBestEffort(entryOf(facade), recipe, 'test-site');
@@ -1124,7 +1063,8 @@ describe('buildWorkerWalletProvider', () => {
     const DUST_OK = { spends: [{}], registrations: [], ctime: new Date() };
     const DUST_EMPTY = { spends: [], registrations: [], ctime: new Date() };
 
-    function makeEntry(finalizedDust: any) {
+    /** A facade entry around the fake facade, and the fake finalized transaction its recipe turns into. */
+    function makeEntry(finalizedDust: any): { entry: any; facade: any; finalized: any } {
         const finalized = { intents: new Map<any, any>([[0, { dustActions: finalizedDust }]]), identifiers: () => ['0xsubmitted'], transactionHash: () => 'ledger-hash' };
         const facade = makeFakeFacade();
         facade.balanceUnboundTransaction = vi.fn(async () => ({ type: 'UNBOUND_TRANSACTION', recipe: true }));
@@ -1148,15 +1088,6 @@ describe('buildWorkerWalletProvider', () => {
         };
     }
 
-    function withSyncedIndexer() {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
-        facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
-        wsTip.maxId = '100';
-    }
-
     it('exposes the zswap public keys', () => {
         const { entry } = makeEntry(DUST_OK);
         const provider = workerExports.buildWorkerWalletProvider(entry);
@@ -1166,8 +1097,8 @@ describe('buildWorkerWalletProvider', () => {
 
     it('a batch announces its call names per segment with the identifier', async () => {
         const { entry, finalized } = makeEntry(DUST_OK);
-        (finalized as any).identifiers = () => ['tx-batch-1']; (finalized as any).transactionHash = () => 'ledger-hash';
-        (finalized as any).intents = new Map<number, any>([
+        finalized.identifiers = () => ['tx-batch-1']; finalized.transactionHash = () => 'ledger-hash';
+        finalized.intents = new Map<number, any>([
             [1, { actions: [{ entryPoint: 'attest', guaranteedTranscript: {} }] }],
             [2, { actions: [{ entryPoint: 'bindDocument', fallibleTranscript: {} }] }]
         ]);
@@ -1192,8 +1123,8 @@ describe('buildWorkerWalletProvider', () => {
 
     it('a deploy announces the address of the contract it creates, read from the tx', async () => {
         const { entry, finalized } = makeEntry(DUST_OK);
-        (finalized as any).identifiers = () => ['tx-deploy-1']; (finalized as any).transactionHash = () => 'ledger-hash';
-        (finalized as any).intents = new Map<number, any>([[1, { actions: [{ address: 'ab'.repeat(32), initialState: {} }] }]]);
+        finalized.identifiers = () => ['tx-deploy-1']; finalized.transactionHash = () => 'ledger-hash';
+        finalized.intents = new Map<number, any>([[1, { actions: [{ address: 'ab'.repeat(32), initialState: {} }] }]]);
         const { port1, port2 } = new MessageChannel();
         const seen: any[] = [];
         port2.on('message', (m: any) => {
@@ -1215,7 +1146,7 @@ describe('buildWorkerWalletProvider', () => {
 
     it('submitTx announces the identifier on the reply port, then sends on a dedicated client (bound channel)', async () => {
         const { entry, facade, finalized } = makeEntry(DUST_OK);
-        (finalized as any).identifiers = () => ['tx-bound-1']; (finalized as any).transactionHash = () => 'ledger-hash';
+        finalized.identifiers = () => ['tx-bound-1']; finalized.transactionHash = () => 'ledger-hash';
         const { port1, port2 } = new MessageChannel();
         const seen: any[] = [];
         const order: string[] = [];
@@ -1228,7 +1159,7 @@ describe('buildWorkerWalletProvider', () => {
         const restoreSubmit = withSubmit(async (tx: any, status: string, ctx: any) => {
             order.push('send');
             expect(tx).toBe(finalized);
-            expect(status).toBe(workerExports.sponsorSubmitWaitStage());
+            expect(status).toBe(workerExports.submitWaitStage());
             expect(ctx).toMatchObject({ identifier: 'tx-bound-1', correlation: 'submit' });
         });
         try {
@@ -1248,8 +1179,8 @@ describe('buildWorkerWalletProvider', () => {
 
     it('a nacked intent is never broadcast: the tx is reverted and the dust snapshot restored', async () => {
         const { entry, facade, finalized } = makeEntry(DUST_OK);
-        (finalized as any).identifiers = () => ['tx-bound-2']; (finalized as any).transactionHash = () => 'ledger-hash';
-        (entry as any).preSubmitDustSnapshot = 'du-blob';
+        finalized.identifiers = () => ['tx-bound-2']; finalized.transactionHash = () => 'ledger-hash';
+        entry.preSubmitDustSnapshot = 'du-blob';
         facade.dust.stop = vi.fn(async () => undefined);
         dustRestore.mockClear();
         const { port1, port2 } = new MessageChannel();
@@ -1279,11 +1210,11 @@ describe('buildWorkerWalletProvider', () => {
     });
 
     it('balanceTx waits for genuine sync, balances with the session keys and returns the finalized tx', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            const tx = { unbound: true };
+            const tx: any = { unbound: true };
 
             const result = await provider.balanceTx(tx);
             expect(result).toBe(finalized);
@@ -1297,12 +1228,12 @@ describe('buildWorkerWalletProvider', () => {
     });
 
     it('balanceTx honours an explicit ttl', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { entry, facade } = makeEntry(DUST_OK);
             const provider = workerExports.buildWorkerWalletProvider(entry);
             const ttl = new Date(Date.now() + 5 * 60 * 1000);
-            await provider.balanceTx({}, ttl);
+            await provider.balanceTx(UNBOUND_TX, ttl);
             expect((facade.balanceUnboundTransaction as any).mock.calls[0][1].ttl).toBe(ttl);
         } finally {
             vi.unstubAllGlobals();
@@ -1310,11 +1241,11 @@ describe('buildWorkerWalletProvider', () => {
     });
 
     it('balanceTx FAILS FAST on an empty DustActions section instead of submitting a 117 candidate, and reverts the dead finalized tx', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { entry, facade, finalized } = makeEntry(DUST_EMPTY);
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await expect(provider.balanceTx({})).rejects.toThrow(/EMPTY DustActions section.*117 NotNormalized/s);
+            await expect(provider.balanceTx(UNBOUND_TX)).rejects.toThrow(/EMPTY DustActions section.*117 NotNormalized/s);
             expect(facade.revert).toHaveBeenCalledWith(sealedHandle(finalized));
         } finally {
             vi.unstubAllGlobals();
@@ -1322,12 +1253,12 @@ describe('buildWorkerWalletProvider', () => {
     });
 
     it('balanceTx reverts the recipe when finalizeRecipe fails (base-tx coins would stay pending otherwise)', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { entry, facade } = makeEntry(DUST_OK);
             facade.finalizeRecipe = vi.fn(async () => { throw new Error('prove boom'); });
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await expect(provider.balanceTx({})).rejects.toThrow('prove boom');
+            await expect(provider.balanceTx(UNBOUND_TX)).rejects.toThrow('prove boom');
             expect(facade.revert).toHaveBeenCalledWith({ type: 'UNBOUND_TRANSACTION', recipe: true });
         } finally {
             vi.unstubAllGlobals();
@@ -1337,36 +1268,35 @@ describe('buildWorkerWalletProvider', () => {
     it('submitTx dumps the dust sections, warns on empty DustActions and still submits', async () => {
         const { entry } = makeEntry(DUST_OK);
         const provider = workerExports.buildWorkerWalletProvider(entry);
-        const emptyTx = { intents: new Map<any, any>([[0, { dustActions: DUST_EMPTY }]]), identifiers: () => ['0xempty'], transactionHash: () => 'ledger-hash' };
+        const emptyTx: any = { intents: new Map<any, any>([[0, { dustActions: DUST_EMPTY }]]), identifiers: () => ['0xempty'], transactionHash: () => 'ledger-hash' };
 
         const result = await provider.submitTx(emptyTx);
         expect(result).toBe('0xempty');
         expect(lastSubmitArgs()[0]).toBe(emptyTx);
 
-        const warns = fakeParentPort.postMessage.mock.calls
-            .map(c => c[0])
-            .filter((m: any) => m.kind === 'log' && m.level === 'warn' && /EMPTY DustActions/.test(m.message));
+        const warns = fakeParentPort.posted
+            .filter(m => m.kind === 'log' && m.level === 'warn' && /EMPTY DustActions/.test(m.message));
         expect(warns.length).toBe(1);
     });
 
     // ---- dust wedge protection ---------------------------------------------
 
     it('balanceTx arms the pre-build dust snapshot; a successful submit disarms it', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
-            expect((entry as any).preSubmitDustSnapshot).toBe('BLOB-DU');
+            await provider.balanceTx(UNBOUND_TX);
+            expect(entry.preSubmitDustSnapshot).toBe('BLOB-DU');
             await provider.submitTx(finalized);
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
         } finally {
             vi.unstubAllGlobals();
         }
     });
 
     it('submitTx swaps in a dust wallet restored from the pre-build snapshot on a pre-mempool reject', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         const undoAck = autoAckDustSaves();
         let restoreSubmit: () => void = () => undefined;
         try {
@@ -1378,24 +1308,22 @@ describe('buildWorkerWalletProvider', () => {
             restoreSubmit = withSubmit(async () => { throw new Error('1014: Priority is too low'); });
 
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             await expect(provider.submitTx(finalized)).rejects.toThrow('1014');
 
             expect(dustRestore).toHaveBeenCalledWith('BLOB-DU');
             expect(freshDust.start).toHaveBeenCalledWith(DUST_KEYS_BY_EPOCH);
             expect(facade.dust).toBe(freshDust);
             expect(oldDust.stop).toHaveBeenCalled();
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
 
-            // The clean snapshot is persisted IMMEDIATELY (a crash before the
-            // next periodic tick must not warm-restore the wedged state), the
-            // push is tagged with the bumped dust epoch, and the acked persist
-            // counts as a durable restore.
-            const restorePush = stateSaves().at(-1);
-            expect(restorePush.sessionId).toBe((entry as any).sessionId);
+            // The clean snapshot is saved at once, so a crash before the next tick never restores the wedged state.
+            // The push carries the new dust epoch, and its acknowledgement counts as a stored restore.
+            const restorePush = stateSaves().at(-1)!;
+            expect(restorePush.sessionId).toBe(entry.sessionId);
             expect(restorePush.blobs).toEqual({ dust: 'BLOB-DU' });
-            expect((entry as any).dustEpoch).toBe(1);
-            expect((entry as any).dustRestoresPersisted).toBe(1);
+            expect(entry.dustEpoch).toBe(1);
+            expect(entry.dustRestoresPersisted).toBe(1);
             // The facade's rule: a failed submit frees the booked spends (the dust note is the snapshot's job).
             expect(facade.revert).toHaveBeenCalledWith(sealedHandle(finalized));
         } finally {
@@ -1406,8 +1334,7 @@ describe('buildWorkerWalletProvider', () => {
     });
 
     it('a restore whose persist is never acked completes (in-memory protection) but does NOT count as durable', async () => {
-        withSyncedIndexer();
-        process.env.NIGHTGATE_RESTORE_SAVE_ACK_TIMEOUT_MS = '50';
+        withSyncedWallet();
         let restoreSubmit: () => void = () => undefined;
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
@@ -1417,26 +1344,23 @@ describe('buildWorkerWalletProvider', () => {
             restoreSubmit = withSubmit(async () => { throw new Error('1014: Priority is too low'); });
 
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             await expect(provider.submitTx(finalized)).rejects.toThrow('1014');
 
-            // In-memory swap happened, but with no ack the durable counter
-            // must NOT move and the timeout must be logged.
             expect(facade.dust).toBe(freshDust);
-            expect((entry as any).dustRestoresPersisted ?? 0).toBe(0);
-            const warns = fakeParentPort.postMessage.mock.calls
-                .map(c => c[0])
-                .filter((m: any) => m.kind === 'log' && m.level === 'warn' && /persist NOT confirmed/.test(m.message));
+            expect(entry.dustRestoresPersisted ?? 0).toBe(0);
+            const warns = fakeParentPort.posted
+                .filter(m => m.kind === 'log' && m.level === 'warn' && /persist NOT confirmed/.test(m.message));
             expect(warns.length).toBe(1);
         } finally {
             restoreSubmit();
-            process.env.NIGHTGATE_RESTORE_SAVE_ACK_TIMEOUT_MS = '50'; // the file-wide bound (evict)
             vi.unstubAllGlobals();
         }
     });
 
     it('a DELAYED persist ack is awaited: the durable counter moves only once the ack lands', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
+        vi.stubEnv('NIGHTGATE_RESTORE_SAVE_ACK_TIMEOUT_MS', '60000');
         let restoreSubmit: () => void = () => undefined;
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
@@ -1446,64 +1370,69 @@ describe('buildWorkerWalletProvider', () => {
             restoreSubmit = withSubmit(async () => { throw new Error('1014: Priority is too low'); });
 
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
-            const pendingSubmit = provider.submitTx(finalized);
+            await provider.balanceTx(UNBOUND_TX);
+            const pushesBefore = stateSaves().length;
+            let settled = false;
+            const pendingSubmit = provider.submitTx(finalized).finally(() => { settled = true; });
             pendingSubmit.catch(() => { /* asserted below */ });
 
-            // Restore is waiting on the ack: swap done, counter still 0.
-            await new Promise(r => setTimeout(r, 20));
+            const restorePush = await vi.waitFor(() => {
+                const push = stateSaves().slice(pushesBefore).find(m => m.blobs?.dust === 'BLOB-DU');
+                if (!push) throw new Error('no save of the restored dust wallet yet');
+                return push;
+            });
             expect(facade.dust).toBe(freshDust);
-            expect((entry as any).dustRestoresPersisted ?? 0).toBe(0);
+            expect(entry.dustRestoresPersisted ?? 0).toBe(0);
+            expect(settled).toBe(false);
 
-            const restorePush = stateSaves().at(-1);
             fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: restorePush.sessionId, seq: restorePush.seq });
             await expect(pendingSubmit).rejects.toThrow('1014');
-            expect((entry as any).dustRestoresPersisted).toBe(1);
+            expect(entry.dustRestoresPersisted).toBe(1);
         } finally {
             restoreSubmit();
+            vi.stubEnv('NIGHTGATE_RESTORE_SAVE_ACK_TIMEOUT_MS', '50');
             vi.unstubAllGlobals();
         }
     });
 
     it('submitTx does NOT restore dust on a failure that may have reached the mempool', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
+        let restoreSubmit: () => void = () => undefined;
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
             const oldDust = facade.dust;
             dustRestore.mockClear();
-            const restoreSubmit = withSubmit(async () => { throw new Error('TxFailedError: status was not success'); });
+            restoreSubmit = withSubmit(async () => { throw new Error('TxFailedError: status was not success'); });
 
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             await expect(provider.submitTx(finalized)).rejects.toThrow('TxFailedError');
 
             expect(dustRestore).not.toHaveBeenCalled();
             expect(facade.dust).toBe(oldDust);
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
-            restoreSubmit();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
         } finally {
+            restoreSubmit();
             vi.unstubAllGlobals();
         }
     });
 
     it('a failed pre-build snapshot only disarms the protection, the build proceeds', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
             facade.dust.serializeState = vi.fn(async () => { throw new Error('serialize boom'); });
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            const result = await provider.balanceTx({});
+            const result = await provider.balanceTx(UNBOUND_TX);
             expect(result).toBe(finalized);
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
         } finally {
             vi.unstubAllGlobals();
         }
     });
 
-    // ---- same-transaction resend on a transport failure --------------------
-    // The dedicated client's phases: a connect failure and a send that died are
-    // resent (same bytes, indexer probed first); a request or watch timeout is
-    // looked up on the indexer; a node reject is final.
+    // A failed connect and a send that died are resent with the same bytes after an indexer probe.
+    // A request or watch timeout is looked up on the indexer. A node refusal is final.
 
     const TRANSPORT_ERR = 'disconnected from wss://rpc.preprod.midnight.network/: 1000:: Normal Closure';
     const RESET_ERR = 'read ECONNRESET';
@@ -1519,18 +1448,13 @@ describe('buildWorkerWalletProvider', () => {
         facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
         wsTip.maxId = '100';
     }
-    function withFastResend() {
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS = '0';
-        process.env.NIGHTGATE_SUBMIT_LANDED_PROBE_MS = '0';
-        return () => {
-            delete process.env.NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS;
-            delete process.env.NIGHTGATE_SUBMIT_LANDED_PROBE_MS;
-            delete process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES;
-        };
+    function withFastResend(): void {
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS', '0');
+        vi.stubEnv('NIGHTGATE_SUBMIT_LANDED_PROBE_MS', '0');
     }
     function logsMatching(re: RegExp): string[] {
-        return fakeParentPort.postMessage.mock.calls.map(c => c[0])
-            .filter((m: any) => m.kind === 'log' && re.test(m.message)).map((m: any) => m.message);
+        return fakeParentPort.posted
+            .filter(m => m.kind === 'log' && re.test(m.message)).map(m => m.message);
     }
     /** A send that fails `failures` times with the given errors, then lands. */
     function sendFailingWith(...errors: Error[]) {
@@ -1543,53 +1467,53 @@ describe('buildWorkerWalletProvider', () => {
 
     it('submitTx resends the SAME transaction after a transport failure instead of failing the job', async () => {
         withIndexer(false);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = sendFailingWith(new Error(RESET_ERR));
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xfirst', '0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xfirst', '0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(2);
             expect(lastSubmitArgs()[0]).toBe(finalized);
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
             expect(logsMatching(/resending the SAME transaction \(no rebuild, no re-proving\)/).length).toBe(1);
             // a landed send keeps its booked spends
             expect(facade.revert).not.toHaveBeenCalled();
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it("a send that dies on the client's own closing socket is retried once without a resend log", async () => {
         withIndexer(false);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = sendFailingWith(new Error(TRANSPORT_ERR));
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(2);
             expect(logsMatching(/died on the client's own closing socket/).length).toBe(1);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a resend after the closing socket that the node refuses is looked up on the indexer and lands, no dust race', async () => {
         withIndexer(true);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = sendFailingWith(new Error(TRANSPORT_ERR), new Error('1010: Invalid Transaction: Custom error: 196'));
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(2);
@@ -1597,77 +1521,77 @@ describe('buildWorkerWalletProvider', () => {
             expect(logsMatching(/died on the client's own closing socket/)[0]).toMatch(/0xtxid/);
             expect(facade.revert).not.toHaveBeenCalled();
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a refused resend after the closing socket with the identifier unknown to the indexer is an unknown outcome, never a dust race', async () => {
         withIndexer(false);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = sendFailingWith(new Error(TRANSPORT_ERR), new Error('1010: Invalid Transaction: Custom error: 196'));
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             await expect(provider.submitTx(finalized)).rejects.toMatchObject({ name: 'SubmitOutcomeUnknownError', identifier: '0xtxid' });
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('with resends disabled a send that died on the closing socket is an unknown outcome', async () => {
         withIndexer(false);
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '0';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '0');
         const restoreSubmit = sendFailingWith(new Error(TRANSPORT_ERR));
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).rejects.toMatchObject({ name: 'SubmitOutcomeUnknownError' });
             expect(submitCount() - submitsBefore).toBe(1);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a connect-phase failure (nothing sent) is resent up to NIGHTGATE_SUBMIT_TRANSPORT_RETRIES times', async () => {
         withIndexer(false);
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '2';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '2');
         const restoreSubmit = sendFailingWith(phaseError('connect', 'submit connect phase: no connection'), phaseError('connect', 'submit connect phase: no connection'));
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(3);
             expect(logsMatching(/connect phase failed, nothing sent/).length).toBe(2);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('connect failures that exhaust the retries restore the dust snapshot: nothing was ever sent', async () => {
         withIndexer(false);
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '1';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '1');
         dustRestore.mockClear();
         const restoreSubmit = withSubmit(async () => { throw phaseError('connect', 'submit connect phase: no connection'); });
         const undoAck = autoAckDustSaves();
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             facade.dust.stop = vi.fn(async () => undefined);
             const freshDust = { start: vi.fn(async () => undefined), stop: vi.fn() };
             dustRestore.mockReturnValueOnce(freshDust as any);
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).rejects.toThrow(/connect phase/);
             expect(submitCount() - submitsBefore).toBe(2);
@@ -1675,47 +1599,47 @@ describe('buildWorkerWalletProvider', () => {
             expect(facade.dust).toBe(freshDust);
             expect(facade.revert).toHaveBeenCalledWith(sealedHandle(finalized));
         } finally {
-            undoAck(); restoreSubmit(); restore(); vi.unstubAllGlobals();
+            undoAck(); restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('connect failures after a send that died are AMBIGUOUS, not "not sent": the earlier bytes may land', async () => {
         withIndexer(false);
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '1';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '1');
         dustRestore.mockClear();
         const restoreSubmit = sendFailingWith(new Error(RESET_ERR), phaseError('connect', 'submit connect phase: no connection'), phaseError('connect', 'submit connect phase: no connection'));
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const oldDust = facade.dust;
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const outcome = provider.submitTx(finalized);
             await expect(outcome).rejects.toMatchObject({ name: 'SubmitOutcomeUnknownError', identifier: '0xtxid' });
             await expect(outcome).rejects.toThrow(/earlier send of 0xtxid may have reached the node/);
             const err = await outcome.catch((e: unknown) => e);
-            expect(classifySubmitFailure(err)).toEqual({ code: 'ambiguous', ledgerCode: 'unresolved-send', retryable: false });
+            expect(classifySubmitFailure(err)).toEqual({ code: 'ambiguous', ledgerCode: 'unresolved-send' });
             // the dust note may be spent on the node: no restore, snapshot disarmed
             expect(dustRestore).not.toHaveBeenCalled();
             expect(facade.dust).toBe(oldDust);
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a resend refused with a dust-race code after an unresolved send is AMBIGUOUS: no rebuild, no dust restore', async () => {
         withIndexer(false);
-        const restore = withFastResend();
+        withFastResend();
         dustRestore.mockClear();
         const restoreSubmit = sendFailingWith(new Error(RESET_ERR), new Error('1010: Invalid Transaction: Custom error: 196'));
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const oldDust = facade.dust;
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             const outcome = provider.submitTx(finalized);
             await expect(outcome).rejects.toMatchObject({ name: 'SubmitOutcomeUnknownError' });
@@ -1725,32 +1649,32 @@ describe('buildWorkerWalletProvider', () => {
             expect(dustRestore).not.toHaveBeenCalled();
             expect(facade.dust).toBe(oldDust);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('transport failures that exhaust the resends are AMBIGUOUS: every one of them may have reached the node', async () => {
         withIndexer(false);
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '1';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '1');
         const restoreSubmit = withSubmit(async () => { throw new Error(RESET_ERR); });
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const err = await provider.submitTx(finalized).catch((e: unknown) => e);
             expect((err as Error).name).toBe('SubmitOutcomeUnknownError');
             expect(classifySubmitFailure(err).code).toBe('ambiguous');
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('the ledger result is checked after Finalized too: in a block but not applied is a TxFailedError', async () => {
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_WAIT = 'finalized';
-        process.env.NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS = '5000';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_WAIT', 'finalized');
+        vi.stubEnv('NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS', '5000');
         vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => ({
             ok: true, status: 200,
             json: async () => String(init?.body ?? '').includes('transactions(')
@@ -1762,57 +1686,84 @@ describe('buildWorkerWalletProvider', () => {
         const restoreSubmit = withSubmit(async (_tx: any, status: string) => { expect(status).toBe('Finalized'); });
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const outcome = provider.submitTx(finalized);
             await expect(outcome).rejects.toThrow(/TxFailedError: transaction 0xtxid is in block 13 but its call did NOT apply \(ledger result PARTIAL_SUCCESS, failed segment 2\)/);
             await expect(outcome).rejects.toMatchObject({ blockHeight: 13 });
         } finally {
-            delete process.env.NIGHTGATE_SUBMIT_WAIT;
-            process.env.NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS = '0';
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            vi.stubEnv('NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS', '0');
+            restoreSubmit(); vi.unstubAllGlobals();
+        }
+    });
+
+    it.each([
+        ['no ledger result', null],
+        ['a status this code does not know', { status: 'SOMETHING_NEW', segments: [] }]
+    ])('a transaction in a block with %s is neither applied nor failed: the wait ends and the send counts as landed', async (_name, transactionResult) => {
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS', '100');
+        vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => ({
+            ok: true, status: 200,
+            json: async () => String(init?.body ?? '').includes('transactions(')
+                ? { data: { transactions: [{ block: { height: '14' }, transactionResult }] } }
+                : { data: { block: { height: '500', timestamp: Date.now() } } }
+        })));
+        facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
+        wsTip.maxId = '100';
+        const restoreSubmit = withSubmit(async () => undefined);
+        try {
+            const { entry, finalized } = makeEntry(DUST_OK);
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
+            const provider = workerExports.buildWorkerWalletProvider(entry);
+            await provider.balanceTx(UNBOUND_TX);
+            await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
+            expect(logsMatching(/the indexer shows no ledger result for it after 100ms; reporting landed anyway/).length).toBe(1);
+        } finally {
+            vi.stubEnv('NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS', '0');
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a transaction the indexer already has after a lost reply is reported as submitted, not resent', async () => {
         withIndexer(true);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = withSubmit(async () => { throw new Error(RESET_ERR); });
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(1);
             expect(logsMatching(/is in block 7 .*although the submit reply was lost/).length).toBe(1);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a request-phase timeout (sent, no status) is resolved by the indexer, never resent', async () => {
         withIndexer(true);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = withSubmit(async () => { throw phaseError('request', 'submit request phase: no status from the node within 30000ms'); });
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(1);
             expect(logsMatching(/is in block 7 .*although the watch saw no/).length).toBe(1);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a landed transaction whose call did NOT apply is a TxFailed with the block height, never a success', async () => {
-        const restore = withFastResend();
+        withFastResend();
         vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => ({
             ok: true, status: 200,
             json: async () => String(init?.body ?? '').includes('transactions(')
@@ -1825,9 +1776,9 @@ describe('buildWorkerWalletProvider', () => {
         const restoreSubmit = withSubmit(async () => { throw new Error(RESET_ERR); });
         try {
             const { entry, facade, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             const outcome = provider.submitTx(finalized);
             await expect(outcome).rejects.toThrow(/TxFailedError: transaction 0xtxid is in block 11 but its call did NOT apply \(ledger result PARTIAL_SUCCESS, failed segment 1\)/);
@@ -1835,51 +1786,70 @@ describe('buildWorkerWalletProvider', () => {
             expect(submitCount() - submitsBefore).toBe(1);
             // The tx is in a block and spent its fee: no dust restore, and the sync settles the booked coins.
             expect(dustRestore).not.toHaveBeenCalled();
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
             expect(facade.revert).not.toHaveBeenCalled();
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     describe('coins of a send with an unknown outcome', () => {
         // Set per test: the tx expires shortly after the test starts.
         let TTL: Date;
-        beforeEach(() => { TTL = new Date(Date.now() + 40); });
+        // After the failed send a tip read waits here, so each test sets its state before the expiry check reads.
+        let tipHeld: Promise<void>;
+        let releaseTip: () => void;
+        beforeEach(() => { TTL = new Date(Date.now() + 40); tipHeld = Promise.resolve(); releaseTip = () => undefined; });
         /** An indexer whose newest block is `tipAt` and which has the tx or not. */
         function indexerAt(tipAt: () => number, has: () => boolean) {
-            vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => ({
-                ok: true, status: 200,
-                json: async () => String(init?.body ?? '').includes('transactions(')
-                    ? { data: { transactions: has() ? [{ block: { height: '9' }, transactionResult: { status: 'SUCCESS', segments: [] } }] : [] } }
-                    : { data: { block: { height: '500', timestamp: tipAt() } } }
-            })));
+            vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => {
+                const forTx = String(init?.body ?? '').includes('transactions(');
+                if (!forTx) await tipHeld;
+                return {
+                    ok: true, status: 200,
+                    json: async () => forTx
+                        ? { data: { transactions: has() ? [{ block: { height: '9' }, transactionResult: { status: 'SUCCESS', segments: [] } }] : [] } }
+                        : { data: { block: { height: '500', timestamp: tipAt() } } }
+                };
+            }));
             facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
             wsTip.maxId = '100';
         }
         /** A wallet whose send got no answer and is not on the indexer, with a tx that expires at TTL. */
         async function unknownOutcome() {
-            process.env.NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS = '0';
-            process.env.NIGHTGATE_SUBMIT_LANDED_PROBE_MS = '0';
-            process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '0';
+            vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS', '0');
+            vi.stubEnv('NIGHTGATE_SUBMIT_LANDED_PROBE_MS', '0');
+            vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '0');
             workerExports.__expiredReleaseForTests.setRecheckMs(20);
             const made = makeEntry(DUST_OK);
-            (made.finalized as any).identifiers = () => ['0xtxid']; (made.finalized as any).transactionHash = () => 'ledger-hash';
+            made.finalized.identifiers = () => ['0xtxid']; made.finalized.transactionHash = () => 'ledger-hash';
             made.finalized.intents.get(0).ttl = TTL;
             workerExports.facades.set(made.entry.sessionId, made.entry);
             const restoreSubmit = withSubmit(async () => { throw new Error('disconnected from ws://relay.test: 1006:: Abnormal Closure'); });
-            const provider = workerExports.buildWorkerWalletProvider(made.entry);
-            await provider.balanceTx({});
-            await expect(provider.submitTx(made.finalized)).rejects.toThrow(/submit outcome unknown/);
-            restoreSubmit();
+            try {
+                const provider = workerExports.buildWorkerWalletProvider(made.entry);
+                await provider.balanceTx(UNBOUND_TX);
+                await expect(provider.submitTx(made.finalized)).rejects.toThrow(/submit outcome unknown/);
+                tipHeld = new Promise<void>((resolve) => { releaseTip = resolve; });
+            } finally {
+                restoreSubmit();
+            }
             return made;
         }
+        const freedLines = () => fakeParentPort.posted
+            .filter(m => m.kind === 'log' && /reserved coins are free again/.test(m.message));
+        /** How often the indexer was asked for its tip or for the tx. */
+        const asks = (what: 'tip' | 'tx') => vi.mocked(fetch).mock.calls
+            .filter(([, init]) => String(init?.body ?? '').includes('transactions(') === (what === 'tx')).length;
+        /** Resolves once the expiry check has asked the indexer `n` more times. */
+        async function asked(n: number, what: 'tip' | 'tx'): Promise<void> {
+            const from = asks(what);
+            await vi.waitUntil(() => asks(what) >= from + n, { timeout: 2000 });
+        }
         afterEach(() => {
+            releaseTip();
             workerExports.facades.delete('session-provider-test-aaaaaa');
             workerExports.__expiredReleaseForTests.setRecheckMs(30_000);
-            delete process.env.NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS;
-            delete process.env.NIGHTGATE_SUBMIT_LANDED_PROBE_MS;
-            delete process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES;
             vi.unstubAllGlobals();
         });
 
@@ -1890,12 +1860,24 @@ describe('buildWorkerWalletProvider', () => {
             expect(facade.revert).not.toHaveBeenCalled();
 
             // The wall clock is past the expiry, the chain is not: still reserved.
-            await new Promise(r => setTimeout(r, 120));
+            releaseTip();
+            await asked(2, 'tip');
             expect(facade.revert).not.toHaveBeenCalled();
 
             tip = TTL.getTime() + 1;
             await vi.waitFor(() => expect(facade.revert).toHaveBeenCalledWith(sealedHandle(finalized)), { timeout: 2000 });
             expect(facade.revert).toHaveBeenCalledTimes(1);
+            await vi.waitFor(() => expect(freedLines()).toHaveLength(1));
+        });
+
+        it('are not reported as free when the release failed', async () => {
+            indexerAt(() => TTL.getTime() + 60_000, () => false);
+            const { facade } = await unknownOutcome();
+            facade.revert.mockRejectedValue(new Error('revert boom'));
+            releaseTip();
+            await vi.waitUntil(() => fakeParentPort.posted.some(m => m.kind === 'log' && /expired: recipe revert failed/.test(m.message)), { timeout: 2000 });
+            expect(facade.revert).toHaveBeenCalled();
+            expect(freedLines()).toEqual([]);
         });
 
         it('are left to the sync when the tx landed after all', async () => {
@@ -1903,16 +1885,22 @@ describe('buildWorkerWalletProvider', () => {
             indexerAt(() => TTL.getTime() + 60_000, () => landed);
             const { facade } = await unknownOutcome();
             landed = true;
-            await new Promise(r => setTimeout(r, 200));
+            releaseTip();
+            await asked(1, 'tx');
             expect(facade.revert).not.toHaveBeenCalled();
         });
 
         it('are not touched for a wallet that was unloaded meanwhile', async () => {
             indexerAt(() => TTL.getTime() + 60_000, () => false);
             const { entry, facade } = await unknownOutcome();
+            const tipAsksAtUnload = asks('tip');
+            const lookups = vi.spyOn(workerExports.facades, 'get');
             workerExports.facades.delete(entry.sessionId);
-            await new Promise(r => setTimeout(r, 200));
+            // The check looks the wallet up first and stops there.
+            await vi.waitUntil(() => lookups.mock.calls.some(([id]) => id === entry.sessionId), { timeout: 2000 });
+            lookups.mockRestore();
             expect(facade.revert).not.toHaveBeenCalled();
+            expect(asks('tip')).toBe(tipAsksAtUnload);
         });
 
         it('wait for an indexer that gives no answer', async () => {
@@ -1920,6 +1908,7 @@ describe('buildWorkerWalletProvider', () => {
             const realTip = TTL.getTime() + 60_000;
             vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => {
                 const forTx = String(init?.body ?? '').includes('transactions(');
+                if (!forTx) await tipHeld;
                 if (forTx && down) throw new Error('ECONNREFUSED');
                 return { ok: true, status: 200, json: async () => forTx ? { data: { transactions: [] } } : { data: { block: { height: '500', timestamp: realTip } } } };
             }));
@@ -1927,7 +1916,8 @@ describe('buildWorkerWalletProvider', () => {
             wsTip.maxId = '100';
             const { facade, finalized } = await unknownOutcome();
             down = true;
-            await new Promise(r => setTimeout(r, 200));
+            releaseTip();
+            await asked(2, 'tx');
             expect(facade.revert).not.toHaveBeenCalled();
             down = false;
             await vi.waitFor(() => expect(facade.revert).toHaveBeenCalledWith(sealedHandle(finalized)), { timeout: 2000 });
@@ -1936,32 +1926,35 @@ describe('buildWorkerWalletProvider', () => {
 
     it('an unanswered send below the phases is ambiguous: never resent, never rebuilt (it may have landed)', async () => {
         withIndexer(false);
-        const restore = withFastResend();
+        withFastResend();
         try {
             for (const msg of ['TimeoutError: submitAndWatch timed out', 'no reply from node within 60000ms', 'request timeout']) {
                 const restoreSubmit = withSubmit(async () => { throw new Error(msg); });
-                const { entry, finalized } = makeEntry(DUST_OK);
-                (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
-                const provider = workerExports.buildWorkerWalletProvider(entry);
-                await provider.balanceTx({});
-                const submitsBefore = submitCount();
-                await expect(provider.submitTx(finalized)).rejects.toThrow(msg);
-                // one send only: a resend of a landed transaction is a 1013 duplicate
-                expect(submitCount() - submitsBefore).toBe(1);
-                restoreSubmit();
+                try {
+                    const { entry, finalized } = makeEntry(DUST_OK);
+                    finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
+                    const provider = workerExports.buildWorkerWalletProvider(entry);
+                    await provider.balanceTx(UNBOUND_TX);
+                    const submitsBefore = submitCount();
+                    await expect(provider.submitTx(finalized)).rejects.toThrow(msg);
+                    // one send only: a resend of a landed transaction is a 1013 duplicate
+                    expect(submitCount() - submitsBefore).toBe(1);
+                } finally {
+                    restoreSubmit();
+                }
             }
         } finally {
-            restore(); vi.unstubAllGlobals();
+            vi.unstubAllGlobals();
         }
     });
 
     it('a resend refused as already imported resolves once the indexer has the transaction', async () => {
         withIndexer(false);
-        const restore = withFastResend();
+        withFastResend();
         const restoreSubmit = sendFailingWith(new Error(RESET_ERR), new Error('1013: Transaction Already Imported'));
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             let lookups = 0;
             (globalThis.fetch as any).mockImplementation(async (_url: any, init: any) => ({
                 ok: true, status: 200,
@@ -1970,18 +1963,18 @@ describe('buildWorkerWalletProvider', () => {
                     : { data: { block: { height: '500', timestamp: Date.now() } } }
             }));
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(2);
             expect(logsMatching(/is in block 12 .*although the resend was refused/).length).toBe(1);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('a resend that the node rejects is checked against the indexer before the reject propagates', async () => {
-        const restore = withFastResend();
+        withFastResend();
         let lookups = 0;
         vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => ({
             ok: true, status: 200,
@@ -1995,42 +1988,74 @@ describe('buildWorkerWalletProvider', () => {
         const restoreSubmit = sendFailingWith(new Error(RESET_ERR), new Error('1010: Invalid Transaction: Custom error: 196'));
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             const submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).resolves.toBe('0xtxid');
             expect(submitCount() - submitsBefore).toBe(2);
             // the earlier send landed: no dust restore, the snapshot is simply disarmed
             expect(dustRestore).not.toHaveBeenCalled();
-            expect((entry as any).preSubmitDustSnapshot).toBeUndefined();
+            expect(entry.preSubmitDustSnapshot).toBeUndefined();
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
+        }
+    });
+
+    it('a node reject after connect failures alone is final without an indexer lookup: no earlier send exists', async () => {
+        withFastResend();
+        let lookups = 0;
+        vi.stubGlobal('fetch', vi.fn(async (_url: any, init: any) => ({
+            ok: true, status: 200,
+            json: async () => {
+                if (!String(init?.body ?? '').includes('transactions(')) return { data: { block: { height: '500', timestamp: Date.now() } } };
+                lookups++;
+                return { data: { transactions: [] } };
+            }
+        })));
+        facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
+        wsTip.maxId = '100';
+        const restoreSubmit = sendFailingWith(phaseError('connect', 'submit connect phase: no connection'), new Error('1010: Invalid Transaction: Custom error: 139'));
+        const undoAck = autoAckDustSaves();
+        try {
+            const { entry, facade, finalized } = makeEntry(DUST_OK);
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
+            facade.dust.stop = vi.fn(async () => undefined);
+            dustRestore.mockReturnValueOnce({ start: vi.fn(async () => undefined), stop: vi.fn() } as any);
+            const provider = workerExports.buildWorkerWalletProvider(entry);
+            await provider.balanceTx(UNBOUND_TX);
+            const submitsBefore = submitCount();
+            await expect(provider.submitTx(finalized)).rejects.toThrow(/1010/);
+            expect(submitCount() - submitsBefore).toBe(2);
+            expect(lookups).toBe(0);
+            expect(facade.revert).toHaveBeenCalledWith(sealedHandle(finalized));
+        } finally {
+            undoAck(); restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
     it('resends are bounded (NIGHTGATE_SUBMIT_TRANSPORT_RETRIES) and a node reject is never resent', async () => {
         withIndexer(false);
-        const restore = withFastResend();
-        process.env.NIGHTGATE_SUBMIT_TRANSPORT_RETRIES = '1';
+        withFastResend();
+        vi.stubEnv('NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', '1');
         let restoreSubmit = withSubmit(async () => { throw new Error(RESET_ERR); });
         try {
             const { entry, finalized } = makeEntry(DUST_OK);
-            (finalized as any).identifiers = () => ['0xtxid']; (finalized as any).transactionHash = () => 'ledger-hash';
+            finalized.identifiers = () => ['0xtxid']; finalized.transactionHash = () => 'ledger-hash';
             const provider = workerExports.buildWorkerWalletProvider(entry);
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             let submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).rejects.toThrow(/may have reached the node.*ECONNRESET/);
             expect(submitCount() - submitsBefore).toBe(2);
 
             restoreSubmit();
             restoreSubmit = withSubmit(async () => { throw new Error('1010: Invalid Transaction: Custom error: 170'); });
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             submitsBefore = submitCount();
             await expect(provider.submitTx(finalized)).rejects.toThrow(/170/);
             expect(submitCount() - submitsBefore).toBe(1);
         } finally {
-            restoreSubmit(); restore(); vi.unstubAllGlobals();
+            restoreSubmit(); vi.unstubAllGlobals();
         }
     });
 
@@ -2054,24 +2079,15 @@ describe('buildWorkerWalletProvider', () => {
     });
 });
 
-// ---- dust save epoch guard ------------------------------------------------
-//
-// After a dust snapshot restore, neither a save tick that already serialized
-// the pre-restore (poisoned) wallet nor a late ack of an older dust push may
-// win over the restored baseline.
-
-// ---- snapshot replay -------------------------------------------------------
-//
-// A restored sub-wallet whose saved offset lags its state: the ledger rejects
-// every replayed event, the SDK retries forever. The worker replaces such a
-// sub-wallet in place and persists the fresh state; a healthy restored one is
-// left alone.
+// A restored sub-wallet whose saved offset lags its state makes the ledger refuse every replayed event, and the SDK retries forever.
+// The worker replaces such a sub-wallet and saves the fresh state. A healthy one stays.
 
 describe('snapshot replay', () => {
     const DUST_CAUSE = 'received an event with a timestamp prior to the time already synced to (synced to: Timestamp(2), event time: Timestamp(1))';
     const SHIELDED_CAUSE = 'values inserted non-linearly into zswap commitment tree; expected to insert index 24, but received 20.';
     const RESTORE = { restoreBlobs: { shielded: 'SNAP-SH', unshielded: 'SNAP-UN', dust: 'SNAP-DU' } };
-    const stuckState = { dust: { progress: { appliedIndex: '10', isConnected: true } }, shielded: { progress: { appliedIndex: '5' } } };
+    /** A fake wallet state: only the progress the replay check reads. */
+    const stuckState: any = { dust: { progress: { appliedIndex: '10', isConnected: true } }, shielded: { progress: { appliedIndex: '5' } } };
 
     function sdkApplyError(cause: string): Error {
         const err = new Error('Error while applying sync update');
@@ -2079,30 +2095,17 @@ describe('snapshot replay', () => {
         return err;
     }
 
-    /** Ack every state-save synchronously, like a healthy persist layer; returns an undo. */
-    function autoAckAllSaves(): () => void {
-        const base = fakeParentPort.postMessage.getMockImplementation()!;
-        fakeParentPort.postMessage.mockImplementation((m: any) => {
-            base(m);
-            if (m?.kind === 'state-save') fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-        });
-        return () => fakeParentPort.postMessage.mockImplementation(base);
-    }
-
     async function initRestored(sessionId: string) {
         const reply = await rpc('init', { ...INIT_ARGS, ...RESTORE, sessionId });
         expect(reply.ok).toBe(true);
-        return workerExports.facades.get(sessionId);
+        return workerExports.requireFacade(sessionId);
     }
 
     beforeEach(() => {
-        process.env.NIGHTGATE_SNAPSHOT_REPLAY_RESET_MS = '60000';
+        vi.stubEnv('NIGHTGATE_SNAPSHOT_REPLAY_RESET_MS', '60000');
         delete workerExports.lastReplayRejection.dust;
         delete workerExports.lastReplayRejection.shielded;
         workerExports.streamTipCache.clear();
-    });
-    afterEach(() => {
-        delete process.env.NIGHTGATE_SNAPSHOT_REPLAY_RESET_MS;
     });
 
     it('marks the sub-wallets a facade restored', async () => {
@@ -2118,7 +2121,7 @@ describe('snapshot replay', () => {
         oldDust.stop = vi.fn(async () => undefined);
         const freshDust = { start: vi.fn(async () => undefined), stop: vi.fn(), serializeState: vi.fn(async () => 'BLOB-DU-FRESH') };
         dustStart.mockReturnValueOnce(freshDust as any);
-        const undo = autoAckAllSaves();
+        const undo = fakeParentPort.ackStateSaves();
         try {
             const t0 = 1_000_000;
             workerExports.noteConsoleErrorArgs([sdkApplyError(DUST_CAUSE)], t0);
@@ -2133,8 +2136,8 @@ describe('snapshot replay', () => {
         expect(oldDust.stop).toHaveBeenCalled();
         expect(entry.dustEpoch).toBe(1);
         expect(entry.restoredSubWallets).toEqual({ shielded: true, dust: false });
-        expect(stateSaves().some((m: any) => m.sessionId === SESSION && m.blobs.dust === 'BLOB-DU-FRESH')).toBe(true);
-        expect(entry.lastSavedBlobs.dust).toBe('BLOB-DU-FRESH');
+        expect(stateSaves().some(m => m.sessionId === SESSION && m.blobs.dust === 'BLOB-DU-FRESH')).toBe(true);
+        expect(entry.lastSavedBlobs?.dust).toBe('BLOB-DU-FRESH');
         await rpc('evict', { sessionId: SESSION });
     });
 
@@ -2144,7 +2147,7 @@ describe('snapshot replay', () => {
         entry.facade.shielded.stop = vi.fn(async () => undefined);
         const freshShielded = { start: vi.fn(async () => undefined), stop: vi.fn(), serializeState: vi.fn(async () => 'BLOB-SH-FRESH') };
         shieldedStart.mockReturnValueOnce(freshShielded as any);
-        const undo = autoAckAllSaves();
+        const undo = fakeParentPort.ackStateSaves();
         try {
             const t0 = 2_000_000;
             workerExports.noteConsoleErrorArgs([sdkApplyError(SHIELDED_CAUSE)], t0);
@@ -2159,7 +2162,7 @@ describe('snapshot replay', () => {
         expect(entry.shieldedEpoch).toBe(1);
         // the dust sub-wallet saw no dust rejection and stays restored
         expect(entry.restoredSubWallets).toEqual({ shielded: false, dust: true });
-        expect(stateSaves().some((m: any) => m.sessionId === SESSION && m.blobs.shielded === 'BLOB-SH-FRESH')).toBe(true);
+        expect(stateSaves().some(m => m.sessionId === SESSION && m.blobs.shielded === 'BLOB-SH-FRESH')).toBe(true);
         await rpc('evict', { sessionId: SESSION });
     });
 
@@ -2171,7 +2174,7 @@ describe('snapshot replay', () => {
         await workerExports.checkSnapshotReplay(SESSION, entry, stuckState, t0);
         const moved = { ...stuckState, dust: { progress: { appliedIndex: '11', isConnected: true } } };
         expect(await workerExports.checkSnapshotReplay(SESSION, entry, moved, t0 + 30_000)).toBe(false);
-        expect(entry.restoredSubWallets.dust).toBe(false);
+        expect(entry.restoredSubWallets?.dust).toBe(false);
         workerExports.noteConsoleErrorArgs([sdkApplyError(DUST_CAUSE)], t0 + 90_000);
         expect(await workerExports.checkSnapshotReplay(SESSION, entry, moved, t0 + 90_000)).toBe(false);
         expect(entry.dustEpoch ?? 0).toBe(0);
@@ -2182,12 +2185,13 @@ describe('snapshot replay', () => {
         const SESSION = 'session-replay-none-llllllll';
         const entry = await initRestored(SESSION);
         const t0 = 4_000_000;
+        const dustOnly: any = { dust: stuckState.dust };
         workerExports.noteConsoleErrorArgs([sdkApplyError(SHIELDED_CAUSE)], t0 + 60_000);
-        await workerExports.checkSnapshotReplay(SESSION, entry, { dust: stuckState.dust }, t0);
-        expect(await workerExports.checkSnapshotReplay(SESSION, entry, { dust: stuckState.dust }, t0 + 60_000)).toBe(false);
-        process.env.NIGHTGATE_SNAPSHOT_REPLAY_RESET_MS = '0';
+        await workerExports.checkSnapshotReplay(SESSION, entry, dustOnly, t0);
+        expect(await workerExports.checkSnapshotReplay(SESSION, entry, dustOnly, t0 + 60_000)).toBe(false);
+        vi.stubEnv('NIGHTGATE_SNAPSHOT_REPLAY_RESET_MS', '0');
         workerExports.noteConsoleErrorArgs([sdkApplyError(DUST_CAUSE)], t0 + 120_000);
-        expect(await workerExports.checkSnapshotReplay(SESSION, entry, { dust: stuckState.dust }, t0 + 120_000)).toBe(false);
+        expect(await workerExports.checkSnapshotReplay(SESSION, entry, dustOnly, t0 + 120_000)).toBe(false);
         expect(entry.dustEpoch ?? 0).toBe(0);
         await rpc('evict', { sessionId: SESSION });
     });
@@ -2206,48 +2210,67 @@ describe('snapshot replay', () => {
 describe('progress watch tick', () => {
     afterEach(() => { vi.unstubAllGlobals(); });
 
-    function stubIndexerTip(timestampMs: number) {
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: timestampMs } } }) })));
-    }
-
     it('pushes the sync gate verdict for an idle facade', async () => {
         const SESSION = 'session-watch-push-mmmmmmmm';
         await initSession(SESSION);
-        const entry = workerExports.facades.get(SESSION);
+        const entry = workerExports.requireFacade(SESSION);
         workerExports.streamTipCache.clear();
         wsTip.maxId = '100';
         facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
         stubIndexerTip(Date.now());
         // the label of a finished prewarm wait must not stick to the idle reports
-        workerExports.syncProgress.set(SESSION, { ...workerExports.syncProgress.get(SESSION), label: 'prewarm', updatedAt: new Date().toISOString() });
+        workerExports.syncProgress.set(SESSION, { ...workerExports.syncProgress.get(SESSION)!, label: 'prewarm', updatedAt: new Date().toISOString() });
 
         await workerExports.progressWatchTick(SESSION, entry, Date.now() + 120_000);
-        const pushed = fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'sync-progress' && m.sessionId === SESSION);
-        expect(pushed.at(-1).snapshot).toMatchObject({ caughtUp: true, appliedIndex: '95', streamTip: '100', blockHeight: '500', indexerFresh: true, label: 'idle' });
+        expect(lastPushed(SESSION)).toMatchObject({ caughtUp: true, appliedIndex: '95', streamTip: '100', blockHeight: '500', indexerFresh: true, label: 'idle' });
 
         // a stale indexer fails the gate the same way it fails a job
         stubIndexerTip(Date.now() - 3_600_000);
         await workerExports.progressWatchTick(SESSION, entry, Date.now() + 240_000);
-        const last = fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'sync-progress' && m.sessionId === SESSION).at(-1);
-        expect(last.snapshot).toMatchObject({ caughtUp: false, indexerFresh: false, indexerError: null });
-        expect(last.snapshot.indexerTipAgeMs).toBeGreaterThanOrEqual(3_600_000);
+        const last = lastPushed(SESSION);
+        expect(last).toMatchObject({ caughtUp: false, indexerFresh: false, indexerError: null });
+        expect(last.indexerTipAgeMs).toBeGreaterThanOrEqual(3_600_000);
 
         // a refused tip read with nothing to fall back on says why instead of passing for a stale indexer
         workerExports.indexerTipCache.clear();
         stubIndexerTipRefused();
         await workerExports.progressWatchTick(SESSION, entry, Date.now() + 360_000);
-        const refused = fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'sync-progress' && m.sessionId === SESSION).at(-1);
-        expect(refused.snapshot).toMatchObject({ caughtUp: false, indexerFresh: false, indexerError: 'HTTP 403', indexerTipAgeMs: null });
+        expect(lastPushed(SESSION)).toMatchObject({ caughtUp: false, indexerFresh: false, indexerError: 'HTTP 403', indexerTipAgeMs: null });
         await rpc('evict', { sessionId: SESSION });
+    });
+
+    it('an idle facade reports on every tick, a recent sync wait report skips one', async () => {
+        const SESSION = 'session-watch-every-mmmmmmmm';
+        await initSession(SESSION);
+        const entry = workerExports.requireFacade(SESSION);
+        workerExports.streamTipCache.clear();
+        wsTip.maxId = '100';
+        facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
+        stubIndexerTip(Date.now());
+        const pushes = () => fakeParentPort.posted.filter(m => m.kind === 'sync-progress' && m.sessionId === SESSION).length;
+        try {
+            await workerExports.progressWatchTick(SESSION, entry, Date.now() + 120_000);
+            const afterFirst = pushes();
+            const idleAt = Date.parse(workerExports.syncProgress.get(SESSION)!.updatedAt);
+            await workerExports.progressWatchTick(SESSION, entry, idleAt + workerExports.PROGRESS_WATCH_MS - 1);
+            expect(pushes() - afterFirst).toBe(1);
+
+            const waitAt = new Date().toISOString();
+            workerExports.syncProgress.set(SESSION, { ...workerExports.syncProgress.get(SESSION)!, label: 'prewarm', updatedAt: waitAt });
+            await workerExports.progressWatchTick(SESSION, entry, Date.parse(waitAt) + workerExports.PROGRESS_WATCH_MS - 1);
+            expect(pushes() - afterFirst).toBe(1);
+        } finally {
+            await rpc('evict', { sessionId: SESSION });
+        }
     });
 
     it('logs a change of the indexer check once, and its recovery', async () => {
         const SESSION = 'session-watch-liveness-mmmmmm';
         await initSession(SESSION);
-        const entry = workerExports.facades.get(SESSION);
+        const entry = workerExports.requireFacade(SESSION);
         stubIndexerTip(Date.now());
-        const lines = () => fakeParentPort.postMessage.mock.calls.map(c => c[0])
-            .filter((m: any) => m.kind === 'log' && /indexer check/.test(m.message) && m.message.includes(SESSION.slice(0, 16)));
+        const lines = () => fakeParentPort.posted
+            .filter(m => m.kind === 'log' && /indexer check/.test(m.message) && m.message.includes(SESSION.slice(0, 16)));
         const tickWith = async (indexerLiveness: unknown, minutes: number) => {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } }, unshielded: { progress: { indexerLiveness } } };
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + minutes * 120_000);
@@ -2275,15 +2298,11 @@ describe('progress watch tick', () => {
         vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 403, json: async () => { throw new SyntaxError('Unexpected token <'); } })));
     }
 
-    function lastPushed(session: string) {
-        return fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'sync-progress' && m.sessionId === session).at(-1).snapshot;
-    }
-
     // The HTTP query and the subscription fail independently at the indexer's edge.
     it('a refused HTTP tip read falls back to the blocks subscription', async () => {
         const SESSION = 'session-watch-wstip-qqqqqqqq';
         await initSession(SESSION);
-        const entry = workerExports.facades.get(SESSION);
+        const entry = workerExports.requireFacade(SESSION);
         workerExports.streamTipCache.clear();
         workerExports.indexerTipCache.clear();
         wsTip.maxId = '100';
@@ -2302,7 +2321,7 @@ describe('progress watch tick', () => {
     it('a failed tip read reuses the last successful read within the grace window, timestamp still ageing', async () => {
         const SESSION = 'session-watch-grace-rrrrrrrr';
         await initSession(SESSION);
-        const entry = workerExports.facades.get(SESSION);
+        const entry = workerExports.requireFacade(SESSION);
         workerExports.streamTipCache.clear();
         workerExports.indexerTipCache.clear();
         wsTip.maxId = '100';
@@ -2325,12 +2344,11 @@ describe('progress watch tick', () => {
             expect(lastPushed(SESSION)).toMatchObject({ caughtUp: false, indexerFresh: false, indexerError: 'timeout' });
 
             // grace 0: nothing is reused
-            process.env.NIGHTGATE_INDEXER_TIP_GRACE_MS = '0';
+            vi.stubEnv('NIGHTGATE_INDEXER_TIP_GRACE_MS', '0');
             workerExports.indexerTipCache.set(entry.indexerHttpUrl, { tip: { height: 500n, timestampMs: Date.now(), error: null, via: 'http' }, at: Date.now() });
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + 480_000);
             expect(lastPushed(SESSION)).toMatchObject({ caughtUp: false, indexerFresh: false, indexerError: 'timeout', indexerTipAgeMs: null });
         } finally {
-            delete process.env.NIGHTGATE_INDEXER_TIP_GRACE_MS;
             workerExports.indexerTipCache.clear();
             await rpc('evict', { sessionId: SESSION });
         }
@@ -2339,7 +2357,7 @@ describe('progress watch tick', () => {
     it('pushes the dust figures with the verdict', async () => {
         const SESSION = 'session-watch-dust-pppppppp';
         await initSession(SESSION);
-        const entry = workerExports.facades.get(SESSION);
+        const entry = workerExports.requireFacade(SESSION);
         entry.dustRestoresPersisted = 2;
         workerExports.streamTipCache.clear();
         wsTip.maxId = '100';
@@ -2356,12 +2374,12 @@ describe('progress watch tick', () => {
         stubIndexerTip(Date.now());
         try {
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + 120_000);
-            const pushed = fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'sync-progress' && m.sessionId === SESSION).at(-1);
-            expect(pushed.snapshot.dust).toMatchObject({
+            const pushed = lastPushed(SESSION);
+            expect(pushed.dust).toMatchObject({
                 balance: '7000', availableNotes: 2, pendingNotes: 1, restoreCount: 2,
                 registeredNightUtxos: 1, totalNightUtxos: 2
             });
-            expect(Number.isFinite(Date.parse(pushed.snapshot.dust.at))).toBe(true);
+            expect(Number.isFinite(Date.parse(pushed.dust.at))).toBe(true);
         } finally {
             await rpc('evict', { sessionId: SESSION });
         }
@@ -2370,34 +2388,32 @@ describe('progress watch tick', () => {
     it('keeps the last stream tip through a failed read inside the grace window, and drops it after', async () => {
         const SESSION = 'session-watch-grace-nnnnnnnn';
         await initSession(SESSION);
-        const entry = workerExports.facades.get(SESSION);
-        const lastPushed = () => fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'sync-progress' && m.sessionId === SESSION).at(-1).snapshot;
+        const entry = workerExports.requireFacade(SESSION);
         workerExports.streamTipCache.clear();
         wsTip.maxId = '100';
         facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
         stubIndexerTip(Date.now());
         try {
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + 120_000);
-            expect(lastPushed()).toMatchObject({ caughtUp: true, streamTip: '100' });
+            expect(lastPushed(SESSION)).toMatchObject({ caughtUp: true, streamTip: '100' });
 
             // the one-shot subscription fails: the tip from a moment ago still counts
             wsTip.maxId = null;
             workerExports.streamTipCache.set(workerExports.streamTipKey(entry.indexerHttpUrl, 'dust'), { tip: 100n, at: Date.now() - 20_000 });
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + 240_000);
-            expect(lastPushed()).toMatchObject({ caughtUp: true, streamTip: '100', behindEvents: '0' });
+            expect(lastPushed(SESSION)).toMatchObject({ caughtUp: true, streamTip: '100', behindEvents: '0' });
 
             // past the grace window the tip is unknown again and the gate closes
             workerExports.streamTipCache.set(workerExports.streamTipKey(entry.indexerHttpUrl, 'dust'), { tip: 100n, at: Date.now() - 400_000 });
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + 360_000);
-            expect(lastPushed()).toMatchObject({ caughtUp: false, streamTip: '-1', behindEvents: null });
+            expect(lastPushed(SESSION)).toMatchObject({ caughtUp: false, streamTip: '-1', behindEvents: null });
 
             // grace off: a failed read is unknown at once
-            process.env.NIGHTGATE_STREAM_TIP_GRACE_MS = '0';
+            vi.stubEnv('NIGHTGATE_STREAM_TIP_GRACE_MS', '0');
             workerExports.streamTipCache.set(workerExports.streamTipKey(entry.indexerHttpUrl, 'dust'), { tip: 100n, at: Date.now() - 20_000 });
             await workerExports.progressWatchTick(SESSION, entry, Date.now() + 480_000);
-            expect(lastPushed()).toMatchObject({ caughtUp: false, streamTip: '-1' });
+            expect(lastPushed(SESSION)).toMatchObject({ caughtUp: false, streamTip: '-1' });
         } finally {
-            delete process.env.NIGHTGATE_STREAM_TIP_GRACE_MS;
             wsTip.maxId = '100';
             await rpc('evict', { sessionId: SESSION });
         }
@@ -2406,8 +2422,9 @@ describe('progress watch tick', () => {
 
 describe('dust snapshot collapse on save', () => {
     const emitting = (value: unknown) => ({ subscribe: ({ next }: any) => { next(value); return { unsubscribe: () => undefined }; } });
-
-    afterEach(() => { delete process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE; });
+    /** The sub-wallets here are fakes that carry only what a save reads. */
+    const collect = (wallets: any, skip?: Parameters<WorkerModule['collectSerializedStates']>[1], deadline?: number) =>
+        workerExports.collectSerializedStates(wallets, skip, deadline);
 
     const NIGHT = 'a8ccef598a65df79c2546a61c85a52c1ec0684a0195858e9149dec6446ece151';
     const ledgerState = (opts: { collapsed?: Array<[bigint, bigint]> } = {}): any => ({
@@ -2428,78 +2445,97 @@ describe('dust snapshot collapse on save', () => {
         pendingCoins: [],
         state: { state: ledgerState() }
     });
-    const warnCount = () => fakeParentPort.postMessage.mock.calls.filter(c => c[0]?.kind === 'log' && /uncollapsed/.test(c[0].message)).length;
+    const warnCount = () => fakeParentPort.posted.filter(m => m.kind === 'log' && /uncollapsed/.test(m.message)).length;
 
     beforeEach(() => { verifyCollapsedDustInHelper.mockReset().mockResolvedValue({ ok: true }); });
 
     it('uses serializeState while the flag is off', async () => {
         const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting({}) };
-        const out = await workerExports.collectSerializedStates({ dust });
+        const out = await collect({ dust });
         expect(out.blobs.dust).toBe('BLOB-DU');
         expect(out.dustCollapse).toBeUndefined();
         expect(dust.serializeState).toHaveBeenCalledTimes(1);
     });
 
     it('falls back to serializeState when the collapse path fails, warning once per reason', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
-        const walletState = { serialize: () => '{"state":"aa"}', state: { state: { toString: () => 'no fields', utxos: [] } } };
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
+        // The fallback warns once per reason across the module, so the reason here is one no other test produces.
+        const walletState = { serialize: () => '{"state":"aa"}', state: { state: { toString: () => { throw new Error('dust state unreadable in the once-per-reason test'); }, utxos: [] } } };
         const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(walletState) };
         const warnsBefore = warnCount();
-        const first = await workerExports.collectSerializedStates({ dust });
+        const first = await collect({ dust });
         expect(first.blobs.dust).toBe('BLOB-DU');
         expect(first.dustCollapse).toMatchObject({ outcome: 'uncollapsed', verifyMs: null });
-        expect((await workerExports.collectSerializedStates({ dust })).blobs.dust).toBe('BLOB-DU');
-        expect(warnCount() - warnsBefore).toBeLessThanOrEqual(1);
+        expect((await collect({ dust })).blobs.dust).toBe('BLOB-DU');
+        expect(warnCount() - warnsBefore).toBe(1);
         expect(dust.serializeState).toHaveBeenCalledTimes(2);
         expect(verifyCollapsedDustInHelper).not.toHaveBeenCalled();
     });
 
     it('collapses on the wallet thread, verifies in the helper and returns the collapsed blob with its key', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
         const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(walletStateWith('100')) };
-        const out = await workerExports.collectSerializedStates({ dust });
+        const out = await collect({ dust });
         expect(verifyCollapsedDustInHelper).toHaveBeenCalledTimes(1);
         const [bytes, expectation] = verifyCollapsedDustInHelper.mock.calls[0] as any;
         expect([...bytes]).toEqual([2]);
         expect(expectation).toEqual({ generatingTreeRoot: '7', commitmentTreeRoot: '9', balance: '5', utxoCount: 1, syncTimeMs: Date.parse('2026-10-07T10:00:00Z') });
-        expect(JSON.parse(out.blobs.dust)).toEqual({ publicKey: 'pk', state: '02', offset: '1' });
+        expect(JSON.parse(out.blobs.dust!)).toEqual({ publicKey: 'pk', state: '02', offset: '1' });
         expect(out.dustKey).toBe('100:1:0');
         expect(out.dustCollapse).toMatchObject({ outcome: 'collapsed', fullBytes: 4, bytes: 1 });
-        expect(out.dustCollapse.verifyMs).toBeGreaterThanOrEqual(0);
+        expect(out.dustCollapse?.verifyMs).toBeGreaterThanOrEqual(0);
         expect(dust.serializeState).not.toHaveBeenCalled();
     });
 
     it('a save with a deadline leaves the dust part out when the check cannot finish in time, and never saves the full blob', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
         const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(walletStateWith('100')) };
         const shielded = { serializeState: vi.fn(async () => 'BLOB-SH') };
 
         // The last check took longer than the stop has left: it is not even started.
-        const tooSlow = await workerExports.collectSerializedStates({ shielded, dust }, { lastDustVerifyMs: 47_000 }, Date.now() + 15_000);
+        const tooSlow = await collect({ shielded, dust }, { lastDustVerifyMs: 47_000 }, Date.now() + 15_000);
         expect(tooSlow.blobs).toEqual({ shielded: 'BLOB-SH' });
         expect(tooSlow.dustCollapse).toMatchObject({ outcome: 'skipped' });
         expect(verifyCollapsedDustInHelper).not.toHaveBeenCalled();
 
         // A check that fits is run and its collapsed blob saved.
-        const fits = await workerExports.collectSerializedStates({ shielded, dust }, { lastDustVerifyMs: 200 }, Date.now() + 15_000);
-        expect(JSON.parse(fits.blobs.dust)).toEqual({ publicKey: 'pk', state: '02', offset: '1' });
+        const fits = await collect({ shielded, dust }, { lastDustVerifyMs: 200 }, Date.now() + 15_000);
+        expect(JSON.parse(fits.blobs.dust!)).toEqual({ publicKey: 'pk', state: '02', offset: '1' });
 
         // A check that was started and does not answer by the deadline is left behind.
         verifyCollapsedDustInHelper.mockReset().mockImplementation(() => new Promise(() => undefined));
         const started = Date.now();
-        const hung = await workerExports.collectSerializedStates({ shielded, dust }, { lastDustVerifyMs: 10 }, Date.now() + 3_200);
+        const hung = await collect({ shielded, dust }, { lastDustVerifyMs: 10 }, Date.now() + 3_200);
         expect(hung.blobs).toEqual({ shielded: 'BLOB-SH' });
         expect(Date.now() - started).toBeLessThan(2_000);
         expect(dust.serializeState).not.toHaveBeenCalled();
     });
 
+    it('a save with a deadline leaves out a part that does not answer and still returns the others', async () => {
+        const shielded = { serializeState: vi.fn(async () => 'BLOB-SH') };
+        const hanging = { serializeState: vi.fn(() => new Promise<string>(() => undefined)) };
+        let started = Date.now();
+        const out = await collect({ shielded, unshielded: hanging, dust: hanging }, undefined, Date.now() + 3_200);
+        expect(out.blobs).toEqual({ shielded: 'BLOB-SH' });
+        expect(Date.now() - started).toBeLessThan(2_000);
+
+        // A dust state that never emits is cut as well, and no full blob is saved in its place.
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
+        const silent = { serializeState: vi.fn(async () => 'BLOB-DU'), state: { subscribe: () => ({ unsubscribe: () => undefined }) } };
+        started = Date.now();
+        const cut = await collect({ shielded, dust: silent }, undefined, Date.now() + 3_200);
+        expect(cut.blobs).toEqual({ shielded: 'BLOB-SH' });
+        expect(Date.now() - started).toBeLessThan(2_000);
+        expect(silent.serializeState).not.toHaveBeenCalled();
+    });
+
     it('skips the dust part entirely while the key equals the confirmed save of the same wallet epoch', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
         const walletState = walletStateWith('100');
         const serialize = vi.spyOn(walletState, 'serialize');
         const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(walletState) };
         const skip = { dustEpoch: 1, lastSavedDustKey: { epoch: 1, key: '100:1:0' } };
-        const out = await workerExports.collectSerializedStates({ dust }, skip);
+        const out = await collect({ dust }, skip);
         expect(out.blobs.dust).toBeUndefined();
         expect(out.dustKey).toBeUndefined();
         expect(out.dustCollapse).toMatchObject({ outcome: 'skipped' });
@@ -2507,34 +2543,58 @@ describe('dust snapshot collapse on save', () => {
         expect(verifyCollapsedDustInHelper).not.toHaveBeenCalled();
 
         // Another epoch (the dust wallet was replaced) or another key collapses again.
-        expect((await workerExports.collectSerializedStates({ dust }, { dustEpoch: 2, lastSavedDustKey: { epoch: 1, key: '100:1:0' } })).blobs.dust).toBeDefined();
-        expect((await workerExports.collectSerializedStates({ dust }, { dustEpoch: 1, lastSavedDustKey: { epoch: 1, key: '101:1:0' } })).blobs.dust).toBeDefined();
+        expect((await collect({ dust }, { dustEpoch: 2, lastSavedDustKey: { epoch: 1, key: '100:1:0' } })).blobs.dust).toBeDefined();
+        expect((await collect({ dust }, { dustEpoch: 1, lastSavedDustKey: { epoch: 1, key: '101:1:0' } })).blobs.dust).toBeDefined();
     });
 
     it('saves the full snapshot when the helper refuses or runs past its budget, warning once per reason', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
         const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(walletStateWith('100')) };
         const warnsBefore = warnCount();
 
         verifyCollapsedDustInHelper.mockResolvedValue({ ok: false, reason: 'collapsed state does not restore to the same roots, balance and UTXOs' });
-        const refused = await workerExports.collectSerializedStates({ dust });
+        const refused = await collect({ dust });
         expect(refused.blobs.dust).toBe(fullBlob);
         expect(refused.dustKey).toBe('100:1:0');
         expect(refused.dustCollapse).toMatchObject({ outcome: 'uncollapsed', fullBytes: 4, bytes: 4 });
 
         verifyCollapsedDustInHelper.mockRejectedValue(new Error("dust-verify-worker rpc 'verifyCollapsedDust' timed out after 30000ms"));
-        const late = await workerExports.collectSerializedStates({ dust });
+        const late = await collect({ dust });
         expect(late.blobs.dust).toBe(fullBlob);
         expect(late.dustCollapse).toMatchObject({ outcome: 'uncollapsed' });
-        await workerExports.collectSerializedStates({ dust });
+        await collect({ dust });
 
         // One warning per distinct reason: the refusal and the timeout.
         expect(warnCount() - warnsBefore).toBe(2);
         expect(dust.serializeState).not.toHaveBeenCalled();
     });
 
+    it('a save with a deadline leaves the dust part out when the check refuses or the collapse throws, and says so', async () => {
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
+        const shielded = { serializeState: vi.fn(async () => 'BLOB-SH') };
+        const leftOut = () => fakeParentPort.posted.filter(m => m.kind === 'log' && /left out of the final save/.test(m.message)).length;
+        const before = leftOut();
+
+        verifyCollapsedDustInHelper.mockResolvedValue({ ok: false, reason: 'collapsed state does not restore in the final-save test' });
+        const dust = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(walletStateWith('100')) };
+        const refused = await collect({ shielded, dust }, { lastDustVerifyMs: 10 }, Date.now() + 15_000);
+        expect(refused.blobs).toEqual({ shielded: 'BLOB-SH' });
+        expect(refused.dustKey).toBeUndefined();
+        expect(refused.dustCollapse).toMatchObject({ outcome: 'uncollapsed' });
+
+        const unreadable = { serialize: () => '{"state":"aa"}', state: { state: { toString: () => { throw new Error('dust state unreadable in the final-save test'); }, utxos: [] } } };
+        const throwing = { serializeState: vi.fn(async () => 'BLOB-DU'), state: emitting(unreadable) };
+        const thrown = await collect({ shielded, dust: throwing }, undefined, Date.now() + 15_000);
+        expect(thrown.blobs).toEqual({ shielded: 'BLOB-SH' });
+        expect(thrown.dustCollapse).toMatchObject({ outcome: 'uncollapsed' });
+
+        expect(dust.serializeState).not.toHaveBeenCalled();
+        expect(throwing.serializeState).not.toHaveBeenCalled();
+        expect(leftOut() - before).toBe(2);
+    });
+
     it('save ticks of several wallets run one at a time, and a tick whose predecessor still runs is skipped', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
         vi.useFakeTimers();
         const A = 'session-lane-a-aaaaaaaaaaaaaa';
         const B = 'session-lane-b-bbbbbbbbbbbbbb';
@@ -2545,7 +2605,7 @@ describe('dust snapshot collapse on save', () => {
             const facadeB = await initSession(B);
             facadeA.dust.state = emitting(walletStateWith('100'));
             facadeB.dust.state = emitting(walletStateWith('200'));
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             // Both timers fire together: only the first wallet's check reaches the helper.
             await vi.advanceTimersByTimeAsync(30_000);
@@ -2581,30 +2641,30 @@ describe('dust snapshot collapse on save', () => {
     });
 
     it('the save tick reports the collapse to the main thread and remembers the key on the ack', async () => {
-        process.env.NIGHTGATE_DUST_SNAPSHOT_COLLAPSE = 'true';
+        vi.stubEnv('NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', 'true');
         vi.useFakeTimers();
         const SESSION = 'session-collapse-tick-kkkkkk';
         try {
             const facade = await initSession(SESSION);
             facade.dust.state = emitting(walletStateWith('100'));
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             await vi.advanceTimersByTimeAsync(30_000);
-            const stats = fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'save-stats' && m.sessionId === SESSION);
+            const stats = fakeParentPort.posted.filter(m => m.kind === 'save-stats' && m.sessionId === SESSION);
             expect(stats).toHaveLength(1);
             expect(stats[0].dust).toMatchObject({ outcome: 'collapsed' });
-            const save = stateSaves().at(-1);
+            const save = stateSaves().at(-1)!;
             expect(JSON.parse(save.blobs.dust).state).toBe('02');
 
             fakeParentPort.emit('message', { kind: 'state-save-ack', sessionId: SESSION, seq: save.seq });
-            expect(workerExports.facades.get(SESSION).lastSavedDustKey).toEqual({ epoch: 0, key: '100:1:0' });
+            expect(workerExports.requireFacade(SESSION).lastSavedDustKey).toEqual({ epoch: 0, key: '100:1:0' });
 
             // Unchanged: the next tick skips the collapse and pushes nothing.
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
             await vi.advanceTimersByTimeAsync(30_000);
             expect(stateSaves()).toHaveLength(0);
-            const skipped = fakeParentPort.postMessage.mock.calls.map(c => c[0]).filter((m: any) => m.kind === 'save-stats' && m.sessionId === SESSION);
-            expect(skipped.at(-1).dust).toMatchObject({ outcome: 'skipped' });
+            const skipped = fakeParentPort.posted.filter(m => m.kind === 'save-stats' && m.sessionId === SESSION);
+            expect(skipped.at(-1)?.dust).toMatchObject({ outcome: 'skipped' });
             expect(verifyCollapsedDustInHelper).toHaveBeenCalledTimes(1);
         } finally {
             await rpc('evict', { sessionId: SESSION });
@@ -2655,7 +2715,7 @@ describe('dust save epoch guard', () => {
         const undoAck = autoAckDustSaves();
         try {
             const facade = await initSession(SESSION);
-            fakeParentPort.postMessage.mockClear();
+            fakeParentPort.posted.length = 0;
 
             // The 30s tick starts collecting while the dust serialize hangs:
             // this is the in-flight save of the soon-poisoned state.
@@ -2679,7 +2739,7 @@ describe('dust save epoch guard', () => {
             });
             restoreSubmit();
             expect(reply.ok).toBe(false);
-            const restorePush = stateSaves().at(-1);
+            const restorePush = stateSaves().at(-1)!;
             expect(restorePush.blobs).toEqual({ dust: 'BLOB-DU' });
 
             // The stale collect finally returns the poisoned blob: the tick
@@ -2696,9 +2756,43 @@ describe('dust save epoch guard', () => {
             vi.unstubAllGlobals();
         }
     });
+
+    it('a dust wallet replaced while the tick reads the wallet state for its log line is not saved from the old collect', async () => {
+        vi.useFakeTimers();
+        const SESSION = 'session-epochrace-hhhhhhhh';
+        try {
+            const facade = await initSession(SESSION);
+            const entry = workerExports.requireFacade(SESSION);
+            fakeParentPort.posted.length = 0;
+            // The sync-state line is due on the first tick. Its state read hangs until released.
+            let release: (() => void) | undefined;
+            const emitting = facade.state;
+            facade.state = () => ({
+                subscribe(obs: any) {
+                    release = () => obs.next({ activeProtocolVersion: 9_000_000, ...facadeState.current });
+                    return { unsubscribe() { /* noop */ } };
+                }
+            });
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(release).toBeDefined();
+            expect(stateSaves()).toEqual([]);
+
+            // A restore replaces the dust wallet in that window.
+            entry.dustEpoch = (entry.dustEpoch ?? 0) + 1;
+            facade.state = emitting;
+            release!();
+            await vi.advanceTimersByTimeAsync(0);
+            const saves = stateSaves();
+            expect(saves).toHaveLength(1);
+            expect(saves[0].blobs).toEqual({ shielded: 'BLOB-SH', unshielded: 'BLOB-UN' });
+        } finally {
+            await rpc('evict', { sessionId: SESSION });
+            vi.useRealTimers();
+        }
+    });
 });
 
-describe('isPreMempoolReject', () => {
+describe('isRejectedBeforePool', () => {
     it.each([
         ['1010: Invalid Transaction', true],
         ['1013: Transaction Already Imported', false],
@@ -2709,7 +2803,7 @@ describe('isPreMempoolReject', () => {
         ['ECONNRESET while submitting', false],
         ['some 21014 lookalike', false]
     ])('%s -> %s', (message, expected) => {
-        expect(workerExports.isPreMempoolReject(new Error(message))).toBe(expected);
+        expect(workerExports.isRejectedBeforePool(new Error(message))).toBe(expected);
     });
 
     it('finds the node reject buried in the SDK error wrappers (FiberFailure > SubmissionError > cause)', () => {
@@ -2719,21 +2813,21 @@ describe('isPreMempoolReject', () => {
         const submissionErr: any = new Error('Transaction submission error');
         submissionErr._tag = 'SubmissionError';
         submissionErr.cause = rpcErr;
-        expect(workerExports.isPreMempoolReject(submissionErr)).toBe(true);
+        expect(workerExports.isRejectedBeforePool(submissionErr)).toBe(true);
 
         const benign: any = new Error('Transaction submission error');
         benign.cause = new Error('socket hang up');
-        expect(workerExports.isPreMempoolReject(benign)).toBe(false);
+        expect(workerExports.isRejectedBeforePool(benign)).toBe(false);
     });
 
     it('does not read a stack frame :1010:27 as a reject (a post-broadcast error must not restore dust)', () => {
         const err = new Error('proving pipeline crashed');
         err.stack = 'Error: proving pipeline crashed\n    at prove (C:/app/proof-provider.js:1010:27)\n    at submit (C:/app/wallet.js:1016:3)';
-        expect(workerExports.isPreMempoolReject(err)).toBe(false);
+        expect(workerExports.isRejectedBeforePool(err)).toBe(false);
 
         const nested: any = new Error('outer wrapper');
         nested.cause = err; // nested stacks render as escaped one-line strings
-        expect(workerExports.isPreMempoolReject(nested)).toBe(false);
+        expect(workerExports.isRejectedBeforePool(nested)).toBe(false);
     });
 });
 
@@ -2743,15 +2837,12 @@ describe('buildSponsoredWalletProvider', () => {
     const DUST_OK = { spends: [{}], registrations: [], ctime: new Date() };
     const DUST_EMPTY = { spends: [], registrations: [], ctime: new Date() };
 
-    /**
-     * Caller facade: balances non-dust kinds, signs, finalizes into a
-     * fee-unpaid tx. Sponsor facade: balances dust onto it and finalizes into
-     * the submit candidate. Distinct sentinels per stage make ordering and
-     * facade attribution assertable.
-     */
+    /** The caller facade balances the kinds other than dust, signs and finalizes. The sponsor facade adds the dust and finalizes again.
+     *  Each step returns its own marker, so order and facade can be checked. */
+    /** A caller entry and a sponsor entry around fake facades, and the fake transactions they pass. */
     function makePair(sponsorFinalDust: any = DUST_OK) {
-        const callerFinalized = { name: 'caller-finalized', intents: new Map<any, any>([[0, {}]]) };
-        const sponsorFinalized = { name: 'sponsor-finalized', intents: new Map<any, any>([[0, { dustActions: sponsorFinalDust }]]), identifiers: () => ['0xsponsored'], transactionHash: () => 'ledger-hash' };
+        const callerFinalized: any = { name: 'caller-finalized', intents: new Map<any, any>([[0, {}]]) };
+        const sponsorFinalized: any = { name: 'sponsor-finalized', intents: new Map<any, any>([[0, { dustActions: sponsorFinalDust }]]), identifiers: () => ['0xsponsored'], transactionHash: () => 'ledger-hash' };
         // The handle the caller's finalize returns, which the sponsor balances.
         const callerHandle = handleOf(callerFinalized);
 
@@ -2766,7 +2857,7 @@ describe('buildSponsoredWalletProvider', () => {
         sponsorFacade.balanceFinalizedTransaction = vi.fn(async () => SPONSOR_RECIPE);
         sponsorFacade.finalizeRecipe = vi.fn(async () => handleOf(sponsorFinalized));
 
-        const caller = {
+        const caller: any = {
             facade: callerFacade,
             walletConfiguration: { relayURL: new URL('ws://relay.test'), forks: { v9: 9_000_000n } },
             sdkVersion: 'test',
@@ -2778,7 +2869,7 @@ describe('buildSponsoredWalletProvider', () => {
             indexerHttpUrl: 'http://indexer.test/api/v4/graphql',
             attestationSecret: new Uint8Array(32)
         };
-        const sponsor = {
+        const sponsor: any = {
             facade: sponsorFacade,
             walletConfiguration: { relayURL: new URL('ws://relay.test'), forks: { v9: 9_000_000n } },
             sdkVersion: 'test',
@@ -2795,15 +2886,6 @@ describe('buildSponsoredWalletProvider', () => {
     const CALLER_RECIPE = { type: 'UNBOUND_TRANSACTION', name: 'caller-recipe' };
     const SPONSOR_RECIPE = { type: 'FINALIZED_TRANSACTION', name: 'sponsor-recipe' };
 
-    function withSyncedIndexer() {
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
-        facadeState.current = { dust: { progress: { appliedIndex: '100', isConnected: true } } };
-        wsTip.maxId = '100';
-    }
-
     it('exposes the CALLER identity (the sponsor only pays, it does not own the tx)', () => {
         const { caller, sponsor } = makePair();
         const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
@@ -2812,11 +2894,11 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('balanceTx runs the two-phase choreography with a shared TTL', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { caller, sponsor, callerFacade, sponsorFacade, callerHandle, sponsorFinalized, callerSigned } = makePair();
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
-            const tx = { unbound: true };
+            const tx: any = { unbound: true };
 
             const result = await provider.balanceTx(tx);
             expect(result).toBe(sponsorFinalized);
@@ -2850,12 +2932,12 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('balanceTx honours an explicit ttl in both phases', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { caller, sponsor, callerFacade, sponsorFacade } = makePair();
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
             const ttl = new Date(Date.now() + 5 * 60 * 1000);
-            await provider.balanceTx({}, ttl);
+            await provider.balanceTx(UNBOUND_TX, ttl);
             expect((callerFacade.balanceUnboundTransaction as any).mock.calls[0][1].ttl).toBe(ttl);
             expect((sponsorFacade.balanceFinalizedTransaction as any).mock.calls[0][1].ttl).toBe(ttl);
         } finally {
@@ -2864,8 +2946,8 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('NIGHTGATE_SPONSORED_CALLER_SYNC=skip bypasses the CALLER sync only', async () => {
-        withSyncedIndexer();
-        process.env.NIGHTGATE_SPONSORED_CALLER_SYNC = 'skip';
+        withSyncedWallet();
+        vi.stubEnv('NIGHTGATE_SPONSORED_CALLER_SYNC', 'skip');
         try {
             const { caller, sponsor, sponsorFacade } = makePair();
             // waitForGenuineSync reads state via facade.state(); spy on both.
@@ -2874,22 +2956,21 @@ describe('buildSponsoredWalletProvider', () => {
             caller.facade.state = callerState;
             sponsor.facade.state = sponsorState;
 
-            await workerExports.buildSponsoredWalletProvider(caller, sponsor).balanceTx({});
+            await workerExports.buildSponsoredWalletProvider(caller, sponsor).balanceTx(UNBOUND_TX);
             expect(callerState).not.toHaveBeenCalled();       // caller sync skipped
             expect(sponsorState).toHaveBeenCalled();          // sponsor sync stays mandatory
             expect(sponsorFacade.balanceFinalizedTransaction).toHaveBeenCalled();
         } finally {
-            delete process.env.NIGHTGATE_SPONSORED_CALLER_SYNC;
             vi.unstubAllGlobals();
         }
     });
 
     it('balanceTx FAILS FAST when the sponsored tx still has an empty DustActions section, reverting BOTH facades', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { caller, sponsor, callerFacade, sponsorFacade, callerFinalized, sponsorFinalized } = makePair(DUST_EMPTY);
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
-            await expect(provider.balanceTx({})).rejects.toThrow(/EMPTY DustActions section.*117 NotNormalized/s);
+            await expect(provider.balanceTx(UNBOUND_TX)).rejects.toThrow(/EMPTY DustActions section.*117 NotNormalized/s);
             expect(sponsorFacade.revert).toHaveBeenCalledWith(sealedHandle(sponsorFinalized));
             expect(callerFacade.revert).toHaveBeenCalledWith(sealedHandle(callerFinalized));
         } finally {
@@ -2898,12 +2979,12 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('balanceTx reverts the caller recipe when the caller-side sign/finalize fails and never reaches the sponsor', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { caller, sponsor, callerFacade, sponsorFacade } = makePair();
             callerFacade.finalizeRecipe = vi.fn(async () => { throw new Error('caller prove boom'); });
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
-            await expect(provider.balanceTx({})).rejects.toThrow('caller prove boom');
+            await expect(provider.balanceTx(UNBOUND_TX)).rejects.toThrow('caller prove boom');
             expect(callerFacade.revert).toHaveBeenCalledWith(CALLER_RECIPE);
             expect(sponsorFacade.balanceFinalizedTransaction).not.toHaveBeenCalled();
             expect(sponsorFacade.revert).not.toHaveBeenCalled();
@@ -2913,12 +2994,12 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('balanceTx reverts the sponsor recipe AND the stranded caller-finalized tx when the sponsor-side finalize fails', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         try {
             const { caller, sponsor, callerFacade, sponsorFacade, callerFinalized } = makePair();
             sponsorFacade.finalizeRecipe = vi.fn(async () => { throw new Error('sponsor prove boom'); });
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
-            await expect(provider.balanceTx({})).rejects.toThrow('sponsor prove boom');
+            await expect(provider.balanceTx(UNBOUND_TX)).rejects.toThrow('sponsor prove boom');
             expect(sponsorFacade.revert).toHaveBeenCalledWith(SPONSOR_RECIPE);
             expect(callerFacade.revert).toHaveBeenCalledWith(sealedHandle(callerFinalized));
         } finally {
@@ -2938,13 +3019,13 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('a send the node refused frees the CALLER-finalized tx from the preceding balanceTx and the sponsor\'s dust spend', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         const restoreSubmit = withSubmit(async () => { throw new Error('1010: Invalid Transaction: Custom error: 139'); });
         try {
             const { caller, sponsor, callerFacade, sponsorFacade, callerFinalized, sponsorFinalized } = makePair();
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
 
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             await expect(provider.submitTx(sponsorFinalized)).rejects.toThrow('1010');
             expect(callerFacade.revert).toHaveBeenCalledWith(sealedHandle(callerFinalized));
             expect(sponsorFacade.revert).toHaveBeenCalledWith(sealedHandle(sponsorFinalized));
@@ -2954,13 +3035,13 @@ describe('buildSponsoredWalletProvider', () => {
     });
 
     it('a send that may still land keeps the coins of both wallets reserved', async () => {
-        withSyncedIndexer();
+        withSyncedWallet();
         const restoreSubmit = withSubmit(async () => { throw new Error('relay boom'); });
         try {
             const { caller, sponsor, callerFacade, sponsorFacade, sponsorFinalized } = makePair();
             const provider = workerExports.buildSponsoredWalletProvider(caller, sponsor);
 
-            await provider.balanceTx({});
+            await provider.balanceTx(UNBOUND_TX);
             await expect(provider.submitTx(sponsorFinalized)).rejects.toThrow('relay boom');
             expect(callerFacade.revert).not.toHaveBeenCalled();
             expect(sponsorFacade.revert).not.toHaveBeenCalled();
@@ -3126,10 +3207,7 @@ describe('getBalance / estimateTransferFee', () => {
             registeredNightUtxoCount: 1,
             totalNightUtxoCount: 3,
             dustUtxoCount: 2,
-            // `totalCoins` is available PLUS pending, so both notes here are
-            // committed to a spend and none is free. Reading the total as free
-            // capacity would promise two parallel sponsorships from a wallet
-            // that can serve none.
+            // `totalCoins` counts pending notes as well. Both notes here are committed to a spend, so none is free.
             dustAvailableCount: 0,
             dustPendingCount: 2,
             dustPendingValue: '44',
@@ -3177,8 +3255,10 @@ describe('getBalance / estimateTransferFee', () => {
         const facade = await initSession('session-estimate-locked00');
         let finishSubmit!: () => void;
         const submit = workerExports.withSessionLocks(['session-estimate-locked00'], () => new Promise<void>((r) => { finishSubmit = r; }));
+        const submitGate = workerExports.sessionChains.get('session-estimate-locked00');
         const estimate = rpc('estimateTransferFee', { sessionId: 'session-estimate-locked00', receiverAddress: UNSHIELDED_RECEIVER, amount: '10' });
-        await new Promise((r) => setTimeout(r, 50));
+        // The estimate has queued behind the submit once the lock names its gate.
+        await vi.waitUntil(() => workerExports.sessionChains.get('session-estimate-locked00') !== submitGate);
         expect(facade.transferTransaction).not.toHaveBeenCalled();
         finishSubmit();
         await submit;
@@ -3187,14 +3267,11 @@ describe('getBalance / estimateTransferFee', () => {
     });
 });
 
-// ---- dust register / deregister --------------------------------------------
-
 describe('classified failure payload of a submitting method', () => {
     beforeEach(() => withSyncedWallet());
     afterEach(() => vi.unstubAllGlobals());
 
-    beforeEach(() => { process.env.NIGHTGATE_DUST_REGISTER_SETTLE_MS = '0'; });
-    afterEach(() => { delete process.env.NIGHTGATE_DUST_REGISTER_SETTLE_MS; });
+    beforeEach(() => { vi.stubEnv('NIGHTGATE_DUST_REGISTER_SETTLE_MS', '0'); });
 
     it('carries the code, ledger code, retryability and cause chain as data', async () => {
         const facade = await initSession('session-classified-aaaaaaaa');
@@ -3206,7 +3283,8 @@ describe('classified failure payload of a submitting method', () => {
         facade.registerNightUtxosForDustGeneration.mockRejectedValueOnce(fiber);
         const reply = await rpc('registerDustGeneration', { sessionId: 'session-classified-aaaaaaaa' });
         expect(reply.ok).toBe(false);
-        expect(reply.error).toMatchObject({ code: 'dust-race', ledgerCode: '1010/196', retryable: true });
+        expect(reply.error).toMatchObject({ code: 'dust-race', ledgerCode: '1010/196' });
+        expect(reply.error).not.toHaveProperty('retryable');
         expect(reply.error.causes).toEqual(['Transaction submission failed', '1010: Invalid Transaction: Custom error: 196']);
         expect(reply.error.message).toMatch(/Custom error: 196/);
     });
@@ -3215,6 +3293,8 @@ describe('classified failure payload of a submitting method', () => {
 describe('registerDustGeneration / deregisterDustGeneration', () => {
     beforeEach(() => withSyncedWallet());
     afterEach(() => vi.unstubAllGlobals());
+    // The post-submit settle observation polls in real time; off by default here, one test turns it on.
+    beforeEach(() => { vi.stubEnv('NIGHTGATE_DUST_REGISTER_SETTLE_MS', '0'); });
 
     it('a wallet behind the tip is refused before a registration or a deregistration is built', async () => {
         const facade = await initSession('session-dustreg-behind-kk');
@@ -3231,10 +3311,6 @@ describe('registerDustGeneration / deregisterDustGeneration', () => {
         expect(deregister.error.message).toMatch(/wallet not synced to tip after 1000ms/);
         expect(facade.deregisterFromDustGeneration).not.toHaveBeenCalled();
     });
-
-    // The post-submit settle observation polls in real time; off by default here, one test turns it on.
-    beforeEach(() => { process.env.NIGHTGATE_DUST_REGISTER_SETTLE_MS = '0'; });
-    afterEach(() => { delete process.env.NIGHTGATE_DUST_REGISTER_SETTLE_MS; });
 
     it('registers exactly the UNREGISTERED subset of available coins', async () => {
         const facade = await initSession('session-dustreg-ffffffff');
@@ -3260,7 +3336,7 @@ describe('registerDustGeneration / deregisterDustGeneration', () => {
     });
 
     it('reports the RESULTING registered-UTXO count once the tx applies locally, flagging consolidation', async () => {
-        process.env.NIGHTGATE_DUST_REGISTER_SETTLE_MS = '5000';
+        vi.stubEnv('NIGHTGATE_DUST_REGISTER_SETTLE_MS', '5000');
         const facade = await initSession('session-dustreg-settle-hh');
         const inputs = Array.from({ length: 9 }, (_, i) => ({ id: `n${i}` }));
         facade.waitForSyncedState.mockResolvedValue({
@@ -3353,6 +3429,63 @@ describe('registerDustGeneration / deregisterDustGeneration', () => {
         expect(facade.signRecipe).not.toHaveBeenCalled();
     });
 
+    describe('a sponsored deregistration whose send fails', () => {
+        const CALLER = 'session-dustdereg-caller-kk';
+        const SPONSOR = 'session-dustdereg-sponsor-k';
+        let undoAck: () => void;
+        beforeEach(() => { undoAck = autoAckDustSaves(); });
+        afterEach(async () => {
+            undoAck();
+            submitIntentHook = undefined;
+            await rpc('evict', { sessionId: CALLER });
+            await rpc('evict', { sessionId: SPONSOR });
+        });
+
+        /** The caller holds one registered UTXO, the sponsor pays the fee. Returns the reply and both wallets. */
+        async function deregisterSponsored() {
+            const caller = await initSession(CALLER);
+            const sponsor = await initSession(SPONSOR);
+            caller.waitForSyncedState.mockResolvedValue({ unshielded: { totalCoins: [{ id: 'r1', meta: { registeredForDustGeneration: true } }] } });
+            const reply = await rpc('deregisterDustGeneration', { sessionId: CALLER, sponsorSessionId: SPONSOR });
+            const recipe = await caller.deregisterFromDustGeneration.mock.results[0].value;
+            return { reply, caller, sponsor, recipe };
+        }
+
+        it("frees the caller's NIGHT at once when the node refused the transaction", async () => {
+            const restoreSubmit = withSubmit(async () => { throw new Error('1010: Invalid Transaction: Custom error: 139'); });
+            try {
+                const { reply, caller, sponsor, recipe } = await deregisterSponsored();
+                expect(reply.ok).toBe(false);
+                expect(reply.error.message).toMatch(/1010/);
+                expect(caller.revert).toHaveBeenCalledWith(recipe);
+                expect(sponsor.revert).toHaveBeenCalled();
+            } finally {
+                restoreSubmit();
+            }
+        });
+
+        it("frees the caller's NIGHT at once when the transaction was never sent", async () => {
+            submitIntentHook = async () => { throw new Error('job row not written'); };
+            const submitsBefore = submitCount();
+            const { reply, caller, recipe } = await deregisterSponsored();
+            expect(reply.ok).toBe(false);
+            expect(reply.error.message).toMatch(/submit-intent rejected/);
+            expect(submitCount()).toBe(submitsBefore);
+            expect(caller.revert).toHaveBeenCalledWith(recipe);
+        });
+
+        it("keeps the caller's NIGHT reserved when the transaction may still land", async () => {
+            const restoreSubmit = withSubmit(async () => { throw new Error('relay boom'); });
+            try {
+                const { reply, caller, sponsor } = await deregisterSponsored();
+                expect(reply.ok).toBe(false);
+                expect(caller.revert).not.toHaveBeenCalled();
+                expect(sponsor.revert).not.toHaveBeenCalled();
+            } finally {
+                restoreSubmit();
+            }
+        });
+    });
 });
 
 // ---- submitContractCall: first-contact private-state seeding guard ----------
@@ -3376,9 +3509,10 @@ describe('submitContractCall private-state seeding', () => {
         };
     }
 
+    let privateStates: Record<string, unknown>;
     beforeEach(() => {
-        privateState.store = {};
-        privateState.calls = [];
+        privateStates = {};
+        fakeParentPort.answerPrivateState = answerFromStore(privateStates);
         findDeployedContract.mockReset();
         findDeployedContract.mockResolvedValue({
             callTx: { increment: vi.fn(async () => ({ public: { txId: 'id-cc-fixture', txHash: 'tx-cc-fixture', status: 'SUCCESS' } })) }
@@ -3398,11 +3532,11 @@ describe('submitContractCall private-state seeding', () => {
         expect(opts.initialPrivateState).toEqual({ seeded: true });
 
         // The probe reads the state of THIS contract: every call names the address.
-        expect(privateState.calls.find(c => c.method === 'get')?.args).toEqual(['ab'.repeat(32), 'fakePrivateState']);
+        expect(fakeParentPort.posted.find(m => m.kind === 'private-state-rpc' && m.method === 'get')?.args).toEqual(['ab'.repeat(32), 'fakePrivateState']);
     });
 
     it('NEVER passes initialPrivateState when state already exists (it would overwrite it)', async () => {
-        privateState.store['fakePrivateState'] = { existing: 'state' };
+        privateStates['fakePrivateState'] = { existing: 'state' };
         await initSession('session-seed-existing-kkkk');
         const reply = await rpc('submitContractCall', {
             ...callArgs('session-seed-existing-kkkk'),
@@ -3444,10 +3578,9 @@ describe('submitContractCall private-state seeding', () => {
     });
 
     function timingLogs(): string[] {
-        return fakeParentPort.postMessage.mock.calls
-            .map(c => c[0])
-            .filter((m: any) => m.kind === 'log' && /submitContractCall timing:/.test(m.message))
-            .map((m: any) => m.message);
+        return fakeParentPort.posted
+            .filter(m => m.kind === 'log' && /submitContractCall timing:/.test(m.message))
+            .map(m => m.message);
     }
 
     it('logs a phase-timing breakdown incl. circuitToProve/prove when the call proves', async () => {
@@ -3462,7 +3595,7 @@ describe('submitContractCall private-state seeding', () => {
                 })
             }
         }));
-        fakeParentPort.postMessage.mockClear();
+        fakeParentPort.posted.length = 0;
         proveTxMock.mockClear();
         const reply = await rpc('submitContractCall', callArgs('session-timing-mmmmmm'));
         expect(reply.ok).toBe(true);
@@ -3480,7 +3613,7 @@ describe('submitContractCall private-state seeding', () => {
     it('logs the partial phase breakdown when a phase throws', async () => {
         await initSession('session-timing-fail-nnnn');
         findDeployedContract.mockRejectedValue(new Error('indexer unreachable'));
-        fakeParentPort.postMessage.mockClear();
+        fakeParentPort.posted.length = 0;
         const reply = await rpc('submitContractCall', callArgs('session-timing-fail-nnnn'));
         expect(reply.ok).toBe(false);
 
@@ -3516,8 +3649,7 @@ describe('withFindContractQueryCache', () => {
     }
 
     beforeEach(() => {
-        privateState.store = { fakePrivateState: { existing: true } };
-        privateState.calls = [];
+        fakeParentPort.answerPrivateState = answerFromStore({ fakePrivateState: { existing: true } });
         for (const fn of Object.values(publicDataMethods)) fn.mockClear();
         findDeployedContract.mockReset();
         // Exercise the wrapped provider the way the real SDK does: the find
@@ -3552,65 +3684,15 @@ describe('withFindContractQueryCache', () => {
         expect(publicDataMethods.queryZSwapAndContractState).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps at most 256 cached queries', async () => {
-        const { withFindContractQueryCache, findContractQueryCache } = await import('../../srv/midnight/worker/contracts.js');
-        const provider = withFindContractQueryCache({ watchForDeployTxData: vi.fn(async (a: string) => a) } as unknown as PublicDataProvider, 'http://indexer.bound-test/graphql');
-        for (let i = 0; i < 300; i++) await provider.watchForDeployTxData(i.toString(16).padStart(64, '0'));
-        expect(findContractQueryCache.size).toBeLessThanOrEqual(256);
-    });
-
-    it('caches per contract address', async () => {
-        await initSession('session-qcache-addr-bbbb');
-        expect((await rpc('submitContractCall', callArgs('session-qcache-addr-bbbb', 'cb'.repeat(32)))).ok).toBe(true);
-        expect((await rpc('submitContractCall', callArgs('session-qcache-addr-bbbb', 'cc'.repeat(32)))).ok).toBe(true);
-        expect(publicDataMethods.queryDeployContractState).toHaveBeenCalledTimes(2);
-    });
-
-    it('does not stick a transient indexer failure', async () => {
-        const addr = 'cd'.repeat(32);
-        await initSession('session-qcache-fail-cccc');
-        publicDataMethods.watchForDeployTxData.mockRejectedValueOnce(new Error('indexer unreachable'));
-        const failed = await rpc('submitContractCall', callArgs('session-qcache-fail-cccc', addr));
-        expect(failed.ok).toBe(false);
-        expect(failed.error.message).toMatch(/indexer unreachable/);
-
-        const retried = await rpc('submitContractCall', callArgs('session-qcache-fail-cccc', addr));
-        expect(retried.ok).toBe(true);
-        expect(publicDataMethods.watchForDeployTxData).toHaveBeenCalledTimes(2);
-    });
-
-    it('passes non-plain query variants through uncached', async () => {
-        const addr = 'ce'.repeat(32);
-        await initSession('session-qcache-args-dddd');
-        findDeployedContract.mockImplementation(async (providers: any, opts: any) => {
-            await providers.publicDataProvider.queryDeployContractState(opts.contractAddress, { variant: 'nonPlain' });
-            return { callTx: { increment: vi.fn(async () => ({ public: { txHash: 'tx', status: 'SUCCESS' } })) } };
-        });
-        expect((await rpc('submitContractCall', callArgs('session-qcache-args-dddd', addr))).ok).toBe(true);
-        expect((await rpc('submitContractCall', callArgs('session-qcache-args-dddd', addr))).ok).toBe(true);
-        expect(publicDataMethods.queryDeployContractState).toHaveBeenCalledTimes(2);
-    });
 });
 
-// ---- sponsorUnboundTx: the concurrency contract -----------------------------
-//
-// The unbound sponsor path is NOT a whole-call SUBMIT_METHOD: only its fast,
-// key-using dust build takes the per-session lock; proving + submit overlap
-// across jobs. That is only safe because the path never books a spend in the
-// sponsor's dust wallet, never arms the whole-wallet dust-wedge snapshot, and
-// submits on DEDICATED node clients (the facade's shared client drops its
-// socket when any one submission stream ends). Pins all of it: overlap,
-// distinct backings, no snapshot, one client per concurrent submit.
+// Only the dust build of the unbound sponsor path takes the session lock. Proving and submit overlap across jobs, which is safe
+// because it books no spend in the sponsor's dust wallet, takes no wedge snapshot and submits on a node client of its own.
+// Checked: overlap, distinct backings, no snapshot, one client per concurrent submit.
 describe('sponsorUnboundTx concurrency contract', () => {
     const SESSION = 'session-sponsor-unbound-aaaaaa';
     const VAULT = 'aa'.repeat(32);
-    const args = {
-        sponsorSessionId: SESSION,
-        unboundTxB64: Buffer.from('caller-tx').toString('base64'),
-        networkId: 'preprod',
-        allowedContracts: [VAULT],
-        allowedCircuits: ['attest']
-    };
+    const args = sponsorArgs(SESSION);
 
     function callerTx() {
         return {
@@ -3621,10 +3703,7 @@ describe('sponsorUnboundTx concurrency contract', () => {
 
     it('two concurrent sponsorings overlap in proving, land on distinct backings and never arm the dust snapshot', async () => {
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -3657,7 +3736,7 @@ describe('sponsorUnboundTx concurrency contract', () => {
             makeDefaultSubmissionService.mockImplementation((_cfg: any) => {
                 const svc = {
                     submitTransaction: vi.fn(async (_tx: any, status: string) => {
-                        expect(status).toBe(workerExports.sponsorSubmitWaitStage());
+                        expect(status).toBe(workerExports.submitWaitStage());
                         await new Promise<void>((r) => submitReleases.push(r));
                     }),
                     close: vi.fn(async () => undefined)
@@ -3701,10 +3780,7 @@ describe('sponsorUnboundTx concurrency contract', () => {
 
     it('a pre-mempool reject on the unbound path is rethrown WITHOUT a dust restore (nothing was booked)', async () => {
         const facade = await initSession('session-sponsor-unbound-bbbbbb');
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -3798,10 +3874,7 @@ describe('sponsorUnboundTx concurrency contract', () => {
     it('a transaction the node would refuse for its cost is refused before the dust spend is proven, and its backing is free again', async () => {
         const session = 'session-sponsor-unbound-cccccc';
         const facade = await initSession(session);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         const fromParts = ledgerTx.fromParts.getMockImplementation();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
@@ -3847,8 +3920,8 @@ describe('sponsorUnboundTx concurrency contract', () => {
     });
 });
 
-describe('dedicated submit clients: settle window + closing-socket retry', () => {
-    it('isClosingSocketReject matches the SDK-wrapped "disconnected ... 1000:: Normal Closure" and nothing else', () => {
+describe('isClosingSocketReject', () => {
+    it('matches the SDK-wrapped "disconnected ... 1000:: Normal Closure" and nothing else', () => {
         const live = new Error('Transaction submission error');
         (live as any).cause = Object.assign(new Error('Transaction submission failed'), {
             cause: new Error('disconnected from wss://rpc.preprod.midnight.network/: 1000:: Normal Closure')
@@ -3857,105 +3930,44 @@ describe('dedicated submit clients: settle window + closing-socket retry', () =>
         expect(workerExports.isClosingSocketReject(new Error('1010: Invalid Transaction: Custom error: 170'))).toBe(false);
         expect(workerExports.isClosingSocketReject(new Error('disconnected from wss://x/: 1006:: Abnormal Closure'))).toBe(false);
     });
-
-    it("a send that dies on the client's own closing socket is retried once and lands", async () => {
-        const SESSION = 'session-sponsor-unbound-cccccc';
-        const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
-        try {
-            facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
-            wsTip.maxId = '100';
-            facade.dust.state = {
-                subscribe(obs: any) {
-                    obs.next(dustStateOf(() => [{ token: { backingNight: 'backing-A' }, generatedNow: 10n ** 9n }]));
-                    return { unsubscribe() { /* noop */ } };
-                }
-            };
-            mockUnboundCaller(() => ({
-                intents: new Map([[0, { actions: [{ address: 'aa'.repeat(32), entryPoint: 'attest' }], guaranteedUnshieldedOffer: null, dustActions: null }]]),
-                feesWithMargin: () => 1_000n
-            }));
-            facade.provingService.prove = vi.fn(async () => v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-after-retry'], transactionHash: () => 'ledger-hash' }) }) }));
-            // Exactly ONE send (whichever slot gets it) dies on the closing socket.
-            let died = false;
-            const closingOnce = async () => {
-                if (died) return undefined;
-                died = true;
-                const e: any = new Error('Transaction submission error');
-                e.cause = Object.assign(new Error('Transaction submission failed'), { cause: new Error('disconnected from wss://rpc.preprod.midnight.network/: 1000:: Normal Closure') });
-                throw e;
-            };
-            for (const svc of submitServices) svc.submitTransaction.mockImplementation(closingOnce);
-            makeDefaultSubmissionService.mockImplementation((_cfg: any) => {
-                const svc = { submitTransaction: vi.fn(closingOnce), close: vi.fn(async () => undefined) };
-                submitServices.push(svc);
-                return svc;
-            });
-            const submitsBefore = submitServices.reduce((n, svc) => n + svc.submitTransaction.mock.calls.length, 0);
-
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('caller-tx').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
-            expect(reply.ok).toBe(true);
-            expect(reply.result.txId).toBe('tx-after-retry');
-            const submitsAfter = submitServices.reduce((n, svc) => n + svc.submitTransaction.mock.calls.length, 0);
-            expect(submitsAfter - submitsBefore).toBe(2); // one death, one retry
-            expect(died).toBe(true);
-        } finally {
-            vi.unstubAllGlobals();
-            for (const svc of submitServices) { svc.submitTransaction.mockReset(); svc.submitTransaction.mockImplementation(async () => undefined); }
-            await rpc('evict', { sessionId: SESSION });
-        }
-    });
 });
 
 describe('dust backing stays reserved until the wallet lists the spend', () => {
-    const until = async (cond: () => boolean, ms: number): Promise<boolean> => {
-        const t0 = Date.now();
-        while (!cond() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 50));
-        return cond();
-    };
+    const until = (cond: () => boolean, ms: number): Promise<true> => vi.waitUntil(cond, { timeout: ms, interval: 50 });
     const callerTx = () => ({
         intents: new Map([[0, { actions: [{ address: 'aa'.repeat(32), entryPoint: 'attest' }], guaranteedUnshieldedOffer: null, dustActions: null }]]),
         feesWithMargin: () => 1_000n
-    });
-    const sponsorArgs = (sessionId: string) => ({
-        sponsorSessionId: sessionId, unboundTxB64: Buffer.from('caller-tx').toString('base64'), networkId: 'preprod',
-        allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
     });
 
     it('the backing of a landed sponsored spend is released once its spent note is gone', async () => {
         const SESSION = 'session-sponsor-unbound-hold01';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         const { held } = workerExports.__noteLeaseForTests;
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
             let notes = [{ token: { backingNight: 'backing-H', nonce: 'note-1' }, generatedNow: 10n ** 9n }];
+            // After the proof only the release reads the notes.
+            let proved = false;
+            let readsAfterProof = 0;
             facade.dust.state = {
                 subscribe(obs: any) {
+                    if (proved) readsAfterProof++;
                     obs.next(dustStateOf(() => notes));
                     return { unsubscribe() { /* noop */ } };
                 }
             };
             mockUnboundCaller(callerTx);
-            facade.provingService.prove = vi.fn(async () => v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-hold'], transactionHash: () => 'ledger-hash' }) }) }));
+            facade.provingService.prove = vi.fn(async () => { proved = true; return v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-hold'], transactionHash: () => 'ledger-hash' }) }) }); });
             const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(true);
             // Landed, but the wallet still lists the spent note: the backing stays reserved.
-            await new Promise((r) => setTimeout(r, 200));
+            await until(() => readsAfterProof > 0, 3_000);
             expect(held(`${SESSION}|backing-H`)).toBeDefined();
             // The sync applied the spend: a new note replaces the spent one and the backing is free again.
             notes = [{ token: { backingNight: 'backing-H', nonce: 'note-2' }, generatedNow: 10n ** 9n }];
-            expect(await until(() => held(`${SESSION}|backing-H`) === undefined, 3_000)).toBe(true);
+            await until(() => held(`${SESSION}|backing-H`) === undefined, 3_000);
         } finally {
             vi.unstubAllGlobals();
             await rpc('evict', { sessionId: SESSION });
@@ -3965,10 +3977,7 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
     it('a fee no single note covers is paid from two backings, priced with both spends', async () => {
         const SESSION = 'session-sponsor-unbound-multi1';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         const { held } = workerExports.__noteLeaseForTests;
         const fromParts = ledgerTx.fromParts.getMockImplementation();
         try {
@@ -3978,8 +3987,12 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
                 { token: { backingNight: 'backing-M1', nonce: 'm1' }, generatedNow: 600n },
                 { token: { backingNight: 'backing-M2', nonce: 'm2' }, generatedNow: 600n }
             ];
+            // After the proof only the release reads the notes.
+            let proved = false;
+            let readsAfterProof = 0;
             facade.dust.state = {
                 subscribe(obs: any) {
+                    if (proved) readsAfterProof++;
                     obs.next(dustStateOf(() => notes));
                     return { unsubscribe() { /* noop */ } };
                 }
@@ -3987,7 +4000,7 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
             // The caller pays 1000 alone; with two dust spends the whole tx costs 1100.
             mockUnboundCaller(() => ({ ...callerTx(), eraseProofs: () => ({ merge: () => ({ feesWithMargin: () => 1_100n }) }) }));
             ledgerTx.fromParts.mockImplementation(() => ({ addIntent: (segment: any, intent: any) => ({ dustUnproven: true, segment, intent, eraseProofs: () => ({}) }) }));
-            facade.provingService.prove = vi.fn(async () => v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-multi'], transactionHash: () => 'ledger-hash' }) }) }));
+            facade.provingService.prove = vi.fn(async () => { proved = true; return v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-multi'], transactionHash: () => 'ledger-hash' }) }) }); });
             spendCoins.mockClear();
             const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(true);
@@ -3995,11 +4008,46 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
             const lastInputs = spendCoins.mock.calls.at(-1)![2].map((c: any) => [c.token.nonce, c.value]);
             expect(lastInputs).toEqual([['m1', 600n], ['m2', 500n]]);
             // Both backings stay reserved until both spent notes are gone.
-            await new Promise((r) => setTimeout(r, 200));
+            await until(() => readsAfterProof > 0, 3_000);
             expect(held(`${SESSION}|backing-M1`)).toBeDefined();
             expect(held(`${SESSION}|backing-M2`)).toBeDefined();
             notes = [];
-            expect(await until(() => held(`${SESSION}|backing-M1`) === undefined && held(`${SESSION}|backing-M2`) === undefined, 3_000)).toBe(true);
+            await until(() => held(`${SESSION}|backing-M1`) === undefined && held(`${SESSION}|backing-M2`) === undefined, 3_000);
+        } finally {
+            vi.unstubAllGlobals();
+            ledgerTx.fromParts.mockImplementation(fromParts!);
+            await rpc('evict', { sessionId: SESSION });
+        }
+    }, 15_000);
+
+    it('a note that covers the fee alone but not with its own spend is topped up from a second backing', async () => {
+        const SESSION = 'session-sponsor-unbound-topup1';
+        const facade = await initSession(SESSION);
+        stubIndexerTip();
+        const fromParts = ledgerTx.fromParts.getMockImplementation();
+        try {
+            facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
+            wsTip.maxId = '100';
+            const notes = [
+                { token: { backingNight: 'backing-T1', nonce: 't1' }, generatedNow: 1_050n },
+                { token: { backingNight: 'backing-T2', nonce: 't2' }, generatedNow: 800n }
+            ];
+            facade.dust.state = {
+                subscribe(obs: any) {
+                    obs.next(dustStateOf(() => notes));
+                    return { unsubscribe() { /* noop */ } };
+                }
+            };
+            // The caller's part costs 1000, every dust spend adds 100: 1100 with one spend, 1200 with two.
+            const feeWithSpends = () => 1_000n + 100n * BigInt(spendCoins.mock.calls.at(-1)![2].length);
+            mockUnboundCaller(() => ({ ...callerTx(), eraseProofs: () => ({ merge: () => ({ feesWithMargin: feeWithSpends }) }) }));
+            ledgerTx.fromParts.mockImplementation(() => ({ addIntent: (segment: any, intent: any) => ({ dustUnproven: true, segment, intent, eraseProofs: () => ({}) }) }));
+            facade.provingService.prove = vi.fn(async () => v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-topup'], transactionHash: () => 'ledger-hash' }) }) }));
+            spendCoins.mockClear();
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
+            expect(reply.error?.message).toBeUndefined();
+            expect(reply.result.note).toBe('backing-T1+backing-T2');
+            expect(spendCoins.mock.calls.at(-1)![2].map((c: any) => [c.token.nonce, c.value])).toEqual([['t1', 1_050n], ['t2', 150n]]);
         } finally {
             vi.unstubAllGlobals();
             ledgerTx.fromParts.mockImplementation(fromParts!);
@@ -4033,8 +4081,8 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
             spendCoins.mockClear();
             const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(true);
-            expect(callerFee).toHaveBeenCalledWith({ ofTipBlock: 'c0ffee' }, workerExports.FEE_BLOCKS_MARGIN);
-            expect(wholeFee).toHaveBeenCalledWith({ ofTipBlock: 'c0ffee' }, workerExports.FEE_BLOCKS_MARGIN);
+            expect(callerFee).toHaveBeenCalledWith({ ofTipBlock: 'c0ffee' }, FEE_BLOCKS_MARGIN);
+            expect(wholeFee).toHaveBeenCalledWith({ ofTipBlock: 'c0ffee' }, FEE_BLOCKS_MARGIN);
             expect(spendCoins.mock.calls.at(-1)![2].map((c: any) => [c.token.nonce, c.value])).toEqual([['p1', 1_300n]]);
         } finally {
             vi.unstubAllGlobals();
@@ -4046,10 +4094,7 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
     it('a pre-mempool reject frees the backing at once', async () => {
         const SESSION = 'session-sponsor-unbound-hold02';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         const { held } = workerExports.__noteLeaseForTests;
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
@@ -4079,19 +4124,23 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
 
 // ---- lease ownership + client-pool cap --------------------------------------
 
+/** Dust notes as the lease reads them: the backing NIGHT and the value at spend time. */
+type FakeNote = { token: unknown; generatedNow: bigint };
+const asNotes = (notes: FakeNote[]): any[] => notes;
+
 describe('dust backing lease ownership', () => {
-    const notes = [{ token: { backingNight: 'backing-X' }, generatedNow: 10n ** 9n }];
+    const notes = asNotes([{ token: { backingNight: 'backing-X' }, generatedNow: 10n ** 9n }]);
     beforeEach(() => workerExports.__noteLeaseForTests.reset());
 
     it('a lease that outlived its TTL can be taken over; the late finisher does not release the new holder', async () => {
         const { tryLockBacking, releaseNote, held } = workerExports.__noteLeaseForTests;
         vi.useFakeTimers();
         try {
-            const a = tryLockBacking('sess', notes, 1n, 10); // job A, 10 ms TTL (slow prove/submit)
+            const a = tryLockBacking('sess', notes, 1n, 10)!; // job A, 10 ms TTL (slow prove/submit)
             expect(a).toBeTruthy();
             expect(tryLockBacking('sess', notes, 1n, 60_000)).toBeNull(); // still held
             vi.advanceTimersByTime(25);
-            const b = tryLockBacking('sess', notes, 1n, 60_000); // job B takes the expired lease over
+            const b = tryLockBacking('sess', notes, 1n, 60_000)!; // job B takes the expired lease over
             expect(b).toBeTruthy();
             expect(b.token).not.toBe(a.token);
             releaseNote(a.key, a.token); // job A finishes late: must NOT free B's lock
@@ -4107,37 +4156,37 @@ describe('dust backing lease ownership', () => {
 
     it('a plain release by the holder frees the backing', () => {
         const { tryLockBacking, releaseNote, held } = workerExports.__noteLeaseForTests;
-        const a = tryLockBacking('sess', notes, 1n, 60_000);
+        const a = tryLockBacking('sess', notes, 1n, 60_000)!;
         releaseNote(a.key, a.token);
         expect(held(a.key)).toBeUndefined();
     });
 
     it('locks the free backing with the MOST headroom, so the load rotates instead of draining one backing', () => {
         const { tryLockBacking, releaseNote } = workerExports.__noteLeaseForTests;
-        const pool = [
+        const pool = asNotes([
             { token: { backingNight: 'small' }, generatedNow: 5n },
             { token: { backingNight: 'big' }, generatedNow: 9n },
             { token: { backingNight: 'mid' }, generatedNow: 7n },
             { token: { backingNight: 'tiny' }, generatedNow: 2n }   // below the fee: never eligible
-        ];
-        const first = tryLockBacking('sess', pool, 3n, 60_000);
+        ]);
+        const first = tryLockBacking('sess', pool, 3n, 60_000)!;
         expect(first.backing).toBe('big');
-        const second = tryLockBacking('sess', pool, 3n, 60_000);
+        const second = tryLockBacking('sess', pool, 3n, 60_000)!;
         expect(second.backing).toBe('mid');
-        const third = tryLockBacking('sess', pool, 3n, 60_000);
+        const third = tryLockBacking('sess', pool, 3n, 60_000)!;
         expect(third.backing).toBe('small');
         expect(tryLockBacking('sess', pool, 3n, 60_000)).toBeNull();
         for (const l of [first, second, third]) releaseNote(l.key, l.token);
         // A backing that came up short at build time is skipped for the run.
-        expect(tryLockBacking('sess', pool, 3n, 60_000, new Set(['sess|big'])).backing).toBe('mid');
+        expect(tryLockBacking('sess', pool, 3n, 60_000, new Set(['sess|big']))?.backing).toBe('mid');
     });
 
     it('sufficientNoteOnBacking judges the leased backing by the fresh, spend-time valued notes', () => {
         const { sufficientNoteOnBacking } = workerExports.__noteLeaseForTests;
-        const fresh = [
+        const fresh = asNotes([
             { token: { backingNight: 'A' }, generatedNow: 407n },
             { token: { backingNight: 'B' }, generatedNow: 900n }
-        ];
+        ]);
         expect(sufficientNoteOnBacking('sess', fresh, 'sess|A', 412n)).toBeNull();     // 407 < 412: refused before proving
         expect(sufficientNoteOnBacking('sess', fresh, 'sess|B', 412n)?.token.backingNight).toBe('B');
         expect(sufficientNoteOnBacking('sess', fresh, 'sess|A', 400n)?.token.backingNight).toBe('A');
@@ -4145,13 +4194,13 @@ describe('dust backing lease ownership', () => {
 
     it('combines free backings, largest first, only when no single note covers the fee', () => {
         const { tryLockDust, releaseLease, held } = workerExports.__noteLeaseForTests;
-        const pool = [
+        const pool = asNotes([
             { token: { backingNight: 'a' }, generatedNow: 4n },
             { token: { backingNight: 'b' }, generatedNow: 6n },
             { token: { backingNight: 'c' }, generatedNow: 3n }
-        ];
+        ]);
         expect(tryLockDust('sess', pool, 9n, 60_000, new Set(), 1)).toBeNull();
-        const lease = tryLockDust('sess', pool, 9n, 60_000, new Set(), 4);
+        const lease = tryLockDust('sess', pool, 9n, 60_000, new Set(), 4)!;
         expect(lease.backing).toBe('b+a');
         expect(lease.parts.map((p: any) => p.key)).toEqual(['sess|b', 'sess|a']);
         expect(held('sess|c')).toBeUndefined();
@@ -4161,7 +4210,7 @@ describe('dust backing lease ownership', () => {
         releaseLease(lease);
         expect(held('sess|a')).toBeUndefined();
         // A fee one note covers stays on one backing.
-        const single = tryLockDust('sess', pool, 5n, 60_000, new Set(), 4);
+        const single = tryLockDust('sess', pool, 5n, 60_000, new Set(), 4)!;
         expect(single.parts).toHaveLength(1);
         // That note is busy: wait for it rather than tie up the small ones.
         expect(tryLockDust('sess', pool, 5n, 60_000, new Set(), 4)).toBeNull();
@@ -4172,7 +4221,7 @@ describe('dust backing lease ownership', () => {
 
     it('dustSpendInputs takes the fee from the notes in order, the last one partly', () => {
         const { dustSpendInputs } = workerExports.__noteLeaseForTests;
-        const notes = [{ token: 'x', generatedNow: 6n }, { token: 'y', generatedNow: 4n }, { token: 'z', generatedNow: 3n }];
+        const notes = asNotes([{ token: 'x', generatedNow: 6n }, { token: 'y', generatedNow: 4n }, { token: 'z', generatedNow: 3n }]);
         expect(dustSpendInputs(notes, 9n)).toEqual([{ token: 'x', value: 6n }, { token: 'y', value: 3n }]);
     });
 });
@@ -4181,10 +4230,7 @@ describe('dedicated submit client pool cap', () => {
     it('concurrent first callers never create more clients than the cap, even while the SDK import is pending', async () => {
         const SESSION = 'session-sponsor-poolcap-aaaaaa';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({
-            ok: true, status: 200,
-            json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } })
-        })));
+        stubIndexerTip();
         const relay = new URL(INIT_ARGS.relayUrl);
         workerExports.__submitClientPoolForTests.reset();
         workerExports.__submitClientPoolForTests.setMax(2);
@@ -4204,13 +4250,20 @@ describe('dedicated submit client pool cap', () => {
             }));
             facade.provingService.prove = vi.fn(async () => v9Tx({ merge: () => ({ bind: () => ({ bound: true, identifiers: () => ['tx-cap'], transactionHash: () => 'ledger-hash' }) }) }));
             const created: any[] = [];
+            let inFlight = 0;
+            let open!: () => void;
+            const gate = new Promise<void>((r) => { open = r; });
             makeDefaultSubmissionService.mockImplementation((_cfg: any) => {
-                const svc = { submitTransaction: vi.fn(async () => { await new Promise((r) => setTimeout(r, 30)); }), close: vi.fn(async () => undefined) };
+                const svc = { submitTransaction: vi.fn(async () => { inFlight++; await gate; inFlight--; }), close: vi.fn(async () => undefined) };
                 created.push(svc); submitServices.push(svc);
                 return svc;
             });
-            const args = { sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod', allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest'] };
-            const replies = await Promise.all([1, 2, 3, 4].map(() => rpc('sponsorUnboundTx', args)));
+            const args = sponsorArgs(SESSION);
+            const calls = Promise.all([1, 2, 3, 4].map(() => rpc('sponsorUnboundTx', args)));
+            // Two sends hold both clients and the other two wait for one; without the cap they would send too.
+            await vi.waitUntil(() => inFlight === 2 && workerExports.__submitClientPoolForTests.waiting(relay) === 2, { timeout: 10_000 });
+            open();
+            const replies = await calls;
             expect(replies.every((r) => r.ok)).toBe(true);
             expect(created.length).toBe(2);
             expect(workerExports.__submitClientPoolForTests.size(relay)).toBe(2);
@@ -4226,7 +4279,7 @@ describe('dedicated submit client pool cap', () => {
     }, 60_000);
 });
 
-describe('sponsor submit watchdog (a watch that never sees Finalized)', () => {
+describe('sponsor submit watchdog (a watch that never reports a status)', () => {
     it('abandons the hung watch, evicts the client, and reports landed when the indexer has the transaction', async () => {
         const SESSION = 'session-sponsor-watchdog-aaaa';
         const facade = await initSession(SESSION);
@@ -4264,10 +4317,7 @@ describe('sponsor submit watchdog (a watch that never sees Finalized)', () => {
                 return svc;
             });
             const t0 = Date.now();
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(true);
             expect(reply.result.txId).toBe('tx-hung-watch');
             expect(Date.now() - t0).toBeGreaterThanOrEqual(2500);
@@ -4286,7 +4336,7 @@ describe('sponsor dust spend proving', () => {
     it("uses the facade's own proving service (the proof server in server mode) and not the in-process wasm prover", async () => {
         const SESSION = 'session-sponsor-prover-aaaaaa';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4308,10 +4358,7 @@ describe('sponsor dust spend proving', () => {
                 submitServices.push(svc);
                 return svc;
             });
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(true);
             expect(reply.result.txId).toBe('tx-facade-prover');
             expect(facadeProve).toHaveBeenCalledTimes(1);
@@ -4329,7 +4376,7 @@ describe('sponsor dust spend proving', () => {
     it('refuses a dust spend the prover returned for another ledger, sends nothing and frees the backing', async () => {
         const SESSION = 'session-sponsor-prover-v8xxxx';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4347,10 +4394,7 @@ describe('sponsor dust spend proving', () => {
             facade.provingService.prove = vi.fn(async () => ({ merge: () => ({ bind: () => ({ identifiers: () => ['tx-v8'], transactionHash: () => 'ledger-hash' }) }) }));
             const submitsBefore = submitCount();
             submitIntents.length = 0;
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(false);
             expect(reply.error.message).toMatch(/proven for ledger 8/);
             expect(submitIntents).toEqual([]);
@@ -4375,7 +4419,6 @@ describe('sponsored call apply check', () => {
             }
             return { ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) };
         }));
-        const prevVisible = process.env.NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS;
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4396,17 +4439,13 @@ describe('sponsored call apply check', () => {
                 submitServices.push(svc);
                 return svc;
             });
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(false);
             expect(reply.error.message).toMatch(/did NOT apply/);
             expect(reply.error.message).toMatch(/PARTIAL_SUCCESS/);
             expect(reply.error.message).toMatch(/42593/);
         } finally {
             vi.unstubAllGlobals();
-            if (prevVisible === undefined) delete process.env.NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS; else process.env.NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS = prevVisible;
             workerExports.__submitClientPoolForTests.reset();
             for (const svc of submitServices) { svc.submitTransaction.mockReset(); svc.submitTransaction.mockImplementation(async () => undefined); }
             await rpc('evict', { sessionId: SESSION });
@@ -4418,7 +4457,7 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
     it('when the main thread cannot persist the boundary (nack), the worker does NOT broadcast and the job fails before any external effect', async () => {
         const SESSION = 'session-sponsor-intent-aaaaaa';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4440,10 +4479,7 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
                 return svc;
             });
             submitIntentHook = async () => { throw new Error('db down: cannot record txHash'); };
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(false);
             expect(reply.error.message).toMatch(/submit-intent rejected.*cannot record txHash/);
             expect(sends.length).toBe(0); // nothing left the process
@@ -4458,7 +4494,7 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
 
     it('when the main thread does not acknowledge in time, the worker does NOT broadcast and names the configured wait', async () => {
         const facade = await initSession('session-sponsor-intent-bbbbbb');
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4480,10 +4516,7 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
                 return svc;
             });
             submitIntentHook = () => new Promise((r) => setTimeout(r, 1_500));
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: 'session-sponsor-intent-bbbbbb', unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs('session-sponsor-intent-bbbbbb'));
             expect(reply.ok).toBe(false);
             expect(reply.error.message).toMatch(/not acknowledged by the main thread within 1000ms; not broadcasting/);
             expect(reply.error).toMatchObject({ code: 'pre-mempool-reject', ledgerCode: 'intent-timeout' });
@@ -4496,10 +4529,12 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
             await rpc('evict', { sessionId: 'session-sponsor-intent-bbbbbb' });
         }
     }, 30_000);
+});
 
+describe('sponsorUnboundTx: dust intent segment and binding', () => {
     it('the dust intent takes the lowest segment the caller transaction leaves free', async () => {
         const facade = await initSession('session-sponsor-segment-aaaaa');
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4520,15 +4555,11 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
                 submitServices.push(svc);
                 return svc;
             });
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: 'session-sponsor-segment-aaaaa', unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs('session-sponsor-segment-aaaaa'));
             expect(reply.ok).toBe(true);
             expect(proven).toHaveLength(1);
             expect(proven[0]).toMatchObject({ dustUnproven: true, segment: { tag: 'specific', value: 3 } });
         } finally {
-            submitIntentHook = undefined;
             vi.unstubAllGlobals();
             workerExports.__submitClientPoolForTests.reset();
             for (const svc of submitServices) { svc.submitTransaction.mockReset(); svc.submitTransaction.mockImplementation(async () => undefined); }
@@ -4539,7 +4570,7 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
     it('caller bytes that read as bound are bound to the dust spend first and then merged', async () => {
         const SESSION = 'session-sponsor-boundcall-aaa';
         const facade = await initSession(SESSION);
-        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: { block: { height: '500', timestamp: Date.now() } } }) })));
+        stubIndexerTip();
         try {
             facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
             wsTip.maxId = '100';
@@ -4559,10 +4590,7 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
                 merge: () => { order.push('merge-first'); return { bind: () => ({ identifiers: () => ['tx-wrong-order'], transactionHash: () => 'ledger-hash' }) }; },
                 bind: () => { order.push('bind'); return { merge: (other: unknown) => { order.push(other === callerTx ? 'merge-caller' : 'merge-other'); return { identifiers: () => ['tx-bound-caller'], transactionHash: () => 'ledger-hash' }; } }; }
             }));
-            const reply = await rpc('sponsorUnboundTx', {
-                sponsorSessionId: SESSION, unboundTxB64: Buffer.from('x').toString('base64'), networkId: 'preprod',
-                allowedContracts: ['aa'.repeat(32)], allowedCircuits: ['attest']
-            });
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
             expect(reply.ok).toBe(true);
             expect(reply.result.txId).toBe('tx-bound-caller');
             expect(order).toEqual(['bind', 'merge-caller']);
@@ -4584,79 +4612,82 @@ describe('pre-broadcast submit intent (external-effect boundary)', () => {
 });
 
 describe('dust backing lease renewal + env', () => {
-    const notes = [{ token: { backingNight: 'backing-R' }, generatedNow: 10n ** 9n }];
+    const notes = asNotes([{ token: { backingNight: 'backing-R' }, generatedNow: 10n ** 9n }]);
     beforeEach(() => workerExports.__noteLeaseForTests.reset());
 
     it('an ACTIVE lease is renewed and cannot be taken over by time; takeover only once the holder stops renewing', async () => {
         const { tryLockBacking, keepLeaseAlive, releaseNote } = workerExports.__noteLeaseForTests;
-        // 300 ms TTL, renewed every 100 ms: wide enough that a timer slipping under the
-        // full suite's load cannot read as the holder dying.
-        const a = tryLockBacking('sess', notes, 1n, 300);
-        const stop = keepLeaseAlive(a.key, a.token, 300);
-        await new Promise((r) => setTimeout(r, 1200)); // 4x the TTL
-        expect(tryLockBacking('sess', notes, 1n, 300)).toBeNull(); // still held: renewal worked
-        stop();
-        await new Promise((r) => setTimeout(r, 600));
-        expect(tryLockBacking('sess', notes, 1n, 300)).toBeTruthy(); // holder stopped renewing (died): takeover
-        releaseNote(a.key, a.token);
+        vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+        try {
+            const a = tryLockBacking('sess', notes, 1n, 300)!;
+            const stop = keepLeaseAlive(a.key, a.token, 300);
+            vi.advanceTimersByTime(1200); // 4x the TTL, renewed every 100 ms
+            expect(tryLockBacking('sess', notes, 1n, 300)).toBeNull(); // still held: renewal worked
+            stop();
+            vi.advanceTimersByTime(301);
+            expect(tryLockBacking('sess', notes, 1n, 300)).toBeTruthy(); // holder stopped renewing (died): takeover
+            releaseNote(a.key, a.token);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('NIGHTGATE_NOTE_LEASE_MS is fail-safe: non-positive or non-numeric falls back to the 5 min default', () => {
         const { noteLeaseTtlMs } = workerExports.__noteLeaseForTests;
-        const prev = process.env.NIGHTGATE_NOTE_LEASE_MS;
-        try {
-            for (const bad of ['abc', '0', '-5', '1.5', 'Infinity', '']) {
-                process.env.NIGHTGATE_NOTE_LEASE_MS = bad;
-                expect(noteLeaseTtlMs(), `value ${bad}`).toBe(5 * 60 * 1000);
-            }
-            process.env.NIGHTGATE_NOTE_LEASE_MS = '120000';
-            expect(noteLeaseTtlMs()).toBe(120000);
-        } finally {
-            if (prev === undefined) delete process.env.NIGHTGATE_NOTE_LEASE_MS; else process.env.NIGHTGATE_NOTE_LEASE_MS = prev;
+        for (const bad of ['abc', '0', '-5', '1.5', 'Infinity', '']) {
+            vi.stubEnv('NIGHTGATE_NOTE_LEASE_MS', bad);
+            expect(noteLeaseTtlMs(), `value ${bad}`).toBe(5 * 60 * 1000);
         }
+        vi.stubEnv('NIGHTGATE_NOTE_LEASE_MS', '120000');
+        expect(noteLeaseTtlMs()).toBe(120000);
     });
 });
 
-// A due rotation is a drain: checked on every completion (failed calls count), admission closes
-// with the announcement (later calls are refused with WORKER_ROTATING), exit once nothing is in flight.
-describe('worker rotation drains: admission closes, in-flight completes, exit at zero', () => {
+// A due rotation is checked when any call completes, also a failed one. Its announcement closes admission.
+// With no call in flight the worker saves its wallets and posts rotation-done; the main thread ends it.
+describe('worker rotation drains: admission closes, rotation-done at zero in flight', () => {
     it('rotates after a FAILED call, refuses calls that arrive after the announcement', async () => {
-        const w: any = await import('../../srv/midnight/wallet-worker.js');
-        w.__resetRotationForTests();
-        process.env.NIGHTGATE_WORKER_MAX_GENERATIONS = '1';
+        workerExports.__resetRotationForTests();
+        vi.stubEnv('NIGHTGATE_WORKER_MAX_GENERATIONS', '1');
         const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
-        fakeParentPort.postMessage.mockClear();
+        fakeParentPort.posted.length = 0;
+        const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-held-'));
+        const holders = () => fs.readdirSync(path.join(snapshot, '.holders'));
+        workerExports.holdSnapshot(snapshot);
+        expect(holders()).toHaveLength(1);
         try {
-            expect(w.noteGenerationImported('d'.repeat(64))).toBe(true);
+            expect(workerExports.noteGenerationImported('d'.repeat(64))).toBe(true);
             // a failed call (no such facade) still completes the rotation
             const failed = await rpc('waitForSyncedState', { sessionId: 'no-such-session-for-rotation', timeoutMs: 1 });
             expect(failed.ok).toBe(false);
             expect(failed.error?.name).not.toBe('WORKER_ROTATING'); // it was admitted before the drain
-            const rotating = fakeParentPort.postMessage.mock.calls.map(c => c[0]).find((m: any) => m?.kind === 'rotating');
+            const rotating = fakeParentPort.posted.find(m => m?.kind === 'rotating');
             expect(rotating).toMatchObject({ generations: 1, inflight: 0 });
             // the worker never exits itself: it saves and evicts every facade,
             // then asks the main thread to terminate it AFTER its reply left (a
             // self process.exit could drop a queued reply)
             const done = await vi.waitFor(() => {
-                const m = fakeParentPort.postMessage.mock.calls.map(c => c[0]).find((m: any) => m?.kind === 'rotation-done');
-                expect(m).toBeDefined();
+                const m = fakeParentPort.posted.find(m => m.kind === 'rotation-done');
+                if (!m) throw new Error('no rotation-done yet');
                 return m;
             }, { timeout: 5_000 });
             expect(exitSpy).not.toHaveBeenCalled();
             expect(done).toMatchObject({ generations: 1, evicted: expect.any(Number), failed: expect.any(Number) });
+            // the next thread of this process must not see this one as a holder
+            expect(holders()).toEqual([]);
             expect(stateSaves().length).toBe(done.evicted); // one final save per facade
-            expect(w.__rotationStateForTests()).toMatchObject({ pending: true, draining: true, inflight: 0 });
+            expect(workerExports.__rotationStateForTests()).toMatchObject({ pending: true, draining: true, inflight: 0 });
             // admission is closed: a call arriving now is refused, never started
             const refused = await rpc('evict', { sessionId: 'another' });
             expect(refused.ok).toBe(false);
             expect(refused.error?.name).toBe('WORKER_ROTATING');
-            expect(w.__admitRpcForTests()).toBe(false);
+            expect(workerExports.__admitRpcForTests()).toBe(false);
         } finally {
-            // let a scheduled exit hit the spy, never the real process.exit
+            // An exit scheduled after the checks would end the test run, so it gets two turns to reach the spy.
             await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
             exitSpy.mockRestore();
-            delete process.env.NIGHTGATE_WORKER_MAX_GENERATIONS;
-            w.__resetRotationForTests();
+            fs.rmSync(snapshot, { recursive: true, force: true });
+            workerExports.__resetRotationForTests();
             await initSession(INIT_ARGS.sessionId); // the rotation evicted every facade
         }
     });

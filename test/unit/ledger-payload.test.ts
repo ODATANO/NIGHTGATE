@@ -1,11 +1,5 @@
-/**
- * Tests for srv/crawler/ledger-payload.ts and srv/crawler/indexer-supplement.ts:
- * the two pure readers behind the trailing passes.
- *
- * The ledger transaction is a fake object shaped like the SDK's, so no wasm
- * loads here; the real decode is exercised against the chain by the probes and
- * by scripts/integration-test-utxo-identity.mjs for the identity helpers.
- */
+/** srv/crawler/ledger-payload.ts and indexer-supplement.ts, the two readers behind the trailing passes. The ledger transaction is a fake
+ *  in the SDK's shape, so no wasm loads. scripts/integration-test-utxo-identity.mjs runs the real identity helpers. */
 
 import { extractLedgerPayload, readLedgerFacts, carriesShieldedCoins, carriesProof, callFreeTxType } from '../../srv/crawler/ledger-payload';
 import { readSupplementBlock } from '../../srv/crawler/indexer-supplement';

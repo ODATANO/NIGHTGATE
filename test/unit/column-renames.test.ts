@@ -1,9 +1,15 @@
-/**
- * Renamed columns of an older database: which renames a schema still needs, the same renames in a stored model,
- * the start-up step that sorts values an older version kept under one name, and the one that gives stored jobs
- * and grants the current action names. The last two run against a real in-memory CAP database (cds.test boot).
- */
+/** The schema steps for an older database in srv/utils/db-indexes.ts and the start-up steps that move its stored values. */
+import assert from 'node:assert/strict';
 import cds from '@sap/cds';
+import { jobRows } from '../fixtures/job-rows';
+import {
+    AgentGrants, BackgroundJobs, Blocks, ContractActions, Documents, PendingSubmissions, PredicateAttestations, SwapOffers, TransactionIdentifiers, Transactions,
+    UnshieldedUtxos, type BackgroundJob, type PredicateAttestation
+} from '#cds-models/midnight';
+import { modelDefinitions, type ModelField } from '../../srv/utils/model-parts';
+import { moveStoredDiffCounts, renameStoredActions, renameStoredErrorCodes, RENAMED_JOB_CODES, sortStoredTxValues } from '../../srv/submission/job-store';
+import { JOB_KINDS, RENAMED_ACTIONS, RENAMED_JOB_KINDS } from '../../srv/submission/job-kinds';
+import { isJobErrorCode } from '../../srv/utils/errors';
 import {
     CHAIN_POSITION_COLUMNS, CHAIN_POSITION_FILLS, COLUMN_RENAMES, COLUMNS_TO_TEXT, KEY_CHANGES, addToStoredModel, pendingColumnRenames, pendingDerivedColumns,
     pendingKeyChanges, pendingTextColumns, renameInStoredModel, moveKeyInStoredModel, toTextInStoredModel, viewsOfStoredModel, tableColumns
@@ -11,6 +17,21 @@ import {
 
 const cap = cds.test(__dirname + '/../..');
 void cap;
+
+/** An element of the booted model. */
+function modelElement(entity: string, column: string): ModelField | undefined {
+    const model = cds.model;
+    assert(model, 'the server is booted');
+    return modelDefinitions(model)[entity]?.elements?.[column];
+}
+
+/** The modifiedAt of rows an older version wrote. A move of stored values keeps it. */
+const OLD = '2026-01-10T10:00:00.000Z';
+const rowId = (n: number) => `d0000000-0000-4000-8000-00000000000${n}`;
+/** A job row as an older version stored it. Its kind and codes may be names the model no longer has. */
+const storedJob = (n: number, patch: Partial<BackgroundJob>): Partial<BackgroundJob> => ({
+    ID: rowId(n), kind: 'submitContractCall', status: 'succeeded', createdAt: OLD, modifiedAt: OLD, ...patch
+});
 
 const LEGACY: Record<string, string[]> = {
     midnight_Transactions: ['ID', 'transactionId', 'hash', 'ledgerTxHash', 'raw', 'circuitName'],
@@ -211,8 +232,8 @@ describe('a number column that became text', () => {
 
     it('the current model holds every listed column as text of the listed length', () => {
         for (const change of COLUMNS_TO_TEXT) {
-            const element = (cds.model!.definitions as Record<string, any>)[change.entity].elements[change.column];
-            expect([change.column, element.type, element.length]).toEqual([change.column, 'cds.String', change.length]);
+            const element = modelElement(change.entity, change.column);
+            expect([change.column, element?.type, element?.length]).toEqual([change.column, 'cds.String', change.length]);
         }
     });
 
@@ -250,49 +271,70 @@ describe('the chain position on the rows', () => {
 
     it('the current model declares every listed column with the listed type and NOT NULL', () => {
         for (const derived of CHAIN_POSITION_COLUMNS) {
-            const element = (cds.model!.definitions as Record<string, any>)[derived.entity].elements[derived.column];
-            expect([`${derived.entity}.${derived.column}`, element.type, element.notNull]).toEqual([`${derived.entity}.${derived.column}`, derived.type, true]);
+            const element = modelElement(derived.entity, derived.column);
+            expect([`${derived.entity}.${derived.column}`, element?.type, element?.notNull]).toEqual([`${derived.entity}.${derived.column}`, derived.type, true]);
         }
     });
 
     it('a stored model gets the columns as the deploy describes them; a second pass adds nothing', () => {
-        const csn = { definitions: { 'midnight.Transactions': { elements: { indexInBlock: { type: 'cds.Integer', notNull: true } } } } } as any;
+        const elements: Record<string, Record<string, unknown>> = { indexInBlock: { type: 'cds.Integer', notNull: true } };
+        const csn = { definitions: { 'midnight.Transactions': { elements } } };
         expect(addToStoredModel(csn, CHAIN_POSITION_COLUMNS)).toBe(1);
-        expect(csn.definitions['midnight.Transactions'].elements.blockHeight).toEqual({ type: 'cds.Integer64', notNull: true, '@cds.persistence.name': 'BLOCKHEIGHT' });
+        expect(elements.blockHeight).toEqual({ type: 'cds.Integer64', notNull: true, '@cds.persistence.name': 'BLOCKHEIGHT' });
         expect(addToStoredModel(csn, CHAIN_POSITION_COLUMNS)).toBe(0);
     });
 
     it('the fill statements run on the current tables and leave rows that have a position alone', async () => {
         const db = await cds.connect.to('db');
-        for (const fill of CHAIN_POSITION_FILLS) await expect(db.run(fill.sql)).resolves.toBeDefined();
-        expect(CHAIN_POSITION_FILLS.map(f => f.table)).toEqual(['midnight_Transactions', 'midnight_ContractActions', 'midnight_UnshieldedUtxos']);
+        const { INSERT, SELECT, DELETE } = cds.ql;
+        const [blockId, txId, actionId, utxoId] = [1, 2, 3, 4].map(rowId);
+        // Each position differs from the row it would be filled from, so a fill that touched it would show.
+        await db.run(INSERT.into(Blocks).entries({ ID: blockId, hash: 'f1'.repeat(32), height: 5, protocolVersion: 1, timestamp: 1_700_000_000 }));
+        await db.run(INSERT.into(Transactions).entries({
+            ID: txId, block_ID: blockId, blockHeight: 99, indexInBlock: 3, extrinsicHash: 'f2'.repeat(32), protocolVersion: 1, transactionType: 'SYSTEM', circuit: 'kept'
+        }));
+        await db.run(INSERT.into(ContractActions).entries({
+            ID: actionId, transaction_ID: txId, blockHeight: 77, indexInBlock: 7, actionIndex: 0, actionType: 'CALL', circuit: 'kept'
+        }));
+        await db.run(INSERT.into(UnshieldedUtxos).entries({
+            ID: utxoId, createdAtTransaction_ID: txId, blockHeight: 66, indexInBlock: 6, owner: 'o', tokenType: 't', value: '1', intentHash: 'i', outputIndex: 0, initialNonce: 'n'
+        }));
+        try {
+            for (const fill of CHAIN_POSITION_FILLS) await expect(db.run(fill.sql)).resolves.toBeDefined();
+            expect(CHAIN_POSITION_FILLS.map(f => f.table)).toEqual(['midnight_Transactions', 'midnight_ContractActions', 'midnight_UnshieldedUtxos']);
+            expect(await db.run(SELECT.one.from(Transactions).columns('blockHeight', 'circuit').where({ ID: txId }))).toEqual({ blockHeight: '99', circuit: 'kept' });
+            expect(await db.run(SELECT.one.from(ContractActions).columns('blockHeight', 'indexInBlock', 'circuit').where({ ID: actionId })))
+                .toEqual({ blockHeight: '77', indexInBlock: 7, circuit: 'kept' });
+            expect(await db.run(SELECT.one.from(UnshieldedUtxos).columns('blockHeight', 'indexInBlock').where({ ID: utxoId }))).toEqual({ blockHeight: '66', indexInBlock: 6 });
+        } finally {
+            await db.run(DELETE.from(UnshieldedUtxos).where({ ID: utxoId }));
+            await db.run(DELETE.from(ContractActions).where({ ID: actionId }));
+            await db.run(DELETE.from(Transactions).where({ ID: txId }));
+            await db.run(DELETE.from(Blocks).where({ ID: blockId }));
+        }
     });
 });
 
 describe('the k of a document diff stored by an older version', () => {
-    const id = (n: number) => `d1000000-0000-4000-8000-00000000000${n}`;
-    const OLD = '2026-01-10T10:00:00.000Z';
-
     it('moves from threshold to its own column and leaves every other proof alone', async () => {
         const db = await cds.connect.to('db');
-        const { moveStoredDiffCounts } = require('../../srv/submission/job-store');
         const { INSERT, SELECT, DELETE } = cds.ql;
-        await db.run(DELETE.from('midnight.PredicateAttestations'));
-        const row = (n: number, predicate: string, threshold: string | null, k: number | null) => ({
-            ID: id(n), payloadHash: 'aa', contractAddress: 'cc', predicate, threshold, k, createdAt: OLD, modifiedAt: OLD
+        await db.run(DELETE.from(PredicateAttestations));
+        const row = (n: number, predicate: PredicateAttestation['predicate'], threshold: string | null, k: number | null): Partial<PredicateAttestation> => ({
+            ID: rowId(n), payloadHash: 'aa', contractAddress: 'cc', predicate, threshold, k, createdAt: OLD, modifiedAt: OLD
         });
-        await db.run(INSERT.into('midnight.PredicateAttestations').entries([
+        await db.run(INSERT.into(PredicateAttestations).entries([
             row(1, 'documentDiff', '3', null), row(2, 'greaterOrEqual', '50000', null), row(3, 'documentDiff', null, 4), row(4, 'bytesEquality', null, null)
         ]));
 
         expect(await moveStoredDiffCounts(db)).toBe(1);
         expect(await moveStoredDiffCounts(db)).toBe(0);
 
-        const rows = await db.run(SELECT.from('midnight.PredicateAttestations').columns('ID', 'threshold', 'k', 'modifiedAt').orderBy('ID')) as Array<Record<string, unknown>>;
+        const rows = await db.run(SELECT.from(PredicateAttestations).columns('ID', 'threshold', 'k', 'modifiedAt').orderBy('ID'));
         expect(rows.map(r => [r.threshold, r.k])).toEqual([[null, 3], ['50000', null], [null, 4], [null, null]]);
         // Moving a value between columns is no change a reader should see.
         expect(rows[0].modifiedAt).toBe(OLD);
-        await db.run(DELETE.from('midnight.PredicateAttestations'));
+        await db.run(DELETE.from(PredicateAttestations));
     });
 });
 
@@ -304,97 +346,83 @@ describe('values stored by an older version', () => {
     const ID_B = `00${'e5'.repeat(32)}`;
     const ID_C = `00${'f6'.repeat(32)}`;
     const ID_UNKNOWN = `00${'07'.repeat(32)}`;
-    const OLD = '2026-01-10T10:00:00.000Z';
-    const id = (n: number) => `d0000000-0000-4000-8000-00000000000${n}`;
-    let db: any;
-    let sortStoredTxValues: (db: unknown) => Promise<number>;
+    let db: cds.Service;
 
     beforeAll(async () => {
         db = await cds.connect.to('db');
-        ({ sortStoredTxValues } = require('../../srv/submission/job-store'));
     });
 
     it('a ledger hash kept as the identifier moves to txHash; an identifier kept as evidence becomes the hash a job or the index knows', async () => {
         const { INSERT, SELECT, DELETE } = cds.ql;
-        for (const entity of ['midnight.BackgroundJobs', 'midnight.PendingSubmissions', 'midnight.Documents', 'midnight.SwapOffers',
-            'midnight.TransactionIdentifiers', 'midnight.Transactions', 'midnight.Blocks']) await db.run(DELETE.from(entity));
+        for (const entity of [BackgroundJobs, PendingSubmissions, Documents, SwapOffers, TransactionIdentifiers, Transactions, Blocks]) await db.run(DELETE.from(entity));
 
-        const job = (n: number, txId: string | null, txHash: string | null) => ({
-            ID: id(n), kind: 'submitContractCall', status: 'succeeded', txId, txHash, createdAt: OLD, modifiedAt: OLD
-        });
-        await db.run(INSERT.into('midnight.BackgroundJobs').entries([
-            job(1, HASH_A, null), job(2, HASH_B, HASH_C), job(3, ID_A, HASH_A), job(4, ID_B, null), job(5, null, null)
-        ]));
-        await db.run(INSERT.into('midnight.PendingSubmissions').entries([
-            { ID: id(1), txId: HASH_A, txHash: null, actionType: 'CALL', submittedAt: OLD, status: 'finalized', createdAt: OLD, modifiedAt: OLD },
-            { ID: id(2), txId: ID_A, txHash: null, actionType: 'CALL', submittedAt: OLD, status: 'pending', createdAt: OLD, modifiedAt: OLD }
+        await db.run(INSERT.into(BackgroundJobs).entries(jobRows([
+            storedJob(1, { txId: HASH_A }), storedJob(2, { txId: HASH_B, txHash: HASH_C }), storedJob(3, { txId: ID_A, txHash: HASH_A }),
+            storedJob(4, { txId: ID_B }), storedJob(5, {})
+        ])));
+        await db.run(INSERT.into(PendingSubmissions).entries([
+            { ID: rowId(1), txId: HASH_A, txHash: null, actionType: 'CALL', submittedAt: OLD, status: 'finalized', createdAt: OLD, modifiedAt: OLD },
+            { ID: rowId(2), txId: ID_A, txHash: null, actionType: 'CALL', submittedAt: OLD, status: 'pending', createdAt: OLD, modifiedAt: OLD }
         ]));
         // The index knows ID_C, a job knows ID_A.
-        await db.run(INSERT.into('midnight.Blocks').entries({ ID: id(7), hash: 'aa'.repeat(32), height: 5, protocolVersion: 1, timestamp: 1700000000 }));
-        await db.run(INSERT.into('midnight.Transactions').entries({
-            ID: id(8), blockHeight: 5, indexInBlock: 0, extrinsicHash: 'bb'.repeat(32), txHash: HASH_B, protocolVersion: 1, transactionType: 'REGULAR', block_ID: id(7)
+        await db.run(INSERT.into(Blocks).entries({ ID: rowId(7), hash: 'aa'.repeat(32), height: 5, protocolVersion: 1, timestamp: 1700000000 }));
+        await db.run(INSERT.into(Transactions).entries({
+            ID: rowId(8), blockHeight: 5, indexInBlock: 0, extrinsicHash: 'bb'.repeat(32), txHash: HASH_B, protocolVersion: 1, transactionType: 'REGULAR', block_ID: rowId(7)
         }));
-        await db.run(INSERT.into('midnight.TransactionIdentifiers').entries({ txId: ID_C, transaction_ID: id(8) }));
+        await db.run(INSERT.into(TransactionIdentifiers).entries({ txId: ID_C, transaction_ID: rowId(8) }));
 
-        const doc = (n: number, anchoredTxHash: string | null) => ({ ID: id(n), payloadHash: String(n).repeat(64), anchoredTxHash, createdAt: OLD, modifiedAt: OLD });
-        await db.run(INSERT.into('midnight.Documents').entries([doc(1, ID_A), doc(2, ID_UNKNOWN), doc(3, HASH_C), doc(4, null)]));
-        await db.run(INSERT.into('midnight.SwapOffers').entries({
-            ID: id(1), offer: 'AA==', givesType: 'ab'.repeat(32), givesAmount: '1', wantsType: 'cd'.repeat(32), wantsAmount: '2', bound: true,
+        const doc = (n: number, anchoredTxHash: string | null) => ({ ID: rowId(n), payloadHash: String(n).repeat(64), anchoredTxHash, createdAt: OLD, modifiedAt: OLD });
+        await db.run(INSERT.into(Documents).entries([doc(1, ID_A), doc(2, ID_UNKNOWN), doc(3, HASH_C), doc(4, null)]));
+        await db.run(INSERT.into(SwapOffers).entries({
+            ID: rowId(1), offer: 'AA==', givesType: 'ab'.repeat(32), givesAmount: '1', wantsType: 'cd'.repeat(32), wantsAmount: '2', bound: true,
             nullifiers: '[]', status: 'filled', posterUserId: 'someone', filledTxHash: ID_C, createdAt: OLD, modifiedAt: OLD
         }));
 
         // Two jobs, one submission, one document and one offer change.
         expect(await sortStoredTxValues(db)).toBe(5);
 
-        const jobs = Object.fromEntries((await db.run(SELECT.from('midnight.BackgroundJobs').columns('ID', 'txId', 'txHash', 'modifiedAt')))
-            .map((r: any) => [r.ID.slice(-1), [r.txId, r.txHash, r.modifiedAt]]));
+        const jobs = Object.fromEntries((await db.run(SELECT.from(BackgroundJobs).columns('ID', 'txId', 'txHash', 'modifiedAt')))
+            .map(r => [r.ID.slice(-1), [r.txId, r.txHash, r.modifiedAt]]));
         expect(jobs).toEqual({
             1: [null, HASH_A, OLD], 2: [null, HASH_C, OLD], 3: [ID_A, HASH_A, OLD], 4: [ID_B, null, OLD], 5: [null, null, OLD]
         });
-        const submissions = Object.fromEntries((await db.run(SELECT.from('midnight.PendingSubmissions').columns('ID', 'txId', 'txHash')))
-            .map((r: any) => [r.ID.slice(-1), [r.txId, r.txHash]]));
+        const submissions = Object.fromEntries((await db.run(SELECT.from(PendingSubmissions).columns('ID', 'txId', 'txHash')))
+            .map(r => [r.ID.slice(-1), [r.txId, r.txHash]]));
         expect(submissions).toEqual({ 1: [null, HASH_A], 2: [ID_A, null] });
-        const docs = Object.fromEntries((await db.run(SELECT.from('midnight.Documents').columns('ID', 'anchoredTxHash', 'modifiedAt')))
-            .map((r: any) => [r.ID.slice(-1), [r.anchoredTxHash, r.modifiedAt]]));
+        const docs = Object.fromEntries((await db.run(SELECT.from(Documents).columns('ID', 'anchoredTxHash', 'modifiedAt')))
+            .map(r => [r.ID.slice(-1), [r.anchoredTxHash, r.modifiedAt]]));
         expect(docs).toEqual({ 1: [HASH_A, OLD], 2: [ID_UNKNOWN, OLD], 3: [HASH_C, OLD], 4: [null, OLD] });
-        const offer = await db.run(SELECT.one.from('midnight.SwapOffers').columns('filledTxHash', 'modifiedAt').where({ ID: id(1) }));
-        expect([offer.filledTxHash, offer.modifiedAt]).toEqual([HASH_B, OLD]);
+        const offer = await db.run(SELECT.one.from(SwapOffers).columns('filledTxHash', 'modifiedAt').where({ ID: rowId(1) }));
+        expect([offer?.filledTxHash, offer?.modifiedAt]).toEqual([HASH_B, OLD]);
 
         expect(await sortStoredTxValues(db)).toBe(0);
-        for (const entity of ['midnight.BackgroundJobs', 'midnight.PendingSubmissions', 'midnight.Documents', 'midnight.SwapOffers',
-            'midnight.TransactionIdentifiers', 'midnight.Transactions', 'midnight.Blocks']) await db.run(DELETE.from(entity));
+        for (const entity of [BackgroundJobs, PendingSubmissions, Documents, SwapOffers, TransactionIdentifiers, Transactions, Blocks]) await db.run(DELETE.from(entity));
     });
 });
 
 describe('error codes stored by an older version', () => {
-    const id = (n: number) => `e0000000-0000-4000-8000-00000000000${n}`;
-    const OLD = '2026-01-10T10:00:00.000Z';
-
     it('take the current names; a code outside the table becomes UNKNOWN_ERROR with the code in the message', async () => {
         const db = await cds.connect.to('db');
-        const { renameStoredErrorCodes, RENAMED_JOB_CODES } = require('../../srv/submission/job-store');
-        const { isJobErrorCode } = require('../../srv/utils/errors');
         expect(Object.values(RENAMED_JOB_CODES).every(isJobErrorCode)).toBe(true);
 
         const { INSERT, SELECT, DELETE } = cds.ql;
-        await db.run(DELETE.from('midnight.BackgroundJobs'));
-        await db.run(DELETE.from('midnight.PendingSubmissions'));
-        const job = (n: number, errorCode: string | null, errorMessage: string | null) => ({
-            ID: id(n), kind: 'callContract', status: 'failed', errorCode, errorMessage, createdAt: OLD, modifiedAt: OLD
-        });
-        await db.run(INSERT.into('midnight.BackgroundJobs').entries([
-            job(1, 'TxFailed', 'failed on chain'), job(2, 'SponsorPolicyRefused', 'not allowed'), job(3, 'OnChainStatus:FailEntirely', 'status'),
-            job(4, 'TypeError', 'x is not a function'), job(5, 'CoercionError', null), job(6, '1010/104', 'stale'), job(7, 'CHAIN_EXECUTION_FAILED', 'call'),
-            job(8, 'WALLET_NOT_SYNCED', 'not synced'), job(0, null, null)
-        ]));
-        await db.run(INSERT.into('midnight.PendingSubmissions').entries({
-            ID: id(9), sessionId: id(0), actionType: 'CALL', submittedAt: OLD, status: 'failed', errorCode: 'NetworkOrTimeout', errorMessage: 'socket'
+        await db.run(DELETE.from(BackgroundJobs));
+        await db.run(DELETE.from(PendingSubmissions));
+        const failed = (n: number, errorCode: string | null, errorMessage: string | null) =>
+            storedJob(n, { kind: 'callContract', status: 'failed', errorCode, errorMessage });
+        await db.run(INSERT.into(BackgroundJobs).entries(jobRows([
+            failed(1, 'TxFailed', 'failed on chain'), failed(2, 'SponsorPolicyRefused', 'not allowed'), failed(3, 'OnChainStatus:FailEntirely', 'status'),
+            failed(4, 'TypeError', 'x is not a function'), failed(5, 'CoercionError', null), failed(6, '1010/104', 'stale'), failed(7, 'CHAIN_EXECUTION_FAILED', 'call'),
+            failed(8, 'WALLET_NOT_SYNCED', 'not synced'), failed(0, null, null)
+        ])));
+        await db.run(INSERT.into(PendingSubmissions).entries({
+            ID: rowId(9), sessionId: rowId(0), actionType: 'CALL', submittedAt: OLD, status: 'failed', errorCode: 'NetworkOrTimeout', errorMessage: 'socket'
         }));
 
         expect(await renameStoredErrorCodes(db)).toBe(6);
         expect(await renameStoredErrorCodes(db)).toBe(0);
 
-        const jobs = await db.run(SELECT.from('midnight.BackgroundJobs').columns('errorCode', 'errorMessage', 'modifiedAt').orderBy('ID')) as Array<Record<string, unknown>>;
+        const jobs = await db.run(SELECT.from(BackgroundJobs).columns('errorCode', 'errorMessage', 'modifiedAt').orderBy('ID'));
         // A code of the table stays, also one not made for jobs.
         expect(jobs.map(j => [j.errorCode, j.errorMessage])).toEqual([
             [null, null],
@@ -403,27 +431,24 @@ describe('error codes stored by an older version', () => {
             ['WALLET_NOT_SYNCED', 'not synced']
         ]);
         expect(jobs.every(j => j.modifiedAt === OLD)).toBe(true);
-        const attempt = await db.run(SELECT.one.from('midnight.PendingSubmissions').columns('errorCode').where({ ID: id(9) }));
-        expect(attempt.errorCode).toBe('NETWORK_OR_TIMEOUT');
-        await db.run(DELETE.from('midnight.BackgroundJobs'));
-        await db.run(DELETE.from('midnight.PendingSubmissions'));
+        const attempt = await db.run(SELECT.one.from(PendingSubmissions).columns('errorCode').where({ ID: rowId(9) }));
+        expect(attempt?.errorCode).toBe('NETWORK_OR_TIMEOUT');
+        await db.run(DELETE.from(BackgroundJobs));
+        await db.run(DELETE.from(PendingSubmissions));
     });
 });
 
 describe('stored action names', () => {
-    const OLD = '2026-01-10T10:00:00.000Z';
-    const id = (n: number) => `e0000000-0000-4000-8000-00000000000${n}`;
-    let db: any;
-    let renameStoredActions: (db: unknown) => Promise<number>;
+    let db: cds.Service;
 
     beforeAll(async () => {
         db = await cds.connect.to('db');
-        ({ renameStoredActions } = require('../../srv/submission/job-store'));
     });
 
     it('every former name leads to a job kind or an action the model has', () => {
-        const { RENAMED_ACTIONS, RENAMED_JOB_KINDS, JOB_KINDS } = require('../../srv/submission/job-kinds');
-        const operations = Object.keys((cds.model as any).definitions)
+        const model = cds.model;
+        assert(model, 'the server is booted');
+        const operations = Object.keys(modelDefinitions(model))
             .filter(name => name.startsWith('NightgateService.') || name.startsWith('NightgateVerifyService.'))
             .map(name => name.split('.').pop());
         for (const [from, to] of Object.entries(RENAMED_ACTIONS)) {
@@ -432,27 +457,25 @@ describe('stored action names', () => {
         }
         for (const [from, to] of Object.entries(RENAMED_JOB_KINDS)) {
             expect(JOB_KINDS[from], from).toBeUndefined();
-            expect(JOB_KINDS[to as string] !== undefined || operations.includes(to as string), `${from} -> ${to}`).toBe(true);
+            expect(JOB_KINDS[to] !== undefined || operations.includes(to), `${from} -> ${to}`).toBe(true);
         }
     });
 
     it('jobs and grants take the current names, a retract job the name of the action its mode says', async () => {
         const { INSERT, SELECT, DELETE } = cds.ql;
-        for (const entity of ['midnight.BackgroundJobs', 'midnight.AgentGrants']) await db.run(DELETE.from(entity));
+        for (const entity of [BackgroundJobs, AgentGrants]) await db.run(DELETE.from(entity));
 
-        const job = (n: number, kind: string, request: string | null = null) => ({
-            ID: id(n), kind, status: 'succeeded', request, createdAt: OLD, modifiedAt: OLD
-        });
-        await db.run(INSERT.into('midnight.BackgroundJobs').entries([
-            job(1, 'issueFieldPredicateAttestationBatch'), job(2, 'registerPassport'), job(3, 'buildSponsorableTx'),
-            job(4, 'retract', JSON.stringify({ mode: 1, key: 'ab' })), job(5, 'retract', JSON.stringify({ mode: 0, key: 'cd' })),
-            job(6, 'retract', 'not json'), job(7, 'sponsorUnbound'), job(8, 'fieldPredicateProof')
-        ]));
+        const retract = (n: number, request: string) => storedJob(n, { kind: 'retract', request });
+        await db.run(INSERT.into(BackgroundJobs).entries(jobRows([
+            storedJob(1, { kind: 'issueFieldPredicateAttestationBatch' }), storedJob(2, { kind: 'registerPassport' }), storedJob(3, { kind: 'buildSponsorableTx' }),
+            retract(4, JSON.stringify({ mode: 1, key: 'ab' })), retract(5, JSON.stringify({ mode: 0, key: 'cd' })), retract(6, 'not json'),
+            storedJob(7, { kind: 'sponsorUnbound' }), storedJob(8, { kind: 'fieldPredicateProof' })
+        ])));
         const grant = (n: number, actions: string[]) => ({
-            ID: id(n), userId: 'someone', sessionId: id(9), tokenHash: String(n).repeat(64), allowedActions: JSON.stringify(actions),
+            ID: rowId(n), userId: 'someone', sessionId: rowId(9), tokenHash: String(n).repeat(64), allowedActions: JSON.stringify(actions),
             createdAt: OLD, modifiedAt: OLD
         });
-        await db.run(INSERT.into('midnight.AgentGrants').entries([
+        await db.run(INSERT.into(AgentGrants).entries([
             grant(1, ['sponsorUnboundTransaction', 'sponsorFinalizedTransaction', 'sponsorSwap']),
             grant(2, ['issueFieldPredicateAttestation', 'proveFieldPredicate', 'anchorDocument']),
             grant(3, ['sponsorSwap', 'sponsorTransfer'])
@@ -461,14 +484,14 @@ describe('stored action names', () => {
         // Six jobs and two grants change.
         expect(await renameStoredActions(db)).toBe(8);
 
-        const jobs = Object.fromEntries((await db.run(SELECT.from('midnight.BackgroundJobs').columns('ID', 'kind', 'modifiedAt')))
-            .map((r: any) => [r.ID.slice(-1), r.kind]));
+        const jobs = Object.fromEntries((await db.run(SELECT.from(BackgroundJobs).columns('ID', 'kind', 'modifiedAt')))
+            .map(r => [r.ID.slice(-1), r.kind]));
         expect(jobs).toEqual({
             1: 'proveClaims', 2: 'registerDocument', 3: 'buildSponsorable', 4: 'purgeExpired', 5: 'retractAttestation',
             6: 'retractAttestation', 7: 'sponsorUnbound', 8: 'fieldPredicateProof'
         });
-        const grants = Object.fromEntries((await db.run(SELECT.from('midnight.AgentGrants').columns('ID', 'allowedActions', 'modifiedAt')))
-            .map((r: any) => [r.ID.slice(-1), [JSON.parse(r.allowedActions), r.modifiedAt]]));
+        const grants = Object.fromEntries((await db.run(SELECT.from(AgentGrants).columns('ID', 'allowedActions', 'modifiedAt')))
+            .map(r => [r.ID.slice(-1), [JSON.parse(String(r.allowedActions)), r.modifiedAt]]));
         expect(grants).toEqual({
             1: [['sponsorUnbound', 'sponsorFinalized', 'sponsorSwap'], OLD],
             2: [['proveFieldPredicate', 'anchorDocument'], OLD],
@@ -476,6 +499,6 @@ describe('stored action names', () => {
         });
 
         expect(await renameStoredActions(db)).toBe(0);
-        for (const entity of ['midnight.BackgroundJobs', 'midnight.AgentGrants']) await db.run(DELETE.from(entity));
+        for (const entity of [BackgroundJobs, AgentGrants]) await db.run(DELETE.from(entity));
     });
 });

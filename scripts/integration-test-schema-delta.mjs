@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { finish, ok } from './lib/checks.mjs';
 // The built-in driver, the same one the tool uses.
 import { DatabaseSync } from 'node:sqlite';
 
@@ -15,15 +16,6 @@ const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 const cds = require('@sap/cds');
 
-let failures = 0;
-function ok(name, value, detail) {
-    if (!value) {
-        console.error(`FAIL ${name}${detail ? ` (${detail})` : ''}`);
-        failures++;
-    } else {
-        console.log(`OK   ${name}`);
-    }
-}
 
 const dir = mkdtempSync(path.join(tmpdir(), 'nightgate-delta-'));
 const dbPath = path.join(dir, 'released.db');
@@ -154,6 +146,4 @@ after.close();
 
 rmSync(dir, { recursive: true, force: true });
 
-console.log();
-console.log(failures === 0 ? 'Schema delta verified on a database of the last release.' : `${failures} failure(s).`);
-process.exit(failures === 0 ? 0 : 1);
+finish('Schema delta verified on a database of the last release.');

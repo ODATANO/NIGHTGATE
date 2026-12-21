@@ -1,19 +1,12 @@
 // Checks through the client SDK that the wallet holds a minted shielded token under the type deriveTokenType computes.
 // Run: node --env-file=.env scripts/run-mint-token-e2e.mjs against `npm run serve`
-// SPDX-License-Identifier: Apache-2.0
 
-import bip39 from 'bip39';
 import { connect } from '../src/sdk/client.mjs';
+import { URL_BASE, fail, step, loginOptions, walletCredentials } from './lib/e2e-client.mjs';
 
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
-if (!VK || !MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) {
-    console.error('FAIL LACE_VIEWING_KEY + LACE_MNEMONIC required'); process.exit(1);
-}
-const fail = (m) => { console.error(`\nFAIL ${m}`); process.exit(1); };
-const step = (n) => console.log(`\n--- ${n} ---`);
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 
-const ng = connect({ baseUrl: process.env.NIGHTGATE_URL || 'http://localhost:4004', timeoutMs: 60 * 60 * 1000 });
+const ng = connect({ baseUrl: URL_BASE, timeoutMs: 60 * 60 * 1000, ...loginOptions() });
 
 step('1. Session');
 const { sessionId } = await ng.connectWallet({ viewingKey: VK });

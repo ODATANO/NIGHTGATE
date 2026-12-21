@@ -3,4 +3,4 @@
 import cds from '@sap/cds';
 import { applyLogHeaderMask } from './cap-log-mask';
 
-applyLogHeaderMask(cds.env as { log?: Record<string, unknown> });
+applyLogHeaderMask(cds.env);

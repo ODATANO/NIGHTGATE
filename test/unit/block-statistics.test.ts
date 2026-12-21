@@ -1,19 +1,14 @@
-/**
- * BlockStatistics on a booted server: the per-block transaction count and the
- * default page, against the real SQL view.
- */
+/** BlockStatistics on a booted server: the transaction count per block and the default page, on the real SQL view. */
 import { describe, it, expect, beforeAll } from 'vitest';
 import cds from '@sap/cds';
+import { Blocks, Transactions, type Block, type Transaction } from '#cds-models/midnight';
 
 const cap = cds.test(__dirname + '/../..');
 
-const BLOCKS = 'midnight.Blocks';
-const TXS = 'midnight.Transactions';
-
-const block = (n: number) => ({
+const block = (n: number): Partial<Block> & { ID: string; height: number } => ({
     ID: cds.utils.uuid(), hash: n.toString(16).padStart(64, '0'), height: n, protocolVersion: 1, timestamp: 1_700_000_000 + n
 });
-const tx = (of: { ID: string; height: number }, n: number) => ({
+const tx = (of: { ID: string; height: number }, n: number): Partial<Transaction> => ({
     ID: cds.utils.uuid(), block_ID: of.ID, blockHeight: of.height, indexInBlock: n, extrinsicHash: cds.utils.uuid().replace(/-/g, '').padEnd(64, '0'),
     protocolVersion: 1, transactionType: 'REGULAR'
 });
@@ -23,10 +18,10 @@ describe('BlockStatistics', () => {
 
     beforeAll(async () => {
         const db = await cds.connect.to('db');
-        await db.run(cds.ql.DELETE.from(TXS));
-        await db.run(cds.ql.DELETE.from(BLOCKS));
-        await db.run(cds.ql.INSERT.into(BLOCKS).entries(blocks));
-        await db.run(cds.ql.INSERT.into(TXS).entries([tx(blocks[1], 0), tx(blocks[1], 1), tx(blocks[2], 0)]));
+        await db.run(cds.ql.DELETE.from(Transactions));
+        await db.run(cds.ql.DELETE.from(Blocks));
+        await db.run(cds.ql.INSERT.into(Blocks).entries(blocks));
+        await db.run(cds.ql.INSERT.into(Transactions).entries([tx(blocks[1], 0), tx(blocks[1], 1), tx(blocks[2], 0)]));
     });
 
     it('counts the transactions of each block, zero included', async () => {

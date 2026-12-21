@@ -1,19 +1,6 @@
-/**
- * The auth layout of the services with an anonymous operation, checked on the
- * compiled model.
- *
- * CAP authorizes the SERVICE before it looks at the operation (`authorize` in
- * @sap/cds lib/srv/protocols/http.js): a service without a service-level
- * `@requires` is implicitly `authenticated-user` under NODE_ENV=production, so
- * an operation-level `@requires: 'any'` can never open a single operation on
- * such a service — anonymous callers get the 401 challenge first. Seen live on
- * 0.24.1 behind ODATANO ACCESS: the gateway's credential-free probe of
- * `/odata/v4/midnight-indexer/getLiveness()` answered 401. The layout is therefore:
- * service `any`, every element restricted on its own, exactly the anonymous
- * operations `any`. The integration suite runs its unauthenticated requests as
- * a privileged user and cannot catch a regression here, so this test pins the
- * model shape.
- */
+/** CAP authorizes the service before the operation, so a service without `@requires` needs an authenticated user in production,
+ *  whatever the operation says. Each service with an anonymous operation is `any`, every element is restricted on its own, and only
+ *  the anonymous operations are `any`. Booted tests run as a privileged user and cannot see this, so the compiled model is checked. */
 
 import cds from '@sap/cds';
 import path from 'path';
@@ -25,12 +12,8 @@ async function definitionsOf(file: string): Promise<Record<string, Def>> {
     return csn.definitions as unknown as Record<string, Def>;
 }
 
-/**
- * The service is `any`; every own entity / action / function (auto-exposed
- * entities excepted: CAP answers a direct request on them with 405 and
- * authorizes navigations on the right-most exposed entity) carries `@requires`
- * or `@restrict`; exactly `anonymous` may be 'any'.
- */
+/** The service is `any`, and every own element carries `@requires` or `@restrict`. Only `anonymous` may be 'any'.
+ *  Auto-exposed entities are left out: CAP answers them with 405 and checks a navigation on the last exposed entity. */
 function expectServiceAnyElementAuth(defs: Record<string, Def>, svc: string, anonymous: string[]): void {
     const service = defs[svc]!;
     expect(service.kind).toBe('service');

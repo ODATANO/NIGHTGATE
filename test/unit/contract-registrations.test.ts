@@ -1,15 +1,13 @@
-/**
- * Runtime contract registration: validation, path containment, config-floor
- * protection, persistence, boot-time load. A tiny real artifact fixture in a
- * temp root drives the module import and the generation digest; the DB is a fake capturing CQN.
- */
+/** Contract registration at runtime: validation, path containment, the config floor, storage and the load at start.
+ *  A small real artifact in a temp root drives the import and the digest. The database is a fake that records the queries. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
-        log: vi.fn(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() })),
+        log: mockedCdsLog(),
         ql: {
             UPSERT: { into: (entity: string) => ({ entries: (row: any) => ({ UPSERT: { into: entity, entries: [row] } }) }) },
             DELETE: { from: (entity: string) => ({ where: (w: any) => ({ DELETE: { from: entity, where: w } }) }) },
@@ -70,21 +68,20 @@ beforeEach(() => {
     clearRegistry();
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-contracts-'));
     outside = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-outside-'));
-    process.env.NIGHTGATE_CONTRACTS_DIR = root;
+    vi.stubEnv('NIGHTGATE_CONTRACTS_DIR', root);
 });
 afterEach(() => {
-    delete process.env.NIGHTGATE_CONTRACTS_DIR;
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
 });
 
 describe('allowedContractRoots', () => {
-    it('reads NIGHTGATE_CONTRACTS_DIR (path-delimited) and defaults to the package and cwd contracts/', () => {
+    it('reads NIGHTGATE_CONTRACTS_DIR, split by the path delimiter, and defaults to contracts/ in the working directory', () => {
         expect(allowedContractRoots()).toEqual([path.resolve(root)]);
-        process.env.NIGHTGATE_CONTRACTS_DIR = `${root}${path.delimiter}${outside}`;
+        vi.stubEnv('NIGHTGATE_CONTRACTS_DIR', `${root}${path.delimiter}${outside}`);
         expect(allowedContractRoots()).toEqual([path.resolve(root), path.resolve(outside)]);
-        delete process.env.NIGHTGATE_CONTRACTS_DIR;
-        expect(allowedContractRoots().every(r => r.endsWith('contracts'))).toBe(true);
+        vi.stubEnv('NIGHTGATE_CONTRACTS_DIR', undefined);
+        expect(allowedContractRoots()).toEqual([path.resolve(process.cwd(), 'contracts')]);
     });
 });
 
@@ -125,6 +122,53 @@ describe('validateRuntimeRegistration', () => {
         await expect(validateRuntimeRegistration({ name: 'noclass', privateStateId: 'ps', ...noClass })).rejects.toThrow(/Contract/);
         const broken = writeArtifact(path.join(root, 'broken'), { body: 'throw new Error("boom at import");\n' });
         await expect(validateRuntimeRegistration({ name: 'broken', privateStateId: 'ps', ...broken })).rejects.toThrow(/does not import/);
+    });
+
+    it('refuses a zk directory without the compiler manifest, because nothing proves from it', async () => {
+        const a = writeArtifact(path.join(root, 'no-manifest'), { noManifest: true });
+        await expect(validateRuntimeRegistration({ name: 'no-manifest', privateStateId: 'ps', ...a }))
+            .rejects.toMatchObject({ status: 400, message: expect.stringMatching(/no compiler\/contract-manifest\.json/) });
+    });
+
+    it('a regular FILE named zkir does not pass validation', async () => {
+        const a = writeArtifact(path.join(root, 'zkir-file'));
+        fs.rmSync(path.join(a.zkConfigPath, 'zkir'), { recursive: true, force: true });
+        fs.writeFileSync(path.join(a.zkConfigPath, 'zkir'), 'not a directory');
+        await expect(validateRuntimeRegistration({ name: 'zkir-file', privateStateId: 'ps', ...a })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/no zkir\/ directory/) });
+    });
+
+    it('a worker that cannot even be constructed reports the error instead of a ReferenceError from the timer', async () => {
+        // a function in workerData is not structured-cloneable: the Worker constructor throws synchronously
+        const out = await probeArtifactModule({ toString() { return 'x'; }, fn() { /* not cloneable */ } } as any);
+        expect(out.ok).toBe(false);
+        expect(String(out.error)).not.toMatch(/ReferenceError|before initialization/);
+    });
+
+    it('validation imports the artifact in a disposable worker: no module of it stays in this process', async () => {
+        const a = writeArtifact(path.join(root, 'probe'));
+        const probe = await probeArtifactModule(a.artifactPath);
+        expect(probe).toEqual({ ok: true, hasContract: true, error: undefined });
+        fs.writeFileSync(a.artifactPath, 'exports.NotAContract = 1;\n');
+        expect(await probeArtifactModule(a.artifactPath)).toMatchObject({ ok: true, hasContract: false });
+        fs.writeFileSync(a.artifactPath, 'this is not javascript (\n');
+        expect(await probeArtifactModule(a.artifactPath)).toMatchObject({ ok: false, hasContract: false });
+        expect(await probeArtifactModule(path.join(root, 'missing.cjs'))).toMatchObject({ ok: false });
+    });
+
+    it('an artifact outside the package resolves bare imports from this runtime (no node_modules of its own)', async () => {
+        // os.tmpdir() has no node_modules chain; the probe copies the module next
+        // to a link to the process's node_modules, like the worker's snapshots.
+        fs.mkdirSync(path.join(outside, 'esm'), { recursive: true });
+        const artifactPath = path.join(outside, 'esm', 'index.mjs');
+        fs.writeFileSync(artifactPath, "import 'ws';\nexport class Contract {}\n");
+        const probeDirs = () => fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('nightgate-artifact-probe-'));
+        const before = new Set(probeDirs());
+        expect(await probeArtifactModule(artifactPath)).toEqual({ ok: true, hasContract: true, error: undefined });
+        const cjsPath = path.join(outside, 'esm', 'index.cjs');
+        fs.writeFileSync(cjsPath, "require('ws');\nexports.Contract = class Contract {};\n");
+        expect(await probeArtifactModule(cjsPath)).toEqual({ ok: true, hasContract: true, error: undefined });
+        // Nothing of these probes stays behind. Other processes may hold probe directories of their own.
+        expect(probeDirs().filter(n => !before.has(n))).toEqual([]);
     });
 });
 
@@ -208,67 +252,19 @@ describe('registerContractAtRuntime / unregisterContractAtRuntime', () => {
         const rootB = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-roots-b-'));
         const linkToB = path.join(os.tmpdir(), `ng-roots-link-${process.pid}-${Date.now()}`);
         fs.symlinkSync(rootB, linkToB, process.platform === 'win32' ? 'junction' : 'dir');
-        const saved = process.env.NIGHTGATE_CONTRACTS_DIR;
         try {
             const b = writeArtifact(path.join(rootB, 'second'), { prover: true });
             // rootB is only reachable through the link: canonical roots still contain the real path
-            process.env.NIGHTGATE_CONTRACTS_DIR = [rootA, linkToB].join(path.delimiter);
+            vi.stubEnv('NIGHTGATE_CONTRACTS_DIR', [rootA, linkToB].join(path.delimiter));
             const db = fakeDb();
             const out = await registerContractAtRuntime(db, { name: 'in-second-root', privateStateId: 'ps', artifactPath: 'second/contract/index.cjs', zkConfigPath: 'second' });
             expect(out.artifactPath).toBe(fs.realpathSync(b.artifactPath));
             expect(out.source).toBe('runtime');
         } finally {
-            if (saved === undefined) delete process.env.NIGHTGATE_CONTRACTS_DIR; else process.env.NIGHTGATE_CONTRACTS_DIR = saved;
             fs.rmSync(linkToB, { recursive: true, force: true });
             fs.rmSync(rootA, { recursive: true, force: true });
             fs.rmSync(rootB, { recursive: true, force: true });
         }
-    });
-
-    it('refuses a zk directory without the compiler manifest, because nothing proves from it', async () => {
-        const a = writeArtifact(path.join(root, 'no-manifest'), { noManifest: true });
-        await expect(validateRuntimeRegistration({ name: 'no-manifest', privateStateId: 'ps', ...a }))
-            .rejects.toMatchObject({ status: 400, message: expect.stringMatching(/no compiler\/contract-manifest\.json/) });
-    });
-
-    it('a regular FILE named zkir does not pass validation', async () => {
-        const a = writeArtifact(path.join(root, 'zkir-file'));
-        fs.rmSync(path.join(a.zkConfigPath, 'zkir'), { recursive: true, force: true });
-        fs.writeFileSync(path.join(a.zkConfigPath, 'zkir'), 'not a directory');
-        await expect(validateRuntimeRegistration({ name: 'zkir-file', privateStateId: 'ps', ...a })).rejects.toMatchObject({ status: 400, message: expect.stringMatching(/no zkir\/ directory/) });
-    });
-
-    it('a worker that cannot even be constructed reports the error instead of a ReferenceError from the timer', async () => {
-        // a function in workerData is not structured-cloneable: the Worker constructor throws synchronously
-        const out = await probeArtifactModule({ toString() { return 'x'; }, fn() { /* not cloneable */ } } as any);
-        expect(out.ok).toBe(false);
-        expect(String(out.error)).not.toMatch(/ReferenceError|before initialization/);
-    });
-
-    it('validation imports the artifact in a disposable worker: no module of it stays in this process', async () => {
-        const a = writeArtifact(path.join(root, 'probe'));
-        const probe = await probeArtifactModule(a.artifactPath);
-        expect(probe).toEqual({ ok: true, hasContract: true, error: undefined });
-        fs.writeFileSync(a.artifactPath, 'exports.NotAContract = 1;\n');
-        expect(await probeArtifactModule(a.artifactPath)).toMatchObject({ ok: true, hasContract: false });
-        fs.writeFileSync(a.artifactPath, 'this is not javascript (\n');
-        expect(await probeArtifactModule(a.artifactPath)).toMatchObject({ ok: false, hasContract: false });
-        expect(await probeArtifactModule(path.join(root, 'missing.cjs'))).toMatchObject({ ok: false });
-    });
-
-    it('an artifact outside the package resolves bare imports from this runtime (no node_modules of its own)', async () => {
-        // os.tmpdir() has no node_modules chain; the probe copies the module next
-        // to a link to the process's node_modules, like the worker's snapshots.
-        fs.mkdirSync(path.join(outside, 'esm'), { recursive: true });
-        const artifactPath = path.join(outside, 'esm', 'index.mjs');
-        fs.writeFileSync(artifactPath, "import 'ws';\nexport class Contract {}\n");
-        expect(await probeArtifactModule(artifactPath)).toEqual({ ok: true, hasContract: true, error: undefined });
-        const cjsPath = path.join(outside, 'esm', 'index.cjs');
-        fs.writeFileSync(cjsPath, "require('ws');\nexports.Contract = class Contract {};\n");
-        expect(await probeArtifactModule(cjsPath)).toEqual({ ok: true, hasContract: true, error: undefined });
-        // nothing of the probe stays behind
-        const leftovers = fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('nightgate-artifact-probe-'));
-        expect(leftovers).toEqual([]);
     });
 
     it('unregister removes memory + row', async () => {

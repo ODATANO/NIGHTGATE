@@ -1,16 +1,14 @@
 // Actions that store document hashes on-chain, verify them, register documents and remove them.
-// SPDX-License-Identifier: Apache-2.0
-import cds from '@sap/cds';
+import cds, { type ActionRequest } from '@sap/cds';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
-import { type NightgateNetwork, VALID_NIGHTGATE_NETWORKS } from '../../utils/nightgate-config';
+import { isNightgateNetwork } from '../../utils/nightgate-config';
 import { startJob } from '../background-jobs';
-import { vaultRef, liveProviderConfigured } from '../verify-state';
+import { vaultRef, liveProviderConfigured, runVerify } from '../verify-state';
 import { agentOutputProducedAt } from '../document-proof';
 import { Documents, type Document } from '#cds-models/midnight';
 import type { Row } from '../../utils/db-types';
-import type { ActionRequest } from '@sap/cds';
-import { facadeConfigFromEnv, recordedNetworkId, artifactDigestOrNull, rejectIfMainnetBlocked, runSubmission, startJobWithRows, landedOnChain } from './common';
+import { facadeConfigFromEnv, recordedNetworkId, artifactDigestOrNull, rejectIfMainnetBlocked, runSubmission, startJobWithRows, landedOnChain, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import { anchorDocument, purgeExpired, registerDocument, retractAttestation, verifyDocument } from '#cds-models/NightgateService';
 import { checkRateClass } from '../../utils/rate-classes';
@@ -93,7 +91,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                     op: 'anchorDocument', anchorId, payloadHash: data.payloadHash!.toLowerCase(),
                     metadataHash: bytesToHex(metadataHashBytes), attesterId, contractAddress: data.contractAddress!,
                     contractName: compiledRef, sponsorSessionId: sponsor?.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             }));
             const stableAnchorId = job.originalRequest?.anchorId ?? anchorId;
             return { jobId: job.jobId, status: job.status, anchorId: stableAnchorId, attesterId };
@@ -125,9 +123,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             return req.reject(400, 'contractName does not match the artifact this document was anchored with');
         }
         const effectiveArtifact = recordedArtifact ?? contractName;
-        const recordedNetwork = doc.network && (VALID_NIGHTGATE_NETWORKS as readonly string[]).includes(doc.network)
-            ? doc.network as NightgateNetwork
-            : undefined;
+        const recordedNetwork = isNightgateNetwork(doc.network) ? doc.network : undefined;
 
         const hashMatches = doc.payloadHash?.toLowerCase() === payloadHash.toLowerCase();
         const anchoredOk = Boolean(doc.anchoredTxHash);
@@ -140,10 +136,12 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
         if (anchoredOk && hashMatches) {
             included = await landedOnChain(db, doc.anchoredTxHash);
             if (effectiveContract && doc.attesterId && liveProviderConfigured(recordedNetwork)) {
-                stateChecked = true;
-                current = await verifyDocumentViaState(
-                    effectiveContract, doc.attesterId, doc.payloadHash, effectiveArtifact, recordedNetwork,
-                    doc.artifactDigest ?? null);
+                const attesterId = doc.attesterId;
+                const reading = await runVerify(req, () => verifyDocumentViaState(
+                    effectiveContract, attesterId, doc.payloadHash, effectiveArtifact, recordedNetwork,
+                    doc.artifactDigest ?? null));
+                stateChecked = reading !== null;
+                current = reading === true;
             }
         }
 
@@ -151,10 +149,10 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             verified: hashMatches && anchoredOk && stateChecked && current,
             included,
             stateChecked,
-            anchoredTxHash: doc.anchoredTxHash ?? '',
+            anchoredTxHash: doc.anchoredTxHash ?? null,
             anchoredAt: doc.anchoredAt ?? null,
             // Only returned on a match, so a document id alone does not reveal the hash.
-            payloadHash: hashMatches ? doc.payloadHash ?? '' : ''
+            payloadHash: hashMatches ? doc.payloadHash ?? null : null
         };
     });
 
@@ -206,7 +204,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                     op: 'registerDocument', documentId: documentIdLc, ownerId: ownerIdLc, mode,
                     contractAddress: contractAddressLc, contractName: compiledRef,
                     sponsorSessionId: sponsor?.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             });
 
             return { jobId: job.jobId, status: job.status };
@@ -237,7 +235,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 grantId: req.agentGrant?.ID,
                 commandVersion: 1,
                 encryptCommand: true,
-                command: { op: 'retract', mode, key: keyLc, attesterId, contractAddress: contractAddressLc, contractName: compiledRef, sponsorSessionId: sponsor?.sponsorSessionId }
+                command: { op: 'retract', mode, key: keyLc, attesterId, contractAddress: contractAddressLc, contractName: compiledRef, sponsorSessionId: sponsor?.sponsorSessionId } satisfies ContractCommandV1
             });
             return { jobId: job.jobId, status: job.status };
         });

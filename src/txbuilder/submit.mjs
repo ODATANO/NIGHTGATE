@@ -1,18 +1,15 @@
 // Helpers for callers that pay their own DUST fee and submit to the node themselves, without a sponsor.
 // Transactions go over WebSocket, because the node's HTTP gateway rejects large request bodies.
-// SPDX-License-Identifier: Apache-2.0
 
 import { createRequire } from 'node:module';
+import { decodeOffer } from './swap.mjs';
 
 const require = createRequire(import.meta.url);
-const { indexerQuery } = require('../../srv/utils/indexer-graphql.js');
-
-const TX_LANDED_QUERY = 'query($offset: TransactionOffset!) { transactions(offset: $offset) { block { height } ... on RegularTransaction { transactionResult { status segments { id success } } } } }';
-
-const DESERIALIZE_TAGS = [
-    ['signature', 'proof', 'binding'],
-    ['signature', 'proof', 'pre-binding']
-];
+const { indexerQuery, TX_OUTCOME_QUERY, txApplied, txOutcome } = require('../../srv/utils/indexer-graphql.js');
+const {
+    ALREADY_IMPORTED_NODE_CODE, ALREADY_IMPORTED_RE, DUST_RACE_LEDGER_CODES, NODE_TRANSPORT_RE, NO_REPLY_RE, PRE_MEMPOOL_NODE_CODES,
+    STALE_TRANSCRIPT_LEDGER_CODE, isPreMempoolText, ledgerErrorCode, nodeAnswerText
+} = require('../../srv/utils/node-rejects.js');
 
 const toBytes = (input) => {
     if (input instanceof Uint8Array) return input;
@@ -22,16 +19,7 @@ const toBytes = (input) => {
 
 /** Decodes a built transaction from bytes or base64. Accepts sealed and unsealed transactions. */
 export async function deserializeTransaction(bytesOrB64) {
-    const bytes = toBytes(bytesOrB64);
-    const { Transaction } = await import('@midnightntwrk/ledger-v9');
-    let lastError;
-    for (const tags of DESERIALIZE_TAGS) {
-        try {
-            const tx = Transaction.deserialize(...tags, bytes);
-            if (tx) return tx;
-        } catch (e) { lastError = e; }
-    }
-    throw new Error('could not deserialize the transaction (tried binding and pre-binding tags): ' + String(lastError?.message ?? lastError));
+    return (await decodeOffer(toBytes(bytesOrB64))).tx;
 }
 
 /** Returns the transaction's identifiers. Use the last one to look the transaction up in the indexer.
@@ -43,49 +31,71 @@ export function txIds(tx) {
     return Array.from(tx.identifiers(), String);
 }
 
-// Joins the messages of an error and its causes.
-// Source positions like `:12:34` are removed so they are never read as error codes.
+// An error and its causes, outermost first.
+function chainOf(err) {
+    const chain = [];
+    for (let cur = err; chain.length < 8 && cur != null; cur = cur.cause) chain.push(cur);
+    return chain;
+}
+
+// `submitExtrinsic` marks an error of the connection with `transport`. The node gave no answer then.
+const lostConnection = (err) => chainOf(err).some((e) => e?.transport === true);
+
+// The number of the node's JSON-RPC error, or null. Such an error carries `code` and `data`, here and in @polkadot/api.
+function nodeErrorCode(err) {
+    const answer = chainOf(err).find((e) => e instanceof Error && Number.isInteger(e.code) && 'data' in e);
+    return answer ? answer.code : null;
+}
+
+// The messages of an error and its causes, for an error that carries the node's answer only as text.
 function rejectHaystack(err) {
     const parts = [];
-    let cur = err;
-    for (let i = 0; i < 8 && cur != null; i++) {
+    for (const cur of chainOf(err)) {
         parts.push(typeof cur === 'string' ? cur : String(cur.message ?? ''));
         if (Array.isArray(cur.errors)) for (const e of cur.errors.slice(0, 4)) parts.push(String(e?.message ?? ''));
-        cur = cur.cause;
     }
-    return parts.join(' ').replace(/:\d+:\d+/g, '');
+    return nodeAnswerText(parts.join(' '));
 }
 
 /** Whether the node refused the transaction before the mempool (codes 1010, 1014, 1016). No fee was spent.
  *  If the transaction paid its own fee, the wallet's `revertTransaction` frees the coins it reserved. */
 export function isPreMempoolReject(err) {
-    return /\b101[046]\s*:|priority is too low|immediately dropped|invalid transaction/i.test(rejectHaystack(err));
+    if (lostConnection(err)) return false;
+    const code = nodeErrorCode(err);
+    return code === null ? isPreMempoolText(rejectHaystack(err)) : PRE_MEMPOOL_NODE_CODES.has(code);
 }
 
 /** Whether the node says the transaction is already in the pool (code 1013).
  *  After a resend this means the first send worked. Wait for it with `waitLanded`. */
 export function isAlreadyImported(err) {
-    return /\b1013\s*:|already imported/i.test(rejectHaystack(err));
+    if (lostConnection(err)) return false;
+    const code = nodeErrorCode(err);
+    return code === null ? ALREADY_IMPORTED_RE.test(rejectHaystack(err)) : code === ALREADY_IMPORTED_NODE_CODE;
 }
 
 /** Whether the connection failed while sending. The transaction may still have reached the node.
  *  Check with `probeLanded`, then resend the same bytes. Never rebuild, or both transactions may land. */
 export function isTransportFailure(err) {
-    if (isPreMempoolReject(err)) return false;
-    return /disconnected from|Normal Closure|Abnormal Closure|WebSocket is not connected|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|socket hang up|Unable to connect|TimeoutError|TimeoutException|timed? ?out|no reply|no response|request timeout/i
-        .test(rejectHaystack(err));
+    if (lostConnection(err)) return true;
+    if (nodeErrorCode(err) !== null) return false;
+    const text = rejectHaystack(err);
+    if (isPreMempoolText(text)) return false;
+    return NODE_TRANSPORT_RE.test(text) || NO_REPLY_RE.test(text);
 }
 
 /** Maps a node rejection to a kind by its ledger error code. Only 'stale-dust-proof' and 'stale-transcript' are worth a rebuild.
  *  'sequencing' means the batch's call order or gas is not allowed, so send the calls as separate transactions.
  *  After a rejection always build new bytes. Resend the same bytes only after a connection failure. */
 export function classifyNodeReject(err) {
+    // A lost connection is no answer of the node, whatever text the peer closed with.
+    if (lostConnection(err)) return { kind: 'unknown', subCode: null };
     const haystack = rejectHaystack(err);
-    const custom = /custom error:?\s*(\d+)/i.exec(haystack) ?? /\b1010\/(\d+)\b/.exec(haystack);
-    const subCode = custom ? Number(custom[1]) : null;
-    if (subCode !== null) {
-        if (subCode === 104) return { kind: 'stale-transcript', subCode };
-        if ([170, 171, 196].includes(subCode)) return { kind: 'stale-dust-proof', subCode };
+    // A server answer names the ledger error as `1010/N`.
+    const custom = ledgerErrorCode(haystack) ?? /\b1010\/(\d+)\b/.exec(haystack)?.[1] ?? null;
+    const subCode = custom === null ? null : Number(custom);
+    if (custom !== null) {
+        if (custom === STALE_TRANSCRIPT_LEDGER_CODE) return { kind: 'stale-transcript', subCode };
+        if (DUST_RACE_LEDGER_CODES.has(custom)) return { kind: 'stale-dust-proof', subCode };
         if ([138, 173].includes(subCode)) return { kind: 'funds', subCode };
         if ((subCode >= 219 && subCode <= 224) || subCode === 188) return { kind: 'sequencing', subCode };
         if (subCode === 117) return { kind: 'malformed', subCode };
@@ -120,9 +130,18 @@ export function nodeHttpUrlFor(nodeUrl) {
     return u.toString().replace(/\/$/, '');
 }
 
-/** Submits an encoded extrinsic over a new WebSocket and returns its hash. A rejection throws, pass it to `classifyNodeReject`. */
+// Scheme and host of the node. The user part, the path and the query can carry a token, so no message names them.
+function nodeEndpoint(nodeUrl) {
+    let url;
+    try { url = new URL(nodeUrl); } catch { throw new Error('submitExtrinsic: nodeUrl is not a URL'); }
+    return `${url.protocol}//${url.host}`;
+}
+
+/** Submits an encoded extrinsic over a new WebSocket and returns its hash. A rejection throws, pass it to `classifyNodeReject`.
+ *  An error of the connection carries `transport: true`, an answer of the node its `code` and `data`. */
 export function submitExtrinsic(extrinsicHex, { nodeUrl, timeoutMs = 30_000, WebSocketImpl } = {}) {
     if (!nodeUrl) throw new Error('submitExtrinsic: nodeUrl is required (the node WebSocket RPC)');
+    const endpoint = nodeEndpoint(nodeUrl);
     const WsImpl = WebSocketImpl ?? require('ws');
     return new Promise((resolve, reject) => {
         const ws = new WsImpl(nodeUrl);
@@ -160,7 +179,7 @@ export function submitExtrinsic(extrinsicHex, { nodeUrl, timeoutMs = 30_000, Web
         ws.onerror = (ev) => failTransport('websocket error during submit: ' + String(ev?.message ?? ev?.error?.message ?? 'connection failed'));
         // A close before the reply fails at once, without waiting for the timeout.
         ws.onclose = (ev) => failTransport(
-            `disconnected from ${nodeUrl}: ${ev?.code ?? '?'}:: ${ev?.reason || 'socket closed before the submit reply'}; ` +
+            `disconnected from ${endpoint} with close code ${ev?.code ?? 'unknown'} (${ev?.reason || 'socket closed before the submit reply'}); ` +
             'the transaction MAY be in the mempool: probe the indexer for its identifier before resending'
         );
     });
@@ -192,19 +211,14 @@ export async function submitFinalized(tx, { nodeUrl, nodeHttpUrl, timeoutMs = 30
  *  Always check by identifier. Watching the contract address could pick up someone else's call. */
 export async function probeLanded(txId, { indexerHttpUrl, api, fetchFn, timeoutMs = 15_000 } = {}) {
     if (!txId) throw new Error('probeLanded: txId is required (txIds(tx).at(-1))');
-    if (api) return probeLandedOnApi(txId, api);
+    if (api) return probeLandedOnApi(txId, api, timeoutMs);
     if (!indexerHttpUrl) throw new Error('probeLanded: indexerHttpUrl or api is required');
     try {
-        const data = await indexerQuery(indexerHttpUrl, TX_LANDED_QUERY, { variables: { offset: { identifier: String(txId) } }, timeoutMs, fetchFn });
-        const t = data?.transactions?.[0];
-        const height = t?.block?.height;
-        if (height == null) return null;
-        // A landed transaction always has a status. Without one the indexer answer is incomplete.
-        const status = t?.transactionResult?.status;
-        if (status == null) return null;
-        const segments = t.transactionResult.segments;
-        const failedSegments = Array.isArray(segments) ? segments.filter((s) => s?.success === false).map((s) => Number(s.id)) : [];
-        return { height: String(height), status: String(status), failedSegments, applied: status === 'SUCCESS' };
+        const data = await indexerQuery(indexerHttpUrl, TX_OUTCOME_QUERY, { variables: { offset: { identifier: String(txId) } }, timeoutMs, fetchFn });
+        // Without a known ledger result nothing is settled.
+        const found = txOutcome(data?.transactions?.[0]);
+        if (found?.applied == null) return null;
+        return { height: String(found.height), status: found.status, failedSegments: found.failedSegments, applied: found.applied };
     } catch (err) {
         // An indexer that refuses, is gone or does not exist will never know the transaction. An outage reads as unknown.
         if (INDEXER_NEVER_ANSWERS.has(Number(err?.status))) throw err;
@@ -217,21 +231,29 @@ const REFUSED_STATUSES = new Set([400, 401, 403]);
 // The same for an indexer, plus a wrong path (404) and a decommissioned one (410).
 const INDEXER_NEVER_ANSWERS = new Set([...REFUSED_STATUSES, 404, 410]);
 
-/** The same question to a NIGHTGATE server. An outage or a busy server reads as unknown, a refusal is thrown. */
-async function probeLandedOnApi(txId, api) {
+const NO_ANSWER = Symbol('no answer in time');
+
+/** The same question to a NIGHTGATE server. An outage, a busy server or no answer within `timeoutMs` reads as unknown, a refusal is thrown. */
+async function probeLandedOnApi(txId, api, timeoutMs) {
     const { apiClientFor } = await import('./api-provider.mjs');
     const client = apiClientFor(api);
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, NO_ANSWER); });
     let found;
     try {
-        found = await client.transactionByTxId(txId);
+        found = await Promise.race([client.transactionByTxId(txId), late]);
     } catch (err) {
         if (REFUSED_STATUSES.has(Number(err?.status))) throw err;
         return null;
+    } finally {
+        clearTimeout(timer);
     }
+    if (found === NO_ANSWER) return null;
     // The server knows the transaction before its result; without the result nothing is settled.
-    if (!found || found.status == null || found.blockHeight == null) return null;
+    const applied = txApplied(found?.status);
+    if (applied === null || found.blockHeight == null) return null;
     const failedSegments = Array.isArray(found.failedSegments) ? found.failedSegments.map(Number) : [];
-    return { height: String(found.blockHeight), status: String(found.status), failedSegments, applied: found.status === 'SUCCESS', txHash: found.txHash ?? undefined };
+    return { height: String(found.blockHeight), status: String(found.status), failedSegments, applied, txHash: found.txHash ?? undefined };
 }
 
 /** Calls `probeLanded` at least once, until the transaction is found or `timeoutMs` has passed.

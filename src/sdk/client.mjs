@@ -1,10 +1,12 @@
 // HTTP client for a hosted NIGHTGATE server. Each server action is a function here.
 // Write actions run as background jobs and return `{ jobId, status }`. `waitForJob` polls until the job ends.
-// SPDX-License-Identifier: Apache-2.0
 
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 
 export { verifyReceipt } from './receipt.mjs';
+
+const { bareHex } = createRequire(import.meta.url)('../../srv/utils/hex-patterns.js');
 
 /** Error of a failed server call, with the server's status and error code. `retryAfterSeconds` comes from `Retry-After` when the server sent it. */
 export class NightgateApiError extends Error {
@@ -27,8 +29,17 @@ export const RETRYABLE_ERROR_CODES = new Set([
     // retryable-codes:end
 ]);
 
+/** Codes of a failed job that a new job may overcome. Written by `npm run errors:table` like the list above. */
+const RETRYABLE_JOB_CODES = new Set([
+    // retryable-job-codes:start
+    'NETWORK_OR_TIMEOUT', 'POOL_INVALID', 'SPONSOR_POLICY_UNAVAILABLE', 'SUBMIT_INTENT_TIMEOUT',
+    'WORKER_ROTATING'
+    // retryable-job-codes:end
+]);
+
 /** Whether a failed call may be retried unchanged. Uses the server's error code, else the HTTP status. Network errors are retryable.
- *  A write that carries `idempotencyKey` got no answer of the server itself and may have started its job: repeat it with that key, never unchanged. */
+ *  A failed job counts by its code. A job in `reconciliation_required` never does, because it may be on chain.
+ *  False for a write that got no answer of the server itself and carries `idempotencyKey`: repeat that one with the key. */
 export function isRetryable(err) {
     const mayHaveStarted = typeof err?.idempotencyKey === 'string';
     if (err instanceof NightgateApiError) {
@@ -36,7 +47,7 @@ export function isRetryable(err) {
         // An answer without a server code comes from something in between, which may have passed the request on.
         return mayHaveStarted ? err.status === 429 : [429, 502, 503, 504].includes(err.status);
     }
-    if (err instanceof NightgateJobError) return false;
+    if (err instanceof NightgateJobError) return err.job?.status === 'failed' && RETRYABLE_JOB_CODES.has(err.job?.errorCode);
     if (mayHaveStarted) return false;
     return gotNoAnswer(err);
 }
@@ -75,23 +86,6 @@ function odataLiteral(value) {
     if (typeof value === 'bigint') return value.toString();
     if (value && typeof value === 'object' && value.$int64) return value.$int64;
     return `'${String(value).replace(/'/g, "''")}'`;
-}
-
-/** Lowercase hex without `0x`, the form the server stores addresses and identifiers in. */
-function hexOf(value) {
-    return String(value).trim().toLowerCase().replace(/^0x/, '');
-}
-
-/** A JSON list of strings as the server stores it, or an array already. Anything else is empty. */
-function parseStringList(raw) {
-    if (Array.isArray(raw)) return raw.map(String);
-    if (typeof raw !== 'string' || !raw) return [];
-    try {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed.map(String) : [];
-    } catch {
-        return [];
-    }
 }
 
 function stripODataNoise(payload) {
@@ -302,19 +296,19 @@ export function connect(opts) {
     function contractStateAt({ contractAddress, height } = {}) {
         if (!contractAddress) throw new Error('contractStateAt: contractAddress is required');
         const at = height == null ? 'null' : odataLiteral(height);
-        return orNull(request('GET', `${service}/ContractStates/stateAt(contractAddress=${odataLiteral(hexOf(contractAddress))},height=${at})`));
+        return orNull(request('GET', `${service}/ContractStates/stateAt(contractAddress=${odataLiteral(bareHex(contractAddress))},height=${at})`));
     }
 
     /** Where a transaction landed, by one of its ledger identifiers. Null while the server has not indexed it. */
     function transactionByTxId(txId) {
         if (!txId) throw new Error('transactionByTxId: txId is required');
-        return orNull(callFunction('Transactions/byTxId', { txId: hexOf(txId) }));
+        return orNull(callFunction('Transactions/byTxId', { txId: bareHex(txId) }));
     }
 
     /** The serialized ledger transaction as base64, or null while the server has not indexed it. */
     async function ledgerTransaction(hash) {
         if (!hash) throw new Error('ledgerTransaction: hash is required');
-        return (await orNull(callFunction('Transactions/ledgerTransaction', { hash: hexOf(hash) })))?.ledgerTransaction ?? null;
+        return (await orNull(callFunction('Transactions/ledgerTransaction', { hash: bareHex(hash) })))?.ledgerTransaction ?? null;
     }
 
     /** The ledger parameters in effect at `height`, or at the chain tip. `ledgerParameters` is base64. Null when the server does not know them. */
@@ -353,13 +347,12 @@ export function connect(opts) {
     /** The transaction that deployed the contract, or null while the server has not indexed it. */
     async function contractDeploy(contractAddress) {
         if (!contractAddress) throw new Error('contractDeploy: contractAddress is required');
-        const filter = `contractAddress eq ${odataLiteral(hexOf(contractAddress))} and actionType eq 'DEPLOY'`;
+        const filter = `contractAddress eq ${odataLiteral(bareHex(contractAddress))} and actionType eq 'DEPLOY'`;
         const expand = '$expand=transaction($expand=block,transactionResult($expand=segments))';
         const page = await request('GET', `${service}/ContractActions?$filter=${encodeURIComponent(filter)}&${expand}&$top=1`);
         const action = Array.isArray(page?.value) ? page.value[0] : undefined;
         const tx = action?.transaction;
         if (!tx?.block) return null;
-        const identifiers = parseStringList(tx.identifiers);
         const segments = tx.transactionResult?.segments ?? [];
         return {
             extrinsicHash: tx.extrinsicHash,
@@ -369,9 +362,7 @@ export function connect(opts) {
             blockTimestamp: Number(tx.block.timestamp),
             protocolVersion: Number(tx.block.protocolVersion),
             status: tx.transactionResult?.status ?? null,
-            failedSegments: segments.filter(s => s?.success === false).map(s => Number(s.segmentId)),
-            identifiers,
-            txId: action.actionIndex != null ? identifiers[Number(action.actionIndex)] : undefined
+            failedSegments: segments.filter(s => s?.success === false).map(s => Number(s.segmentId))
         };
     }
 

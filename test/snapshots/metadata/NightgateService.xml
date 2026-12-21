@@ -186,7 +186,7 @@
         <Property Name="dustConsumed" Type="Edm.String" MaxLength="78"/>
         <Property Name="hasProof" Type="Edm.Boolean"/>
         <Property Name="contractAddress" Type="Edm.String" MaxLength="512"/>
-        <Property Name="circuit" Type="Edm.String" MaxLength="100"/>
+        <Property Name="circuit" Type="Edm.String" MaxLength="256"/>
         <Property Name="size" Type="Edm.Int32"/>
         <Property Name="payloadDecode" Type="Edm.String" MaxLength="20"/>
         <Property Name="zswapInputCount" Type="Edm.Int32"/>
@@ -387,15 +387,12 @@
         <Property Name="balance" Type="Edm.Decimal" Precision="20" Scale="0" DefaultValue="0"/>
         <Property Name="utxoCount" Type="Edm.Int32" DefaultValue="0"/>
         <Property Name="firstSeenHeight" Type="Edm.Int64"/>
-        <Property Name="firstSeenAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="lastActivityHeight" Type="Edm.Int64"/>
-        <Property Name="lastActivityAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="txSentCount" Type="Edm.Int32" DefaultValue="0"/>
         <Property Name="txReceivedCount" Type="Edm.Int32" DefaultValue="0"/>
         <Property Name="totalSent" Type="Edm.Decimal" Precision="20" Scale="0" DefaultValue="0"/>
         <Property Name="totalReceived" Type="Edm.Decimal" Precision="20" Scale="0" DefaultValue="0"/>
         <Property Name="lastUpdatedHeight" Type="Edm.Int64"/>
-        <Property Name="lastUpdatedAt" Type="Edm.DateTimeOffset" Precision="7"/>
       </EntityType>
       <EntityType Name="Documents">
         <Key>
@@ -414,7 +411,7 @@
         <Property Name="anchoredAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="userId" Type="Edm.String" MaxLength="200"/>
         <Property Name="contractAddress" Type="Edm.String" MaxLength="512"/>
-        <Property Name="network" Type="Edm.String" MaxLength="30"/>
+        <Property Name="network" Type="Edm.String" MaxLength="32"/>
         <Property Name="contractName" Type="Edm.String" MaxLength="200"/>
         <Property Name="artifactDigest" Type="Edm.String" MaxLength="512"/>
         <Property Name="sessionId" Type="Edm.Guid"/>
@@ -445,7 +442,7 @@
         <Property Name="allowedMask" Type="Edm.Int64"/>
         <Property Name="provenTxHash" Type="Edm.String" MaxLength="512"/>
         <Property Name="provenAt" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Property Name="network" Type="Edm.String" MaxLength="30"/>
+        <Property Name="network" Type="Edm.String" MaxLength="32"/>
         <Property Name="contractName" Type="Edm.String" MaxLength="200"/>
         <Property Name="artifactDigest" Type="Edm.String" MaxLength="512"/>
         <Property Name="userId" Type="Edm.String" MaxLength="200"/>
@@ -535,13 +532,13 @@
         <Property Name="chainHeight" Type="Edm.Int64"/>
       </ComplexType>
       <ComplexType Name="TransactionInclusion">
-        <Property Name="txId" Type="Edm.String" MaxLength="512"/>
-        <Property Name="extrinsicHash" Type="Edm.String"/>
+        <Property Name="txId" Type="Edm.String" MaxLength="512" Nullable="false"/>
+        <Property Name="extrinsicHash" Type="Edm.String" Nullable="false"/>
         <Property Name="txHash" Type="Edm.String"/>
-        <Property Name="blockHeight" Type="Edm.Int64"/>
-        <Property Name="blockHash" Type="Edm.String"/>
+        <Property Name="blockHeight" Type="Edm.Int64" Nullable="false"/>
+        <Property Name="blockHash" Type="Edm.String" Nullable="false"/>
         <Property Name="status" Type="Edm.String"/>
-        <Property Name="failedSegments" Type="Collection(Edm.Int32)" Nullable="true"/>
+        <Property Name="failedSegments" Type="Collection(Edm.Int32)" Nullable="false"/>
       </ComplexType>
       <ComplexType Name="TransactionLedgerBytes">
         <Property Name="extrinsicHash" Type="Edm.String"/>
@@ -569,19 +566,19 @@
         <Property Name="resetsAt" Type="Edm.DateTimeOffset" Precision="7"/>
       </ComplexType>
       <ComplexType Name="Receipt">
-        <Property Name="payload" Type="Edm.String"/>
-        <Property Name="signature" Type="Edm.String"/>
-        <Property Name="publicKey" Type="Edm.String"/>
-        <Property Name="algorithm" Type="Edm.String"/>
+        <Property Name="payload" Type="Edm.String" Nullable="false"/>
+        <Property Name="signature" Type="Edm.String" MaxLength="512" Nullable="false"/>
+        <Property Name="publicKey" Type="Edm.String" MaxLength="512" Nullable="false"/>
+        <Property Name="algorithm" Type="Edm.String" Nullable="false"/>
       </ComplexType>
       <ComplexType Name="ContractStateSnapshot">
-        <Property Name="contractAddress" Type="Edm.String" MaxLength="512"/>
+        <Property Name="contractAddress" Type="Edm.String" MaxLength="512" Nullable="false"/>
         <Property Name="height" Type="Edm.Int64"/>
         <Property Name="state" Type="Edm.String"/>
         <Property Name="zswapState" Type="Edm.String"/>
         <Property Name="stateHash" Type="Edm.String"/>
         <Property Name="zswapStateHash" Type="Edm.String"/>
-        <Property Name="source" Type="Edm.String" MaxLength="10"/>
+        <Property Name="source" Type="Edm.String" MaxLength="10" Nullable="false"/>
         <Property Name="verified" Type="Edm.Boolean"/>
         <Property Name="blockHash" Type="Edm.String"/>
         <Property Name="ledgerParameters" Type="Edm.String"/>
@@ -590,14 +587,14 @@
       </ComplexType>
       <ComplexType Name="ProofField">
         <Property Name="field" Type="Edm.String"/>
-        <Property Name="kind" Type="Edm.String"/>
+        <Property Name="kind" Type="NightgateService.FieldKind"/>
         <Property Name="scale" Type="Edm.Int32"/>
       </ComplexType>
       <ComplexType Name="PreparedField">
         <Property Name="field" Type="Edm.String"/>
         <Property Name="fieldKey" Type="Edm.String"/>
-        <Property Name="kind" Type="Edm.String"/>
-        <Property Name="value" Type="Edm.String"/>
+        <Property Name="kind" Type="NightgateService.FieldKind"/>
+        <Property Name="value" Type="Edm.String" MaxLength="78"/>
         <Property Name="valueDigest" Type="Edm.String"/>
         <Property Name="salt" Type="Edm.String"/>
         <Property Name="siblings" Type="Collection(NightgateService.Hex64)" Nullable="true"/>
@@ -606,11 +603,11 @@
       <ComplexType Name="SchemaSlot">
         <Property Name="fieldKey" Type="Edm.String"/>
         <Property Name="kind" Type="Edm.Int32"/>
-        <Property Name="scale" Type="Edm.String"/>
+        <Property Name="scale" Type="Edm.String" MaxLength="78"/>
       </ComplexType>
       <ComplexType Name="SlotOpening">
         <Property Name="present" Type="Edm.Boolean"/>
-        <Property Name="value" Type="Edm.String"/>
+        <Property Name="value" Type="Edm.String" MaxLength="78"/>
         <Property Name="valueDigest" Type="Edm.String"/>
       </ComplexType>
       <ComplexType Name="DocumentOpening">
@@ -646,7 +643,7 @@
         <Property Name="predicate" Type="Edm.String" MaxLength="20"/>
         <Property Name="fieldKey" Type="Edm.String"/>
         <Property Name="threshold" Type="Edm.String" MaxLength="78"/>
-        <Property Name="unit" Type="Edm.String"/>
+        <Property Name="unit" Type="Edm.String" MaxLength="50"/>
         <Property Name="expectedDigest" Type="Edm.String"/>
         <Property Name="setRoot" Type="Edm.String"/>
         <Property Name="payloadHashB" Type="Edm.String"/>
@@ -654,9 +651,9 @@
         <Property Name="k" Type="Edm.Int32"/>
       </ComplexType>
       <ComplexType Name="ChainSegment">
-        <Property Name="segment" Type="Edm.Int32"/>
-        <Property Name="calls" Type="Collection(Edm.String)" Nullable="true"/>
-        <Property Name="applied" Type="Edm.Boolean"/>
+        <Property Name="segment" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="calls" Type="Collection(Edm.String)" Nullable="false"/>
+        <Property Name="applied" Type="Edm.Boolean" Nullable="false"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_anchorDocument">
         <Property Name="jobId" Type="Edm.Guid"/>
@@ -668,9 +665,9 @@
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="included" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="stateChecked" Type="Edm.Boolean" Nullable="false"/>
-        <Property Name="anchoredTxHash" Type="Edm.String" Nullable="false"/>
+        <Property Name="anchoredTxHash" Type="Edm.String"/>
         <Property Name="anchoredAt" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Property Name="payloadHash" Type="Edm.String" Nullable="false"/>
+        <Property Name="payloadHash" Type="Edm.String"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_proveFieldPredicate">
         <Property Name="jobId" Type="Edm.Guid"/>
@@ -713,7 +710,7 @@
         <Property Name="fieldKey" Type="Edm.String"/>
         <Property Name="predicate" Type="Edm.String" MaxLength="20"/>
         <Property Name="threshold" Type="Edm.String" MaxLength="78"/>
-        <Property Name="unit" Type="Edm.String"/>
+        <Property Name="unit" Type="Edm.String" MaxLength="50"/>
         <Property Name="expectedDigest" Type="Edm.String"/>
         <Property Name="setRoot" Type="Edm.String"/>
         <Property Name="attesterIdB" Type="Edm.String"/>
@@ -723,24 +720,24 @@
         <Property Name="provenTxHash" Type="Edm.String"/>
         <Property Name="provenAt" Type="Edm.DateTimeOffset" Precision="7"/>
       </ComplexType>
-      <ComplexType Name="return_NightgateService_verifyAttestation">
+      <ComplexType Name="AttestationVerification">
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="attested" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="contentRootOk" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="schemaOk" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="bindingRegistered" Type="Edm.Boolean" Nullable="false"/>
-        <Property Name="attesterId" Type="Edm.String" Nullable="false"/>
-        <Property Name="payloadHash" Type="Edm.String" Nullable="false"/>
-        <Property Name="recordKey" Type="Edm.String" Nullable="false"/>
-        <Property Name="documentId" Type="Edm.String" Nullable="false"/>
+        <Property Name="attesterId" Type="Edm.String"/>
+        <Property Name="payloadHash" Type="Edm.String"/>
+        <Property Name="recordKey" Type="Edm.String"/>
+        <Property Name="documentId" Type="Edm.String"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
       </ComplexType>
-      <ComplexType Name="return_NightgateService_verifyPredicate">
+      <ComplexType Name="PredicateVerification">
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="proven" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
       </ComplexType>
-      <ComplexType Name="return_NightgateService_verifyDisclosure">
+      <ComplexType Name="DisclosureVerification">
         <Property Name="verified" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="granted" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="level" Type="Edm.Int32"/>
@@ -955,6 +952,7 @@
         <Property Name="registeredNightUtxoCount" Type="Edm.Int32" Nullable="false"/>
         <Property Name="totalNightUtxoCount" Type="Edm.Int32" Nullable="false"/>
         <Property Name="dustUtxoCount" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="dustAvailableCount" Type="Edm.Int32" Nullable="false"/>
         <Property Name="dustPendingCount" Type="Edm.Int32" Nullable="false"/>
         <Property Name="dustPendingValue" Type="Edm.String" MaxLength="78" Nullable="false"/>
         <Property Name="dustRestoreCount" Type="Edm.Int32" Nullable="false"/>
@@ -966,9 +964,9 @@
       <ComplexType Name="return_NightgateService_getWalletSyncProgress">
         <Property Name="known" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="caughtUp" Type="Edm.Boolean" Nullable="false"/>
-        <Property Name="appliedIndex" Type="Edm.String"/>
-        <Property Name="streamTip" Type="Edm.String"/>
-        <Property Name="behindEvents" Type="Edm.String"/>
+        <Property Name="appliedIndex" Type="Edm.Int64"/>
+        <Property Name="streamTip" Type="Edm.Int64"/>
+        <Property Name="behindEvents" Type="Edm.Int64"/>
         <Property Name="eventsPerSecond" Type="Edm.Decimal" Scale="variable"/>
         <Property Name="etaSeconds" Type="Edm.Int32"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
@@ -983,7 +981,7 @@
         <Property Name="staleSeconds" Type="Edm.Int32"/>
         <Property Name="stale" Type="Edm.Boolean"/>
         <Property Name="jobId" Type="Edm.Guid"/>
-        <Property Name="jobStatus" Type="Edm.String"/>
+        <Property Name="jobStatus" Type="Edm.String" MaxLength="32"/>
         <Property Name="restoredFromSnapshot" Type="Edm.Boolean"/>
         <Property Name="snapshotSavedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="facadeBuildStartedAt" Type="Edm.DateTimeOffset" Precision="7"/>
@@ -996,9 +994,9 @@
         <Property Name="dustBalance" Type="Edm.String" MaxLength="78"/>
         <Property Name="unshieldedNight" Type="Edm.String" MaxLength="78"/>
         <Property Name="totalNightUtxoCount" Type="Edm.Int32"/>
-        <Property Name="registeredNightUtxos" Type="Edm.Int32"/>
-        <Property Name="dustNotes" Type="Edm.Int32"/>
-        <Property Name="pendingDustNotes" Type="Edm.Int32"/>
+        <Property Name="registeredNightUtxoCount" Type="Edm.Int32"/>
+        <Property Name="dustAvailableCount" Type="Edm.Int32"/>
+        <Property Name="dustPendingCount" Type="Edm.Int32"/>
         <Property Name="dustRestoreCount" Type="Edm.Int32"/>
         <Property Name="caughtUp" Type="Edm.Boolean"/>
         <Property Name="stale" Type="Edm.Boolean"/>
@@ -1006,7 +1004,7 @@
         <Property Name="lastError" Type="Edm.String"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_estimateSendTokenFee">
-        <Property Name="fee" Type="Edm.String"/>
+        <Property Name="fee" Type="Edm.String" MaxLength="78"/>
         <Property Name="toLedger" Type="Edm.String"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_prepareDocumentProof">
@@ -1091,8 +1089,6 @@
         <Property Name="maxDeploys" Type="Edm.Int32"/>
         <Property Name="maintenanceUpdatesUsed" Type="Edm.Int32"/>
         <Property Name="maxMaintenanceUpdates" Type="Edm.Int32"/>
-        <Property Name="jobsUsedToday" Type="Edm.Int32"/>
-        <Property Name="maxJobsPerDay" Type="Edm.Int32"/>
         <Property Name="dustPaid" Type="Edm.String" MaxLength="78"/>
         <Property Name="limits" Type="NightgateService.return_NightgateService_getGrantUsage_limits"/>
       </ComplexType>
@@ -1108,14 +1104,14 @@
         <Property Name="classes" Type="Collection(NightgateService.RateClassState)" Nullable="true"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_getJobStatus">
-        <Property Name="jobId" Type="Edm.Guid"/>
-        <Property Name="kind" Type="Edm.String" MaxLength="64"/>
-        <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="jobId" Type="Edm.Guid" Nullable="false"/>
+        <Property Name="kind" Type="Edm.String" MaxLength="64" Nullable="false"/>
+        <Property Name="status" Type="Edm.String" MaxLength="32" Nullable="false"/>
         <Property Name="result" Type="NightgateService.cds_Map"/>
         <Property Name="errorCode" Type="Edm.String"/>
         <Property Name="errorMessage" Type="Edm.String"/>
-        <Property Name="attempt" Type="Edm.Int32"/>
-        <Property Name="maxAttempts" Type="Edm.Int32"/>
+        <Property Name="attempt" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="maxAttempts" Type="Edm.Int32" Nullable="false"/>
         <Property Name="submissionId" Type="Edm.Guid"/>
         <Property Name="txId" Type="Edm.String" MaxLength="512"/>
         <Property Name="txHash" Type="Edm.String"/>
@@ -1123,7 +1119,7 @@
         <Property Name="chainFinalizedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
         <Property Name="blockHash" Type="Edm.String"/>
-        <Property Name="chainSegments" Type="Collection(NightgateService.ChainSegment)" Nullable="true"/>
+        <Property Name="chainSegments" Type="Collection(NightgateService.ChainSegment)" Nullable="false"/>
         <Property Name="queuedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="externalExecutionAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="submittedAt" Type="Edm.DateTimeOffset" Precision="7"/>
@@ -1131,6 +1127,7 @@
         <Property Name="finishedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="receipt" Type="NightgateService.Receipt"/>
       </ComplexType>
+      <TypeDefinition Name="FieldKind" UnderlyingType="Edm.String"/>
       <TypeDefinition Name="Hex64" UnderlyingType="Edm.String"/>
       <TypeDefinition Name="HexEncoded" UnderlyingType="Edm.String" MaxLength="512"/>
       <Function Name="ledgerParametersAt" IsBound="true" IsComposable="false">
@@ -1311,7 +1308,7 @@
         <Parameter Name="schemaId" Type="Edm.String"/>
         <Parameter Name="contractName" Type="Edm.String"/>
         <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
-        <ReturnType Type="NightgateService.return_NightgateService_verifyAttestation"/>
+        <ReturnType Type="NightgateService.AttestationVerification"/>
       </Function>
       <Function Name="verifyPredicate" IsBound="false" IsComposable="false">
         <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
@@ -1328,7 +1325,7 @@
         <Parameter Name="k" Type="Edm.Int32"/>
         <Parameter Name="contractName" Type="Edm.String"/>
         <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
-        <ReturnType Type="NightgateService.return_NightgateService_verifyPredicate"/>
+        <ReturnType Type="NightgateService.PredicateVerification"/>
       </Function>
       <Function Name="verifyDisclosure" IsBound="false" IsComposable="false">
         <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
@@ -1338,7 +1335,7 @@
         <Parameter Name="minLevel" Type="Edm.Int32"/>
         <Parameter Name="contractName" Type="Edm.String"/>
         <Parameter Name="network" Type="Edm.String" MaxLength="32"/>
-        <ReturnType Type="NightgateService.return_NightgateService_verifyDisclosure"/>
+        <ReturnType Type="NightgateService.DisclosureVerification"/>
       </Function>
       <Action Name="reindexDisclosures" IsBound="false">
         <Parameter Name="contractAddress" Type="Edm.String" MaxLength="512"/>
@@ -1535,7 +1532,7 @@
       </Function>
       <Action Name="connectWallet" IsBound="false">
         <Parameter Name="viewingKey" Type="Edm.String"/>
-        <Parameter Name="label" Type="Edm.String"/>
+        <Parameter Name="label" Type="Edm.String" MaxLength="100"/>
         <ReturnType Type="NightgateService.return_NightgateService_connectWallet"/>
       </Action>
       <Action Name="disconnectWallet" IsBound="false">
@@ -1633,7 +1630,7 @@
         <Parameter Name="maxJobsPerHour" Type="Edm.Int32"/>
         <Parameter Name="sponsorSessionId" Type="Edm.Guid"/>
         <Parameter Name="validUntil" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Parameter Name="label" Type="Edm.String"/>
+        <Parameter Name="label" Type="Edm.String" MaxLength="100"/>
         <Parameter Name="allowedContracts" Type="Collection(NightgateService.HexEncoded)" Nullable="true"/>
         <Parameter Name="allowedCircuits" Type="Collection(Edm.String)" Nullable="true"/>
         <Parameter Name="allowDeploy" Type="Edm.Boolean"/>
@@ -1650,12 +1647,12 @@
         <Parameter Name="count" Type="Edm.Int32"/>
         <Parameter Name="sessionId" Type="Edm.Guid"/>
         <Parameter Name="allowedActions" Type="Collection(Edm.String)" Nullable="true"/>
-        <Parameter Name="labels" Type="Collection(Edm.String)" Nullable="true"/>
+        <Parameter Name="labels" Type="Collection(Edm.String)" MaxLength="100" Nullable="true"/>
         <Parameter Name="maxJobsPerDay" Type="Edm.Int32"/>
         <Parameter Name="maxJobsPerHour" Type="Edm.Int32"/>
         <Parameter Name="sponsorSessionId" Type="Edm.Guid"/>
         <Parameter Name="validUntil" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Parameter Name="label" Type="Edm.String"/>
+        <Parameter Name="label" Type="Edm.String" MaxLength="97"/>
         <Parameter Name="allowedContracts" Type="Collection(NightgateService.HexEncoded)" Nullable="true"/>
         <Parameter Name="allowedCircuits" Type="Collection(Edm.String)" Nullable="true"/>
         <Parameter Name="allowDeploy" Type="Edm.Boolean"/>
@@ -1674,7 +1671,7 @@
       </Action>
       <Action Name="updateAgentGrant" IsBound="false">
         <Parameter Name="grantId" Type="Edm.Guid"/>
-        <Parameter Name="label" Type="Edm.String"/>
+        <Parameter Name="label" Type="Edm.String" MaxLength="100"/>
         <Parameter Name="allowedActions" Type="Collection(Edm.String)" Nullable="true"/>
         <Parameter Name="maxJobsPerDay" Type="Edm.Int32"/>
         <Parameter Name="maxJobsPerHour" Type="Edm.Int32"/>
@@ -2310,6 +2307,12 @@
       <Annotations Target="NightgateService.ValueBudgetState/used">
         <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
       </Annotations>
+      <Annotations Target="NightgateService.Receipt/signature">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateService.Receipt/publicKey">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
       <Annotations Target="NightgateService.ContractStateSnapshot/contractAddress">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
@@ -2486,6 +2489,32 @@
       <Annotations Target="NightgateService.Documents/contractAddress">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
+      <Annotations Target="NightgateService.Documents/network">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preview"/>
+              <PropertyValue Property="Value" String="preview"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preprod"/>
+              <PropertyValue Property="Value" String="preprod"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="mainnet"/>
+              <PropertyValue Property="Value" String="mainnet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stagenet"/>
+              <PropertyValue Property="Value" String="stagenet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="undeployed"/>
+              <PropertyValue Property="Value" String="undeployed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
       <Annotations Target="NightgateService.Documents/artifactDigest">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
@@ -2628,8 +2657,48 @@
       <Annotations Target="NightgateService.PredicateAttestations/provenTxHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
+      <Annotations Target="NightgateService.PredicateAttestations/network">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preview"/>
+              <PropertyValue Property="Value" String="preview"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preprod"/>
+              <PropertyValue Property="Value" String="preprod"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="mainnet"/>
+              <PropertyValue Property="Value" String="mainnet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stagenet"/>
+              <PropertyValue Property="Value" String="stagenet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="undeployed"/>
+              <PropertyValue Property="Value" String="undeployed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
       <Annotations Target="NightgateService.PredicateAttestations/artifactDigest">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
+      <Annotations Target="NightgateService.FieldKind">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="uint"/>
+              <PropertyValue Property="Value" String="uint"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="bytes"/>
+              <PropertyValue Property="Value" String="bytes"/>
+            </Record>
+          </Collection>
+        </Annotation>
       </Annotations>
       <Annotations Target="NightgateService.ProofField/kind">
         <Annotation Term="Validation.AllowedValues">
@@ -2666,6 +2735,9 @@
           </Collection>
         </Annotation>
       </Annotations>
+      <Annotations Target="NightgateService.PreparedField/value">
+        <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
+      </Annotations>
       <Annotations Target="NightgateService.PreparedField/valueDigest">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
@@ -2678,6 +2750,12 @@
       <Annotations Target="NightgateService.SchemaSlot/kind">
         <Annotation Term="Validation.Minimum" Int="0"/>
         <Annotation Term="Validation.Maximum" Int="2"/>
+      </Annotations>
+      <Annotations Target="NightgateService.SchemaSlot/scale">
+        <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
+      </Annotations>
+      <Annotations Target="NightgateService.SlotOpening/value">
+        <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
       </Annotations>
       <Annotations Target="NightgateService.SlotOpening/valueDigest">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
@@ -3484,6 +3562,8 @@
         </Annotation>
       </Annotations>
       <Annotations Target="NightgateService.listSwapOffers(Edm.String,Edm.String,Edm.String,Edm.Int32,Edm.String,Edm.DateTimeOffset,Edm.Boolean,Edm.Int32)/waitMs">
+        <Annotation Term="Validation.Minimum" Int="0"/>
+        <Annotation Term="Validation.Maximum" Int="25000"/>
         <Annotation Term="Core.OptionalParameter">
           <Record Type="Core.OptionalParameterType"/>
         </Annotation>
@@ -3742,6 +3822,8 @@
         </Annotation>
       </Annotations>
       <Annotations Target="NightgateService.getJobStatus(Edm.Guid,Edm.Guid,Edm.Int32,Edm.Boolean)/waitMs">
+        <Annotation Term="Validation.Minimum" Int="0"/>
+        <Annotation Term="Validation.Maximum" Int="25000"/>
         <Annotation Term="Core.OptionalParameter">
           <Record Type="Core.OptionalParameterType"/>
         </Annotation>
@@ -4058,16 +4140,16 @@
       <Annotations Target="NightgateService.return_NightgateService_verifyPredicateAttestation/provenTxHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateService.return_NightgateService_verifyAttestation/attesterId">
+      <Annotations Target="NightgateService.AttestationVerification/attesterId">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateService.return_NightgateService_verifyAttestation/payloadHash">
+      <Annotations Target="NightgateService.AttestationVerification/payloadHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateService.return_NightgateService_verifyAttestation/recordKey">
+      <Annotations Target="NightgateService.AttestationVerification/recordKey">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
-      <Annotations Target="NightgateService.return_NightgateService_verifyAttestation/documentId">
+      <Annotations Target="NightgateService.AttestationVerification/documentId">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
       <Annotations Target="NightgateService.return_NightgateService_reindexDisclosures/contractAddress">
@@ -5024,11 +5106,62 @@
       <Annotations Target="NightgateService.return_NightgateService_getWalletBalance_shieldedTokens/amount">
         <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
       </Annotations>
+      <Annotations Target="NightgateService.return_NightgateService_getWalletSyncProgress/jobStatus">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="pending"/>
+              <PropertyValue Property="Value" String="pending"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="running"/>
+              <PropertyValue Property="Value" String="running"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="external_execution"/>
+              <PropertyValue Property="Value" String="external_execution"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="submitted"/>
+              <PropertyValue Property="Value" String="submitted"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="reconciliation_required"/>
+              <PropertyValue Property="Value" String="reconciliation_required"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="succeeded"/>
+              <PropertyValue Property="Value" String="succeeded"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="failed"/>
+              <PropertyValue Property="Value" String="failed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
       <Annotations Target="NightgateService.return_NightgateService_getSponsorPoolStatus/dustBalance">
         <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
       </Annotations>
       <Annotations Target="NightgateService.return_NightgateService_getSponsorPoolStatus/unshieldedNight">
         <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
+      </Annotations>
+      <Annotations Target="NightgateService.return_NightgateService_estimateSendTokenFee/fee">
+        <Annotation Term="Validation.Pattern" String="^[0-9]+$"/>
+      </Annotations>
+      <Annotations Target="NightgateService.return_NightgateService_estimateSendTokenFee/toLedger">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="shielded"/>
+              <PropertyValue Property="Value" String="shielded"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="unshielded"/>
+              <PropertyValue Property="Value" String="unshielded"/>
+            </Record>
+          </Collection>
+        </Annotation>
       </Annotations>
       <Annotations Target="NightgateService.return_NightgateService_prepareDocumentProof/payloadHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>

@@ -1,17 +1,10 @@
-/** Removes credentials such as `user:pass@` or `?apikey=` from a URL before it is stored, logged or returned.
+/** Reduces a URL to scheme, host and port before it is stored, logged or returned: the user part, the path and the query can each carry a token.
  *  Strings that are not valid URLs come back unchanged. */
 export function redactUrlCredentials(url: string | undefined | null): string {
     if (!url) return '';
     try {
         const u = new URL(url);
-        if (!u.username && !u.password && !u.search) {
-            // Return the input as is. `URL.toString()` would add a trailing slash and change stored values.
-            return url;
-        }
-        u.username = '';
-        u.password = '';
-        u.search = '';
-        return u.toString();
+        return `${u.protocol}//${u.host}`;
     } catch {
         return url;
     }

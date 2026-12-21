@@ -1,8 +1,7 @@
 // Constants and types for messages between the main thread and the wallet worker.
 // Type imports only, so the main thread never loads the worker's SDK.
-// SPDX-License-Identifier: Apache-2.0
-import type { NightgateErrorPayload } from '../utils/errors';
 import type { ContractCircuitRules } from '../submission/sponsor-policy';
+import type { WorkerRpcErrorPayload } from './worker-rpc/dispatch';
 
 /** The sponsor rules a sponsor call carries into the worker. */
 export interface SponsorPolicyArgs {
@@ -28,14 +27,14 @@ export interface SponsorPolicyArgs {
     allowedUnshieldedTokenTypes?: string[];
 }
 
-/** Methods that hold the session's submit lock. Each reports its tx id to the main thread before sending. */
+/** Methods that hold the session's submit lock. Each but `buildSponsorableTx` sends a tx and reports its id to the main thread first. */
 export const SUBMIT_METHODS: ReadonlySet<string> = new Set([
     'deployContract', 'submitContractCall', 'submitContractCallBatch',
     'registerDustGeneration', 'deregisterDustGeneration',
     'transferToken', 'buildSponsorableTx', 'sponsorFinalizedTx'
 ]);
 
-/** Methods that may send a tx. A worker restart waits for these calls and never repeats them. */
+/** Methods that build or send a tx. A worker restart waits for these calls, and the client never repeats them. */
 export function isSubmittingMethod(method: string): boolean {
     return SUBMIT_METHODS.has(method) || method === 'sponsorUnboundTx';
 }
@@ -63,40 +62,24 @@ export function isSubmitFailureCode(value: unknown): value is SubmitFailureCode 
     return typeof value === 'string' && (SUBMIT_FAILURE_CODES as readonly string[]).includes(value);
 }
 
-/** One call of a batch and where the ledger applies it. Used for `causality` errors. */
-export interface BatchCallStageInfo { name: string; segId: number; stages: string }
-
 export interface SubmitFailureInfo {
     code: SubmitFailureCode;
     ledgerCode?: string;
-    /** Whether the same work may be tried again, by rebuilding or by sending again. */
-    retryable: boolean;
-    calls?: BatchCallStageInfo[];
     /** For `landed-not-applied`: the block the tx landed in. A chain rollback uses it. */
     blockHeight?: number;
 }
 
-/** The worker's error reply. `code` and the fields after it are set only for submitting methods. */
-export interface RpcErrorPayload {
-    name: string;
-    message: string;
-    /** Messages of the nested causes, outermost first. */
-    causes?: string[];
+/** The wallet worker's error reply. Only a submitting method sets the three fields here. */
+export interface RpcErrorPayload extends WorkerRpcErrorPayload {
     code?: SubmitFailureCode;
     ledgerCode?: string;
-    retryable?: boolean;
-    calls?: BatchCallStageInfo[];
     blockHeight?: number;
-    /** Our own coded error, if one is among the causes, so it reaches the main thread intact. */
-    nightgate?: NightgateErrorPayload;
 }
 
 /** The worker's submit error, rebuilt on the main thread. */
 export class WorkerSubmitError extends Error {
     readonly code: SubmitFailureCode;
     readonly ledgerCode?: string;
-    readonly retryable: boolean;
-    readonly calls?: BatchCallStageInfo[];
     readonly blockHeight?: number;
     readonly causes: string[];
     constructor(payload: RpcErrorPayload & { code: SubmitFailureCode }) {
@@ -104,10 +87,8 @@ export class WorkerSubmitError extends Error {
         this.name = payload.name || 'Error';
         this.code = payload.code;
         this.ledgerCode = payload.ledgerCode;
-        this.retryable = payload.retryable === true;
-        this.calls = payload.calls;
         this.blockHeight = Number.isInteger(payload.blockHeight) ? payload.blockHeight : undefined;
-        this.causes = Array.isArray(payload.causes) ? payload.causes : [];
+        this.causes = payload.causes;
     }
 }
 
@@ -119,8 +100,6 @@ export function carriedSubmitFailure(err: unknown): SubmitFailureInfo | null {
     return {
         code: e.code,
         ledgerCode: typeof e.ledgerCode === 'string' ? e.ledgerCode : undefined,
-        retryable: e.retryable === true,
-        calls: Array.isArray(e.calls) ? e.calls as BatchCallStageInfo[] : undefined,
         blockHeight: Number.isInteger(e.blockHeight) ? e.blockHeight as number : undefined
     };
 }

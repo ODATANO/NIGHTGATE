@@ -1,14 +1,12 @@
-/**
- * Sponsor shape policy: platform floor (env or file, hot-reloaded) narrowed by
- * the agent grant. Pure functions plus the file path against a temp directory; no CAP, no worker.
- */
+/** The sponsor policy: the platform floor from the environment or a reloaded file, narrowed by the grant.
+ *  Pure functions and the file path in a temp directory, with no CAP and no worker. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const logger = vi.hoisted(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }));
-vi.mock('@sap/cds', () => {
-    const cds: any = { log: vi.fn(() => logger) };
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
+    const cds: any = { log: mockedCdsLog() };
     cds.default = cds;
     return cds;
 });
@@ -35,19 +33,22 @@ import {
     __resetSponsorPolicyForTests
 } from '../../srv/submission/sponsor-policy';
 import { rateClassLimit } from '../../srv/utils/rate-classes';
+import cds from '@sap/cds';
+
+const logger = vi.mocked(cds.log('nightgate:sponsor-policy'));
 
 const ENV_KEYS = ['NIGHTGATE_PROVE_RATE_LIMIT', 'NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', 'NIGHTGATE_SPONSOR_POLICY_FILE', 'NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES',
     'NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS', 'NIGHTGATE_SPONSOR_ALLOW_DEPLOY', 'NIGHTGATE_SPONSOR_ALLOW_SWAPS', 'NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES'];
 let tmpDir: string;
 
 beforeEach(() => {
-    for (const k of ENV_KEYS) delete process.env[k];
+    for (const k of ENV_KEYS) vi.stubEnv(k, undefined);
     learned.types = [];
     __resetSponsorPolicyForTests();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightgate-policy-'));
 });
 afterEach(() => {
-    for (const k of ENV_KEYS) delete process.env[k];
+    for (const k of ENV_KEYS) vi.stubEnv(k, undefined);
     fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -82,40 +83,20 @@ describe('allowedTokenTypes: raw types, floor opens, grant narrows', () => {
 
     it('env floor: NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES, invalid entries fail closed (503)', () => {
         expect(getGlobalSponsorPolicy().allowedTokenTypes).toEqual([]);
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = `${T1}, 0x${T2}`;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', `${T1}, 0x${T2}`);
         expect(getGlobalSponsorPolicy().allowedTokenTypes).toEqual([T1, T2]);
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = 'wzec';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', 'wzec');
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
     });
 
     it('policy file: allowedTokenTypes is a known key and validated', () => {
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: ['A'], allowedTokenTypes: [T1] }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy().allowedTokenTypes).toEqual([T1]);
         fs.writeFileSync(file, JSON.stringify({ allowedTokenTypes: ['nope'] }));
         __resetSponsorPolicyForTests();
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
-    });
-
-    it('policy file: rateLimits names rate classes and replaces their env counts; an unknown class fails closed', () => {
-        const file = path.join(tmpDir, 'policy.json');
-        fs.writeFileSync(file, JSON.stringify({ allowedContracts: [], rateLimits: { prove: 7 } }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
-        process.env.NIGHTGATE_PROVE_RATE_LIMIT = '99';
-        expect(getGlobalSponsorPolicy().rateLimits).toEqual({ prove: 7 });
-        expect(policyFileRateLimits()).toEqual({ prove: 7 });
-        expect(rateClassLimit('prove')).toBe(7);
-        expect(rateClassLimit('read')).toBe(60);
-        fs.writeFileSync(file, JSON.stringify({ rateLimits: { nope: 1 } }));
-        __resetSponsorPolicyForTests();
-        expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
-        expect(policyFileRateLimits()).toEqual({});
-        expect(rateClassLimit('prove')).toBe(99);
-        fs.writeFileSync(file, JSON.stringify({ rateLimits: { prove: 0 } }));
-        __resetSponsorPolicyForTests();
-        expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
-        expect(rateClassLimit('prove')).toBe(99);
     });
 
     it('effective: a closed floor stays closed whatever the grant says; a grant narrows an open floor', () => {
@@ -130,6 +111,28 @@ describe('allowedTokenTypes: raw types, floor opens, grant narrows', () => {
         expect(effectiveSponsorPolicy(open, { allowedTokenTypes: ['ef'.repeat(32)] }).allowedTokenTypes).toEqual([]);
         expect(effectiveSponsorPolicy({ ...open, allowedContracts: ['A'] }, { allowedTokenTypes: ['ef'.repeat(32)] }))
             .toMatchObject({ allowedContracts: ['A'], allowedTokenTypes: [] });
+    });
+});
+
+describe('rateLimits in the policy file', () => {
+    it('names rate classes and replaces their env counts; an unknown class fails closed', () => {
+        const file = path.join(tmpDir, 'policy.json');
+        fs.writeFileSync(file, JSON.stringify({ allowedContracts: [], rateLimits: { prove: 7 } }));
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
+        vi.stubEnv('NIGHTGATE_PROVE_RATE_LIMIT', '99');
+        expect(getGlobalSponsorPolicy().rateLimits).toEqual({ prove: 7 });
+        expect(policyFileRateLimits()).toEqual({ prove: 7 });
+        expect(rateClassLimit('prove')).toBe(7);
+        expect(rateClassLimit('read')).toBe(60);
+        fs.writeFileSync(file, JSON.stringify({ rateLimits: { nope: 1 } }));
+        __resetSponsorPolicyForTests();
+        expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
+        expect(policyFileRateLimits()).toEqual({});
+        expect(rateClassLimit('prove')).toBe(99);
+        fs.writeFileSync(file, JSON.stringify({ rateLimits: { prove: 0 } }));
+        __resetSponsorPolicyForTests();
+        expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
+        expect(rateClassLimit('prove')).toBe(99);
     });
 });
 
@@ -151,8 +154,8 @@ describe('effectiveSponsorPolicy', () => {
     });
     it('two non-empty lists sharing nothing refuse with 403 (a grant can never widen the floor)', () => {
         expect(() => effectiveSponsorPolicy(floor, { allowedContracts: ['C'] })).toThrow(SponsorPolicyEmptyError);
-        try { effectiveSponsorPolicy(floor, { allowedCircuits: ['sendAllMyMoney'] }); }
-        catch (e: any) { expect(e.status).toBe(403); expect(e.code).toBe('SPONSOR_POLICY_EMPTY'); expect(e.message).toMatch(/allowedCircuits/); }
+        expect(() => effectiveSponsorPolicy(floor, { allowedCircuits: ['sendAllMyMoney'] }))
+            .toThrow(expect.objectContaining({ status: 403, code: 'SPONSOR_POLICY_EMPTY', message: expect.stringMatching(/allowedCircuits/) }));
     });
 });
 
@@ -168,17 +171,16 @@ describe('allowDeploy: the grant decides, the server has no switch', () => {
         expect(effectiveSponsorPolicy(floor, { allowDeploy: true }).allowDeploy).toBe(true);
     });
     it('the former switch changes nothing', () => {
-        process.env.NIGHTGATE_SPONSOR_ALLOW_DEPLOY = 'no';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_DEPLOY', 'no');
         const policy = getGlobalSponsorPolicy();
         expect(policy).not.toHaveProperty('allowDeploy');
         expect(effectiveSponsorPolicy(policy, { allowDeploy: true }).allowDeploy).toBe(true);
         expect(effectiveSponsorPolicy(policy).allowDeploy).toBe(true);
-        delete process.env.NIGHTGATE_SPONSOR_ALLOW_DEPLOY;
     });
     it('a policy file that still names allowDeploy is read, and the key is ignored', () => {
         const file = path.join(tmpDir, 'p.json');
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: ['X'], allowDeploy: false }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         const policy = getGlobalSponsorPolicy();
         expect(policy.allowedContracts).toEqual(['X']);
         expect(policy).not.toHaveProperty('allowDeploy');
@@ -188,29 +190,29 @@ describe('allowDeploy: the grant decides, the server has no switch', () => {
 
 describe('getGlobalSponsorPolicy', () => {
     it('reads the env lists when no file is configured', () => {
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = '0xVAULT, 0xOTHER';
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS = 'attest';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', '0xVAULT, 0xOTHER');
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', 'attest');
         expect(getGlobalSponsorPolicy()).toMatchObject({ allowedContracts: ['0xVAULT', '0xOTHER'], allowedCircuits: ['attest'] });
-        delete process.env.NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', undefined);
         expect(getGlobalSponsorPolicy().allowedCircuits).toMatchObject([]);
     });
 
     it('takes a contract address with 0x or capitals and lists it once in the ledger spelling', () => {
         const bare = 'ab'.repeat(32);
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = `0x${bare.toUpperCase()}, ${bare}, 0X${bare}`;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', `0x${bare.toUpperCase()}, ${bare}, 0X${bare}`);
         expect(getGlobalSponsorPolicy().allowedContracts).toEqual([bare]);
 
         const file = path.join(tmpDir, 'sponsor-policy-spelling.json');
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: [`0x${bare.toUpperCase()}`], allowedCircuits: [] }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy().allowedContracts).toEqual([bare]);
     });
 
     it('reads the file, and picks up an edit without a restart (mtime cache)', () => {
         const file = path.join(tmpDir, 'sponsor-policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: ['A'], allowedCircuits: ['attest'] }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'IGNORED_WHEN_FILE_SET';
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'IGNORED_WHEN_FILE_SET');
         expect(getGlobalSponsorPolicy()).toMatchObject({ allowedContracts: ['A'], allowedCircuits: ['attest'] });
 
         // Edit in place: a size change is noticed even when the mtime granularity swallows it.
@@ -219,7 +221,7 @@ describe('getGlobalSponsorPolicy', () => {
     });
 
     it('a configured but missing file with nothing loaded yet FAILS CLOSED (503), never "allow any"', () => {
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = path.join(tmpDir, 'absent.json');
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', path.join(tmpDir, 'absent.json'));
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
         expect(() => getGlobalSponsorPolicy()).toThrow(/refusing to sponsor/); // and again, from the cache
         expect(() => resolveSponsorPolicyForRequest({})).toThrow(SponsorPolicyUnavailableError);
@@ -228,7 +230,7 @@ describe('getGlobalSponsorPolicy', () => {
     it('an invalid edit keeps the LAST GOOD policy in force', () => {
         const file = path.join(tmpDir, 'sponsor-policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: ['A'], allowedCircuits: [] }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy().allowedContracts).toMatchObject(['A']);
         fs.writeFileSync(file, '{ not json');
         expect(getGlobalSponsorPolicy().allowedContracts).toMatchObject(['A']);
@@ -244,8 +246,21 @@ describe('getGlobalSponsorPolicy', () => {
     it('an empty file object is "unrestricted", explicitly', () => {
         const file = path.join(tmpDir, 'p.json');
         fs.writeFileSync(file, '{}');
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy()).toMatchObject({ allowedContracts: [], allowedCircuits: [] });
+    });
+
+    it('warns once when the policy file replaces env settings', () => {
+        const file = path.join(tmpDir, 'policy.json');
+        fs.writeFileSync(file, JSON.stringify({}));
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', 'attest');
+        const warn = logger.warn;
+        warn.mockClear();
+        getGlobalSponsorPolicy();
+        getGlobalSponsorPolicy();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS are set and ignored/));
     });
 });
 
@@ -268,7 +283,7 @@ describe('deployedContracts join the effective policy after the intersection', (
         expect(() => effectiveSponsorPolicy(floor, { allowedContracts: ['Z'], deployedContracts: ['NEW'] })).toThrow(SponsorPolicyEmptyError);
     });
     it('rides along through resolveSponsorPolicyForRequest', () => {
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'A,B';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'A,B');
         const req = { agentGrant: { ID: 'g', allowedContracts: ['B'], allowedCircuits: [], deployedContracts: ['NEW'] } };
         expect(resolveSponsorPolicyForRequest(req).allowedContracts).toEqual(['B', 'NEW']);
     });
@@ -277,7 +292,7 @@ describe('deployedContracts join the effective policy after the intersection', (
 describe('a missing policy file is reported once, not per request', () => {
     it('logs the first miss at ERROR, stays silent while the file stays missing, and refuses each time', () => {
         const file = path.join(tmpDir, 'never-there.json');
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         const before = logger.error.mock.calls.length;
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
@@ -292,7 +307,7 @@ describe('a missing policy file is reported once, not per request', () => {
 
 describe('resolveSponsorPolicyForRequest', () => {
     it('narrows the floor by req.agentGrant', () => {
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'A,B';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'A,B');
         const req = { agentGrant: { ID: 'g', allowedContracts: ['B'], allowedCircuits: ['attest'] } };
         expect(resolveSponsorPolicyForRequest(req)).toMatchObject({ allowedContracts: ['B'], allowedCircuits: ['attest'] });
         expect(resolveSponsorPolicyForRequest({})).toMatchObject({ allowedContracts: ['A', 'B'], allowedCircuits: [] });
@@ -319,20 +334,20 @@ describe('allowContractMints: a platform switch', () => {
 
     it('is off by default and read from env and from the policy file', () => {
         expect(getGlobalSponsorPolicy().allowContractMints).toBe(false);
-        process.env.NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS = 'true';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS', 'true');
         expect(getGlobalSponsorPolicy().allowContractMints).toBe(true);
-        delete process.env.NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS', undefined);
 
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowContractMints: true }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy().allowContractMints).toBe(true);
     });
 
     it('a policy file with a non-boolean value is refused', () => {
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowContractMints: 'yes' }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
     });
 
@@ -371,7 +386,7 @@ describe('grantPolicyConflict: lists checked when a grant is written', () => {
 
 describe('describeGlobalSponsorPolicy', () => {
     it('env: source, no path, no load time', () => {
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'A,B';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'A,B');
         expect(describeGlobalSponsorPolicy()).toMatchObject({
             source: 'env', path: null, loadedAt: null, ignoredEnv: [], floorError: null,
             floor: { allowedContracts: ['A', 'B'], allowedCircuits: [], allowedTokenTypes: [], allowContractMints: false }
@@ -381,9 +396,9 @@ describe('describeGlobalSponsorPolicy', () => {
     it('file: path, load time, and the env settings it replaces', () => {
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: ['X'] }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'A,B';
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS = 'attest';
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'A,B');
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS', 'attest');
         const described = describeGlobalSponsorPolicy();
         expect(described).toMatchObject({
             source: 'file', path: file, floorError: null,
@@ -395,21 +410,8 @@ describe('describeGlobalSponsorPolicy', () => {
     });
 
     it('an unusable file reports the reason instead of a floor', () => {
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = path.join(tmpDir, 'missing.json');
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', path.join(tmpDir, 'missing.json'));
         expect(describeGlobalSponsorPolicy()).toMatchObject({ source: 'file', floor: null, loadedAt: null, floorError: expect.stringMatching(/cannot be read/) });
-    });
-
-    it('warns once when the policy file replaces env settings', () => {
-        const file = path.join(tmpDir, 'policy.json');
-        fs.writeFileSync(file, JSON.stringify({}));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS = 'attest';
-        const warn = logger.warn;
-        warn.mockClear();
-        getGlobalSponsorPolicy();
-        getGlobalSponsorPolicy();
-        expect(warn).toHaveBeenCalledTimes(1);
-        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS are set and ignored/));
     });
 });
 
@@ -419,12 +421,12 @@ describe('allowSwaps: floor AND the grant action', () => {
 
     it('is off by default and read from env and from the policy file', () => {
         expect(getGlobalSponsorPolicy().allowSwaps).toBe(false);
-        process.env.NIGHTGATE_SPONSOR_ALLOW_SWAPS = 'true';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_SWAPS', 'true');
         expect(getGlobalSponsorPolicy().allowSwaps).toBe(true);
-        delete process.env.NIGHTGATE_SPONSOR_ALLOW_SWAPS;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_SWAPS', undefined);
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowSwaps: true }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy().allowSwaps).toBe(true);
         fs.writeFileSync(file, JSON.stringify({ allowSwaps: 1, pad: 'x' }));
         expect(getGlobalSponsorPolicy().allowSwaps).toBe(true); // invalid edit: the last good policy stays
@@ -446,13 +448,13 @@ describe('shareMintedTokenTypes: learned types count for every grant', () => {
 
     it('is off by default and read from env and from the policy file', () => {
         expect(getGlobalSponsorPolicy().shareMintedTokenTypes).toBe(false);
-        process.env.NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES = 'true';
+        vi.stubEnv('NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES', 'true');
         expect(getGlobalSponsorPolicy().shareMintedTokenTypes).toBe(true);
-        delete process.env.NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES;
+        vi.stubEnv('NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES', undefined);
 
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ shareMintedTokenTypes: true }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy().shareMintedTokenTypes).toBe(true);
         fs.writeFileSync(file, JSON.stringify({ shareMintedTokenTypes: 'yes' }));
         __resetSponsorPolicyForTests();
@@ -475,13 +477,13 @@ describe('shareMintedTokenTypes: learned types count for every grant', () => {
     });
 
     it('resolves per request with the learned types of the platform', () => {
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = T1;
-        process.env.NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS = 'true';
-        process.env.NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES = 'true';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', T1);
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS', 'true');
+        vi.stubEnv('NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES', 'true');
         learned.types = [L1];
         expect(resolveSponsorPolicyForRequest({ agentGrant: null }).allowedTokenTypes).toEqual([T1, L1]);
         expect(resolveSponsorPolicyForRequest({ agentGrant: { allowedTokenTypes: [L1] } }).allowedTokenTypes).toEqual([L1]);
-        delete process.env.NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES;
+        vi.stubEnv('NIGHTGATE_SPONSOR_SHARE_MINTED_TOKEN_TYPES', undefined);
         __resetSponsorPolicyForTests();
         expect(resolveSponsorPolicyForRequest({ agentGrant: null }).allowedTokenTypes).toEqual([T1]);
     });
@@ -526,7 +528,7 @@ describe('contractCircuits: a circuit rule per contract', () => {
 
     it('policy file: keys lowercased 64 hex, values "*" or a non-empty list; a ruled contract is allowed without a second entry', () => {
         const file = path.join(tmpDir, 'policy.json');
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         fs.writeFileSync(file, JSON.stringify({ allowedContracts: ['A'], allowedCircuits: ['attest'], contractCircuits: { [X.toUpperCase()]: '*', [Y]: ['placeOrder'] } }));
         const policy = getGlobalSponsorPolicy();
         expect(policy.contractCircuits).toEqual({ [X]: '*', [Y]: ['placeOrder'] });
@@ -546,7 +548,7 @@ describe('contractCircuits: a circuit rule per contract', () => {
     });
     it('an empty allowedContracts stays "every contract" with rules present', () => {
         const file = path.join(tmpDir, 'policy.json');
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         fs.writeFileSync(file, JSON.stringify({ contractCircuits: { [X]: '*' } }));
         expect(getGlobalSponsorPolicy().allowedContracts).toEqual([]);
     });

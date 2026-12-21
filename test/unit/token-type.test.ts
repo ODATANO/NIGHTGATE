@@ -1,10 +1,5 @@
-/**
- * Custom-token identity (`srv/submission/token-type.ts`).
- *
- * The separator normalization is pure and pinned here; `deriveRawTokenType`
- * itself goes through the REAL compact-runtime, so these also pin that our
- * derivation matches what the ledger addresses.
- */
+/** srv/submission/token-type.ts. `deriveRawTokenType` runs on the real compact-runtime, so the tests also check that the derived
+ *  type is the one the ledger uses. */
 
 import { describe, test, expect } from 'vitest';
 import { padDomainSeparator, domainSeparatorHex, deriveRawTokenType, TokenTypeError } from '../../srv/submission/token-type';

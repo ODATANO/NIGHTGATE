@@ -2,109 +2,14 @@
 // Run: node --env-file=.env scripts/run-agent-layer-e2e.mjs
 // Env: NIGHTGATE_URL, LACE_VIEWING_KEY, LACE_MNEMONIC.
 
-import bip39 from 'bip39';
-import { Agent, setGlobalDispatcher } from 'undici';
 import { createHash, randomBytes } from 'node:crypto';
 import { blake2b } from '@noble/hashes/blake2b';
 import { bytesToHex } from '@noble/hashes/utils';
+import { fail, step, pretty, post, get, fn, pollJob, pollVerify, waitForServer, walletCredentials } from './lib/e2e-client.mjs';
 
-setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0, connectTimeout: 30_000 }));
-
-const URL_BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const ENDPOINT = `${URL_BASE}/odata/v4/midnight`;
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
-const PREWARM_TIMEOUT_MS = parseInt(process.env.E2E_PREWARM_TIMEOUT_MIN || '240', 10) * 60_000;
-const JOB_POLL_MS = parseInt(process.env.E2E_JOB_POLL_INTERVAL_MS || '5000', 10);
-const READ_TIMEOUT_MS = parseInt(process.env.E2E_READ_TIMEOUT_MIN || '10', 10) * 60_000;
-const READ_POLL_MS = 5000;
-
-function fail(msg) { console.error(`FAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
-function pretty(o) { return JSON.stringify(o, null, 2); }
-
-if (!VK) fail('LACE_VIEWING_KEY env var is required');
-if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 
 const blake2b256Hex = (s) => bytesToHex(blake2b(Buffer.from(s, 'utf8'), { dkLen: 32 }));
-
-async function post(p, body, headers = {}, timeoutMs = 60 * 60 * 1000) {
-    const r = await fetch(`${ENDPOINT}${p}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
-    });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
-async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-async function get(p, headers = {}) {
-    const r = await fetch(`${ENDPOINT}${p}`, { headers, signal: AbortSignal.timeout(120_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-function fn(name, params) {
-    const parts = Object.entries(params)
-        .filter(([, v]) => v !== undefined && v !== null)
-        .map(([k, v]) => `${k}=${typeof v === 'number' ? v : `'${v}'`}`);
-    return `/${name}(${parts.join(',')})`;
-}
-
-async function pollJob(sessionId, jobId, label, { headers = {}, timeoutMs = PREWARM_TIMEOUT_MS, intervalMs = JOB_POLL_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let last = null;
-    while (Date.now() < deadline) {
-        const r = await jobStatus(jobId, sessionId, headers);
-        if (r.status !== 200) fail(`getJobStatus(${jobId}) → HTTP ${r.status}: ${pretty(r.body)}`);
-        const { status, result, errorCode, errorMessage } = r.body;
-        if (status !== last) { process.stdout.write(`\n     [${label}] ${jobId.slice(0, 8)} status=${status}`); last = status; }
-        else process.stdout.write('.');
-        if (status === 'succeeded') { process.stdout.write('\n'); return result ?? {}; }
-        if (status === 'failed' || status === 'reconciliation_required') {
-            process.stdout.write('\n');
-            fail(`[${label}] job ${status}: ${errorCode} - ${errorMessage}`);
-        }
-        await new Promise(res => setTimeout(res, intervalMs));
-    }
-    fail(`[${label}] job ${jobId} did not finish within ${timeoutMs / 1000}s`);
-}
-
-async function pollVerify(p, label, { headers = {}, timeoutMs = READ_TIMEOUT_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let lastSeen = null;
-    while (Date.now() < deadline) {
-        const r = await get(p, headers);
-        if (r.status !== 200) fail(`GET ${p} → HTTP ${r.status}: ${pretty(r.body)}`);
-        const tag = `verified=${r.body?.verified}`;
-        if (tag !== lastSeen) { process.stdout.write(`\n     [${label}] ${tag}`); lastSeen = tag; }
-        else process.stdout.write('.');
-        if (r.body?.verified === true) { process.stdout.write('\n'); return r.body; }
-        await new Promise(res => setTimeout(res, READ_POLL_MS));
-    }
-    fail(`[${label}] did not reach verified=true within ${timeoutMs / 1000}s`);
-}
-
-async function waitForServer() {
-    step('Waiting for NIGHTGATE');
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-        try { const r = await fetch(`${URL_BASE}/odata/v4/midnight-indexer/getHealth()`); if (r.ok) { console.log('OK   server up'); return; } } catch {}
-        await new Promise(res => setTimeout(res, 1000));
-    }
-    fail(`Server at ${URL_BASE} did not respond within 30s`);
-}
 
 function expectStatus(r, want, label) {
     if (r.status !== want) fail(`${label}: expected HTTP ${want}, got ${r.status}: ${pretty(r.body)}`);
@@ -146,7 +51,8 @@ function expectStatus(r, want, label) {
     if (!grantId || !/^ngat_[0-9a-f]{64}$/.test(token ?? '')) fail(`unexpected grant response: ${pretty(r.body)}`);
     console.log(`OK   grantId = ${grantId}, token = ${token.slice(0, 12)}…`);
 
-    const agent = { 'x-agent-token': token };
+    // The agent holds the token alone, so its calls carry no operator login.
+    const agent = { headers: { 'x-agent-token': token }, login: false };
 
     // ---- Agent lane: negatives before any spend ----------------------------
 
@@ -193,7 +99,7 @@ function expectStatus(r, want, label) {
     if (r.status >= 400) fail(`anchorDocument(agent) → ${r.status}: ${pretty(r.body)}`);
     const attesterId = r.body.attesterId;
     if (!/^[0-9a-f]{64}$/.test(String(attesterId))) fail(`anchorDocument returned no attesterId: ${pretty(r.body)}`);
-    await pollJob(sessionId, r.body.jobId, 'attest', { headers: agent });
+    await pollJob(sessionId, r.body.jobId, 'attest', agent);
     console.log('OK   contract document anchored by the agent');
 
     step('8. proveClaims (agent): root in-batch + 2 claims  [budget 2/3]');
@@ -210,7 +116,7 @@ function expectStatus(r, want, label) {
         // again no sessionId: injected
     }, agent);
     if (r.status >= 400) fail(`proveClaims(agent) → ${r.status}: ${pretty(r.body)}`);
-    const batchRes = await pollJob(sessionId, r.body.jobId, 'batch', { headers: agent });
+    const batchRes = await pollJob(sessionId, r.body.jobId, 'batch', agent);
     const batchTx = batchRes?.proof?.proofValue;
     if (!batchTx) fail(`batch result has no txHash: ${pretty(batchRes)}`);
     console.log(`OK   ONE tx for root + 2 proofs: ${batchTx.slice(0, 16)}…`);
@@ -220,7 +126,7 @@ function expectStatus(r, want, label) {
         const v = await pollVerify(fn('verifyPredicate', {
             contractAddress, attesterId, payloadHash,
             predicate: c.predicate, threshold: c.threshold, fieldKey: c.fieldKey
-        }), c.unit, { headers: agent });
+        }), c.unit, agent);
         if (v.proven !== true) fail(`claim ${c.unit}: expected proven=true: ${pretty(v)}`);
     }
     console.log('OK   both claims verified from live state, content undisclosed');
@@ -238,10 +144,10 @@ function expectStatus(r, want, label) {
     const provPayloadHash = r.body.payloadHash;
     const envelopeJson = r.body.envelopeJson;
     if (blake2b256Hex(envelopeJson) !== provPayloadHash) fail('envelope does not re-hash to payloadHash');
-    await pollJob(sessionId, r.body.jobId, 'provenance', { headers: agent });
+    await pollJob(sessionId, r.body.jobId, 'provenance', agent);
     const prov = await pollVerify(fn('verifyAttestation', {
         contractAddress, attesterId, payloadHash: provPayloadHash
-    }), 'provenance', { headers: agent });
+    }), 'provenance', agent);
     if (prov.attested !== true) fail(`provenance anchor not attested: ${pretty(prov)}`);
     if (prov.attesterId !== attesterId) fail(`provenance record carries another attester: ${pretty(prov)}`);
     console.log(`OK   provenance envelope anchored + third-party verifiable (${provPayloadHash.slice(0, 12)}…)`);

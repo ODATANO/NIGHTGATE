@@ -5,7 +5,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: ghcr.io/odatano/nightgate:${NIGHTGATE_IMAGE_TAG:-0.49.1}
+    image: ghcr.io/odatano/nightgate:${NIGHTGATE_IMAGE_TAG:-0.50.0}
     container_name: odatano-nightgate
     # Loopback only by default: basic auth is plain text without TLS, so put a
     # TLS reverse proxy in front. NIGHTGATE_BIND_ADDRESS=0.0.0.0 publishes it.
@@ -19,16 +19,21 @@ services:
       # Optional: PostgreSQL instead of the SQLite file under /data.
       # With `--profile postgres` the bundled service below matches this URL.
       NIGHTGATE_DB_URL: "${NIGHTGATE_DB_URL:-}"
+      # SQLite only: the database file, which belongs on the /data volume, and how long a write waits for the lock in ms.
+      NIGHTGATE_DB_PATH: "${NIGHTGATE_DB_PATH:-/data/nightgate.db}"
+      NIGHTGATE_SQLITE_BUSY_TIMEOUT_MS: "${NIGHTGATE_SQLITE_BUSY_TIMEOUT_MS:-}"
       # Basic-auth credentials for the OData services.
       NIGHTGATE_HTTP_USER: "${NIGHTGATE_HTTP_USER:-nightgate}"
       NIGHTGATE_HTTP_PASSWORD: "${NIGHTGATE_HTTP_PASSWORD:-}"   # refused by cds-config.mjs when empty
       NIGHTGATE_NETWORK: "${NIGHTGATE_NETWORK:-mainnet}"
+      # On mainnet every action that submits a transaction answers 403 until this is `true`.
+      NIGHTGATE_ALLOW_MAINNET_SUBMISSION: "${NIGHTGATE_ALLOW_MAINNET_SUBMISSION:-}"
       NIGHTGATE_CRAWLER_ENABLED: "${NIGHTGATE_CRAWLER_ENABLED:-false}"
       # First height to index while the index is empty (unset = 2, block 1 is the anchor) and the
       # catch-up rate cap that keeps the crawler off the submission side's CPU.
       NIGHTGATE_CRAWLER_START_HEIGHT: "${NIGHTGATE_CRAWLER_START_HEIGHT:-}"
       NIGHTGATE_CRAWLER_MAX_BPS: "${NIGHTGATE_CRAWLER_MAX_BPS:-}"
-      # Node and indexer of the network. Preprod and mainnet need their own, or hosted ones (docs/self-hosted.md).
+      # Node and indexer of the network. Preprod, mainnet and stagenet need their own, or hosted ones (docs/self-hosted.md).
       NIGHTGATE_NODE_URL: "${NIGHTGATE_NODE_URL:-}"
       NIGHTGATE_INDEXER_HTTP_URL: "${NIGHTGATE_INDEXER_HTTP_URL:-}"
       NIGHTGATE_INDEXER_WS_URL: "${NIGHTGATE_INDEXER_WS_URL:-}"
@@ -37,7 +42,7 @@ services:
       NIGHTGATE_PROOF_SERVER_URL: "${NIGHTGATE_PROOF_SERVER_URL:-}"
       # HTTP timeout of one proof request in server mode (default 300000 =
       # 5 min). Raise it with the proof server's job TTL below for proofs
-      # past 5 min; the SDK re-requests a timed-out proof up to three times.
+      # past 5 min; a timed-out request is not retried.
       NIGHTGATE_PROOF_TIMEOUT_MS: "${NIGHTGATE_PROOF_TIMEOUT_MS:-}"
       # Roles for the single basic-auth operator, none by default. `admin`
       # opens the admin service (signing-key export, session invalidation, job queue).
@@ -161,9 +166,7 @@ services:
     deploy:
       resources:
         limits:
-          # 8 CPU / 8G. NOTE: the catch-up bottleneck is NOT cpu/mem/disk; it is
-          # serial latency-bound block fetching from the remote RPC (~132ms RTT,
-          # several calls/block → ~0.5-1 blk/s). These limits don't change that.
+          # The catch-up speed is bound by the round trips to the upstream node, not by these limits.
           cpus: "8.0"
           memory: 8G
         reservations:
@@ -195,7 +198,7 @@ services:
       resources:
         limits:
           cpus: "4.0"
-          # Proving holds the constraint system in memory; the 38.5 MB comparison prover needs this.
+          # Proving holds the constraint system in memory. The largest vault circuit needs this much.
           memory: 12G
         reservations:
           cpus: "0.5"

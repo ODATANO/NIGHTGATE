@@ -1,6 +1,5 @@
 // Downloads missing prover keys when first needed and checks them against `keys/manifest.json`.
 // The contract's digest covers the manifest but not the keys, so a download does not change the digest.
-// SPDX-License-Identifier: Apache-2.0
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +9,7 @@ import {
     verifierCircuits,
     missingProverKeys,
     hasAllProverKeys,
+    keyMatchesManifest,
     proverKeyUrl,
     type ProverKeyManifest,
     type ZkAssetLayout
@@ -17,6 +17,7 @@ import {
 import { configStringFrom } from '../utils/config';
 import { NightgateError, errorMessage } from '../utils/errors';
 import { fetchBody } from '../utils/fetch-body';
+import { writeFileAtomically } from '../utils/atomic-write';
 
 export { readProverKeyManifest, verifierCircuits, missingProverKeys, hasAllProverKeys };
 export type { ProverKeyManifest, ZkAssetLayout };
@@ -129,22 +130,14 @@ async function ensureProverKeysNow(
             throw new ProverKeysUnavailableError(
                 `contract '${name}': ${url} answered HTTP ${res.status}`, name, [circuit], res.status >= 500 || res.status === 429);
         }
-        const sha256 = crypto.createHash('sha256').update(body).digest('hex');
-        if (body.length !== expected.bytes || sha256 !== expected.sha256) {
+        if (!keyMatchesManifest(body, expected)) {
+            const sha256 = crypto.createHash('sha256').update(body).digest('hex');
             throw new ProverKeysUnavailableError(
                 `contract '${name}': ${url} does not match keys/${PROVER_KEY_MANIFEST} ` +
                 `(${body.length} bytes, sha256 ${sha256.slice(0, 16)}…; expected ${expected.bytes} bytes, ${expected.sha256.slice(0, 16)}…); nothing written`,
                 name, [circuit], false);
         }
-        const dest = path.join(keysDir, `${circuit}.prover`);
-        const tmp = `${dest}.part-${process.pid}`;
-        try {
-            fs.writeFileSync(tmp, body);
-            fs.renameSync(tmp, dest);
-        } catch (e) {
-            try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-            throw e;
-        }
+        await writeFileAtomically(path.join(keysDir, `${circuit}.prover`), body);
         fetched.push(circuit);
         opts.log?.(`contract '${name}': prover key ${circuit} (${body.length} bytes) verified and written`);
     }

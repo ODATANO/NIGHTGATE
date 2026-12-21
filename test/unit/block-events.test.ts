@@ -1,15 +1,9 @@
-/**
- * Tests for srv/crawler/block-events.ts: reading the Midnight pallet's events
- * out of a decoded System.Events vector.
- *
- * Records are hand-built in the shape polkadot-js hands back (phase with
- * isApplyExtrinsic, event.section/method, event.data.toHuman()), so the suite
- * needs no node and no metadata.
- */
+/** srv/crawler/block-events.ts: the Midnight pallet's events read from a decoded System.Events vector.
+ *  Records are built by hand in the shape polkadot-js returns, so no node and no metadata are needed. */
 
 import {
     readBlockEvents, txTypeFromEvents, projectTransfer, stripContractAddressPrefix,
-    NIGHT_RAW_TOKEN_TYPE
+    NIGHT_RAW_TOKEN_TYPE, type ContractEvent, type UtxoEvent
 } from '../../srv/crawler/block-events';
 
 const ADDR_A = 'a'.repeat(64);
@@ -100,10 +94,13 @@ describe('readBlockEvents', () => {
 
     test('other pallets are ignored', () => {
         const events = readBlockEvents([
-            record(1, 'balances', 'Transfer', { from: '0x1', to: '0x2' }),
+            record(1, 'balances', 'TxApplied', { txHash: '0x1' }),
+            record(1, 'balances', 'ContractDeploy', { contractAddress: '0x02' }),
             record(1, 'system', 'ExtrinsicSuccess')
         ]);
         expect(events.get(1)).toEqual(expect.objectContaining({ contracts: [], created: [] }));
+        expect(events.get(1)?.txHash).toBeUndefined();
+        expect(events.get(1)?.applied).toBeFalsy();
     });
 });
 
@@ -140,19 +137,23 @@ describe('txTypeFromEvents', () => {
         expect(txTypeFromEvents({ ...base, contracts: [{ actionType: 'UPDATE', address: CONTRACT }] })).toBe('contract_update');
     });
 
-    test('token movement alone is a night transfer, silence classifies nothing', () => {
+    test('NIGHT movement alone is a night transfer, another unshielded token is unknown, silence classifies nothing', () => {
         expect(txTypeFromEvents({
             ...base,
             spent: [{ address: ADDR_A, tokenType: NIGHT_RAW_TOKEN_TYPE, intentHash: INTENT_1, value: 1n, outputNo: 0 }]
         })).toBe('night_transfer');
+        expect(txTypeFromEvents({
+            ...base,
+            created: [{ address: ADDR_A, tokenType: 'ab'.repeat(32), intentHash: INTENT_1, value: 5n, outputNo: 0 }]
+        })).toBe('unknown');
         expect(txTypeFromEvents({ ...base })).toBeNull();
         expect(txTypeFromEvents(undefined)).toBeNull();
     });
 });
 
 describe('projectTransfer', () => {
-    const base = { applied: true, partialSuccess: false, contracts: [] as any[] };
-    const u = (address: string, value: bigint, tokenType = NIGHT_RAW_TOKEN_TYPE) =>
+    const base = { applied: true, partialSuccess: false, contracts: [] as ContractEvent[] };
+    const u = (address: string, value: bigint, tokenType = NIGHT_RAW_TOKEN_TYPE): UtxoEvent =>
         ({ address, tokenType, intentHash: INTENT_1, value, outputNo: 0 });
 
     test('projects sender, receiver and the NIGHT that reached the receiver', () => {
@@ -160,7 +161,7 @@ describe('projectTransfer', () => {
             ...base,
             spent: [u(ADDR_A, 100n)],
             created: [u(ADDR_B, 30n), u(ADDR_A, 70n)]
-        } as any)).toEqual({ senderAddress: ADDR_A, receiverAddress: ADDR_B, nightAmount: 30n });
+        })).toEqual({ senderAddress: ADDR_A, receiverAddress: ADDR_B, nightAmount: 30n });
     });
 
     test('counts only NIGHT towards the amount', () => {
@@ -168,21 +169,21 @@ describe('projectTransfer', () => {
             ...base,
             spent: [u(ADDR_A, 100n)],
             created: [u(ADDR_B, 30n, 'ff'.repeat(32))]
-        } as any)).toEqual({ senderAddress: ADDR_A, receiverAddress: ADDR_B, nightAmount: 0n });
+        })).toEqual({ senderAddress: ADDR_A, receiverAddress: ADDR_B, nightAmount: 0n });
     });
 
     test('a self-transfer names no receiver', () => {
-        expect(projectTransfer({ ...base, spent: [u(ADDR_A, 100n)], created: [u(ADDR_A, 99n)] } as any))
+        expect(projectTransfer({ ...base, spent: [u(ADDR_A, 100n)], created: [u(ADDR_A, 99n)] }))
             .toEqual({ senderAddress: ADDR_A, receiverAddress: null, nightAmount: null });
     });
 
     test('several funding or several receiving addresses project nothing', () => {
-        expect(projectTransfer({ ...base, spent: [u(ADDR_A, 1n), u(ADDR_B, 1n)], created: [] } as any))
+        expect(projectTransfer({ ...base, spent: [u(ADDR_A, 1n), u(ADDR_B, 1n)], created: [] }))
             .toEqual({ senderAddress: null, receiverAddress: null, nightAmount: null });
         expect(projectTransfer({
             ...base,
             spent: [u(ADDR_A, 100n)],
             created: [u(ADDR_B, 1n), u('d'.repeat(64), 1n)]
-        } as any)).toEqual({ senderAddress: null, receiverAddress: null, nightAmount: null });
+        })).toEqual({ senderAddress: null, receiverAddress: null, nightAmount: null });
     });
 });

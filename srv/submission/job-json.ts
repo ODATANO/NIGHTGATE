@@ -1,5 +1,4 @@
 // Writes and reads the JSON of a job's request, result and command columns.
-// SPDX-License-Identifier: Apache-2.0
 
 export function safeStringify(value: unknown): string {
     return JSON.stringify(value, (_, v) => typeof v === 'bigint' ? v.toString() : v);

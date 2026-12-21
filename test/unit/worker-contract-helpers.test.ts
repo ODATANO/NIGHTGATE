@@ -1,8 +1,5 @@
-/**
- * The small parts of the worker's contract module (`srv/midnight/worker/contracts.ts`) that need no SDK:
- * constructor arguments, the witness stub of a foreign contract, the indexer query cache and the step timer.
- * The SDK-facing modules it imports are replaced at their seams.
- */
+/** The parts of srv/midnight/worker/contracts.ts that need no SDK: constructor arguments, the witness stub of a foreign contract,
+ *  the indexer query cache and the step timer. The modules it imports are replaced at their seams. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../srv/midnight/worker/context', () => ({ facades: new Map(), log: () => undefined, loadContractsSdk: vi.fn(), loadLedger: vi.fn(), loadSdk: vi.fn(), resolveProvingMode: () => 'wasm' }));
@@ -101,6 +98,13 @@ describe('withFindContractQueryCache', () => {
         p.recover();
         expect(await cached.queryDeployContractState('aa')).toEqual({ address: 'aa' });
         expect(p.calls).toEqual(['deploy:aa', 'deploy:aa']);
+    });
+
+    it('keeps at most 256 lookups', async () => {
+        const p = provider();
+        const cached = withFindContractQueryCache(p.target as never, 'http://idx') as unknown as typeof p.target;
+        for (let i = 0; i < 300; i++) await cached.queryDeployContractState(i.toString(16).padStart(64, '0'));
+        expect(findContractQueryCache.size).toBe(256);
     });
 });
 

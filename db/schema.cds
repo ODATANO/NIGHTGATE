@@ -25,6 +25,7 @@ using {
     ClaimPredicate,
     ContentHashKind,
     GranteeBinding,
+    Network,
     ReorgStatus
 } from './types.cds';
 
@@ -58,7 +59,7 @@ entity Transactions : cuid, managed {
     protocolVersion          : Integer not null;
     raw                      : LargeBinary;
     transactionType          : TransactionType not null;
-    identifiers              : LargeString;
+    identifiers              : LargeString; // JSON array of hex
     txType                   : TxType;
     isShielded               : Boolean;
     senderAddress            : String(256);
@@ -67,7 +68,7 @@ entity Transactions : cuid, managed {
     dustConsumed             : BigInt;
     hasProof                 : Boolean;
     contractAddress          : HexEncoded;
-    circuit              : String(100);
+    circuit                  : String(256);
     size                     : Integer;
     payloadDecode            : PayloadDecodeState;
     zswapInputCount          : Integer;
@@ -137,7 +138,7 @@ entity ContractActions : cuid, managed {
     actionType         : ContractActionType not null;
     circuit            : String(256);
     transaction        : Association to Transactions not null;
-    deploy             : Association to ContractActions; // null = not a CALL;
+    deploy             : Association to ContractActions; // null = not a CALL
     unshieldedBalances : Composition of many ContractBalances
                              on unshieldedBalances.contractAction = $self;
 }
@@ -229,7 +230,7 @@ entity AgentGrants : cuid, managed {
     maxJobsPerHour    : Integer; // null = no limit; per UTC hour
     jobsUsedThisHour  : Integer default 0;
     hourWindow        : String(13); // YYYY-MM-DDTHH; the UTC hour jobsUsedThisHour counts for
-    sponsorSessionId  : UUID;
+    sponsorSessionId  : UUID; // null = the platform pool; the wallet session that pays sponsored jobs
     allowedContracts  : LargeString; // JSON array of strings; null = platform list
     allowedCircuits   : LargeString; // JSON array of strings; null = platform list
     allowDeploy       : Boolean default false;
@@ -289,13 +290,11 @@ entity HolderDisclosureGrants : cuid, managed {
     revokedAt       : Timestamp;
 }
 
-/**
- * Known Shielded token types
- */
+/** Known shielded token types. */
 entity LearnedTokenTypes : managed {
     key tokenType        : HexEncoded;
         grantId          : UUID; // null = no agent grant
-        sponsorSessionId : String(64);
+        sponsorSessionId : UUID;
         txHash           : HexEncoded;
 }
 
@@ -306,14 +305,14 @@ entity ContractRegistrations : managed {
         zkConfigPath   : String(1000) not null; // absolute path inside NIGHTGATE_CONTRACTS_DIR; folder with keys/ and zkir/
         privateStateId : String(200) not null;
         slotWidth      : Integer; // null = 16
-        network        : String(30);
+        network        : Network;
         registeredBy   : String(200);
 }
 
 /** Progress of the block indexer. Exactly one row. */
 entity SyncState {
     key ID                      : String(10) default 'SINGLETON';
-        network                 : String(30);
+        network                 : Network;
         lastIndexedHeight       : Integer64 default 0;
         lastIndexedHash         : HexEncoded;
         lastIndexedAt           : Timestamp;
@@ -330,7 +329,7 @@ entity SyncState {
         lastError               : String(500);
         lastErrorAt             : Timestamp;
         consecutiveErrors       : Integer default 0;
-        // Unused. CAP's deploy cannot drop a column, so these three stay in the model and no service shows them.
+        // No code writes these three. CAP's deploy cannot drop a column, so they stay. Only the admin service shows them.
         identifiersBackfilledAt : Timestamp;
         authorBackfillHeight    : Integer64;
         authorsBackfilledAt     : Timestamp;
@@ -353,18 +352,19 @@ entity PendingSubmissions : cuid, managed {
     txId             : HexEncoded; // a ledger identifier of the transaction
     txHash           : HexEncoded; // the ledger hash, as explorers show it
     contractAddress  : HexEncoded;
-    circuit      : String(100);
+    circuit          : String(256);
     actionType       : ContractActionType not null;
     submittedAt      : Timestamp not null;
     status           : PendingSubmissionStatus not null default 'pending';
     finalizedAt      : Timestamp;
-    finalizedTxData  : LargeString; // JSON
     blockHeight : Integer64;
     blockHash   : HexEncoded;
-    submitIntentData : LargeString;
+    submitIntentData : LargeString; // JSON
     errorCode        : String(50);
     errorMessage     : String(500);
     sessionId        : UUID;
+    // Unused. CAP's deploy cannot drop a column, so it stays in the model and no service shows it.
+    finalizedTxData  : LargeString;
 }
 
 /** Work that runs in the background, such as building and submitting a transaction. */
@@ -375,15 +375,15 @@ entity PendingSubmissions : cuid, managed {
 ]
 entity BackgroundJobs : cuid, managed {
     kind                : BackgroundJobKind not null;
-    sessionId           : String(64);
+    sessionId           : UUID not null;
     status              : BackgroundJobStatus not null default 'pending';
     idempotencyKey      : String(128); // optional; unique per sessionId and kind
     request             : LargeString; // JSON; secrets removed
     payloadFingerprint  : String(64);
-    commandVersion      : Integer; // null = the job cannot be replayed after a restart
-    command             : LargeString;
-    commandEncoding     : CommandEncoding;
-    requestedBy         : String(200);
+    commandVersion      : Integer not null;
+    command             : LargeString not null; // JSON; plain or encrypted, as commandEncoding says
+    commandEncoding     : CommandEncoding not null;
+    requestedBy         : String(200) not null;
     grantId             : UUID; // null = no agent grant
     parentJobId         : UUID;
     workflowStep        : String(64);
@@ -396,9 +396,7 @@ entity BackgroundJobs : cuid, managed {
     submittedAt         : Timestamp;
     finishedAt          : Timestamp;
     attempt             : Integer not null default 0;
-    maxAttempts         : Integer not null default 1;
     leaseOwner          : String(200);
-    leaseExpiresAt      : Timestamp;
     heartbeatAt         : Timestamp;
     submissionId        : UUID;
     txId                : HexEncoded; // a ledger identifier of the transaction
@@ -408,6 +406,9 @@ entity BackgroundJobs : cuid, managed {
     blockHeight    : Integer64;
     blockHash      : HexEncoded;
     chainSegments       : LargeString; // JSON; batches only; which calls of each segment applied
+    // Unused. CAP's deploy cannot drop a column, so these stay in the model and no service shows them.
+    maxAttempts         : Integer not null default 1;
+    leaseExpiresAt      : Timestamp;
 }
 
 entity PrivateStates {
@@ -448,7 +449,7 @@ entity WalletSyncStates {
         dustStateBlob       : LargeString;
         keyScheme           : String(16); // 'dek1'
         sdkVersion          : String(64) not null;
-        network             : String(32);
+        network             : Network;
         seedFingerprint     : String(64);
         createdAt           : Timestamp;
         updatedAt           : Timestamp;
@@ -485,7 +486,7 @@ entity Documents : cuid, managed {
     anchoredAt          : Timestamp;
     userId              : String(200);
     contractAddress     : HexEncoded;
-    network             : String(30);
+    network             : Network;
     contractName        : String(200); // may later point to a newer build
     artifactDigest      : HexEncoded;
     sessionId           : UUID;
@@ -510,7 +511,7 @@ entity PredicateAttestations : cuid, managed {
     allowedMask         : Integer64; // documentIntegrity only; bit i set = field i may differ
     provenTxHash        : HexEncoded;
     provenAt            : Timestamp;
-    network             : String(30);
+    network             : Network;
     contractName        : String(200);
     artifactDigest      : HexEncoded;
     userId              : String(200); // null = only an admin reads the row
@@ -529,7 +530,7 @@ entity DisclosureGrants : cuid, managed {
     payloadHash     : HexEncoded not null;
     attesterId      : HexEncoded;
     grantee         : HexEncoded not null;
-    level           : Integer not null; // 0 public, 1 legitimate interest, 2 authority;
+    level           : Integer not null; // 0 public, 1 legitimate interest, 2 authority
     pendingLevel    : Integer;
     contractAddress : HexEncoded not null;
     grantedTxHash   : HexEncoded;
@@ -554,17 +555,17 @@ entity NightBalances {
         balance            : Decimal(20, 0) default 0;
         utxoCount          : Integer default 0;
         firstSeenHeight    : Integer64;
-        firstSeenAt        : Timestamp;
         lastActivityHeight : Integer64;
-        lastActivityAt     : Timestamp;
         txSentCount        : Integer default 0;
         txReceivedCount    : Integer default 0;
         totalSent          : Decimal(20, 0) default 0;
         totalReceived      : Decimal(20, 0) default 0;
-        // Unused. CAP's deploy cannot drop a column, so these two stay in the model and no service shows them.
+        lastUpdatedHeight  : Integer64;
+        // Unused. CAP's deploy cannot drop a column, so these stay in the model and no service shows them.
         dustAddress        : DustAddr;
         isDustRegistered   : Boolean default false;
-        lastUpdatedHeight  : Integer64;
+        firstSeenAt        : Timestamp;
+        lastActivityAt     : Timestamp;
         lastUpdatedAt      : Timestamp;
 }
 

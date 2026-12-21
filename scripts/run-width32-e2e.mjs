@@ -6,27 +6,15 @@ import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import bip39 from 'bip39';
-import { Agent, setGlobalDispatcher } from 'undici';
-
-setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0, connectTimeout: 30_000 }));
+import { URL_BASE as BASE, READ_TIMEOUT_MS, fail, step, loginOptions, walletCredentials } from './lib/e2e-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const { resolveContractPackage } = await import('@odatano/contract-kit/node');
 const MANAGED = resolveContractPackage('@odatano/contract-attestation-vault-32', repoRoot).zkConfigPath;
 
-const BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
-const READ_TIMEOUT_MS = parseInt(process.env.E2E_READ_TIMEOUT_MIN || '10', 10) * 60_000;
-
-function fail(msg) { console.error(`FAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 const secs = (ms) => (ms / 1000).toFixed(1) + 's';
-
-if (!VK) fail('LACE_VIEWING_KEY env var is required');
-if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
 
 const { connect } = await import(pathToFileURL(path.join(repoRoot, 'src/sdk/client.mjs')).href);
 const { createTxBuilder, computeRecordKey } = await import(pathToFileURL(path.join(repoRoot, 'src/txbuilder/index.mjs')).href);
@@ -45,7 +33,7 @@ const IWS = process.env.NIGHTGATE_INDEXER_WS_URL
 const NODE = process.env.NIGHTGATE_NODE_URL || cfgMod.DEFAULT_NODE_URLS?.[NETWORK];
 if (!IHTTP || !NODE) { console.error(`no indexer or node URL for network ${NETWORK}: set NIGHTGATE_INDEXER_HTTP_URL and NIGHTGATE_NODE_URL`); process.exit(2); }
 
-const ng = connect({ baseUrl: BASE, timeoutMs: 60 * 60 * 1000 });
+const ng = connect({ baseUrl: BASE, timeoutMs: 60 * 60 * 1000, ...loginOptions() });
 
 step('1. Server width check (attestation-vault-32 registered)');
 {

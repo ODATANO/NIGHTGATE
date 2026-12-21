@@ -7,15 +7,19 @@ import { Blocks, SyncState, WalletSyncStates, type Block } from '#cds-models/mid
 import { rollbackIndexedDataFromHeight } from './rollback';
 import { errorMessage } from '../utils/errors';
 import { bareHex } from '../utils/hex-patterns';
-import type { DbService } from '../utils/db-types';
+import { countOf, type DbService } from '../utils/db-types';
 
 const { SELECT, UPDATE, DELETE } = cds.ql;
 
 const log = cds.log('nightgate:indexer');
 
-export const REINDEX_SLICE_BLOCKS = 2000;
+const REINDEX_SLICE_BLOCKS = 2000;
 
 const LAST_ERROR_MAX = 500;
+
+const REINDEX_DONE: Pick<SyncState, 'reindexTargetHeight' | 'lastError' | 'lastErrorAt' | 'syncStatus'> = {
+    reindexTargetHeight: null, lastError: null, lastErrorAt: null, syncStatus: 'stopped'
+};
 
 export interface ReindexProgress {
     requestedHeight: number;
@@ -45,7 +49,7 @@ export function reindexInProgress(): ReindexProgress | null {
 
 /** The height an unfinished rollback must still reach, null when none is open. */
 export async function pendingReindexHeight(db: DbService): Promise<number | null> {
-    const row: { reindexTargetHeight?: number | string | null } | null | undefined = await db.tx((tx) => tx.run(
+    const row: Pick<SyncState, 'reindexTargetHeight'> | null | undefined = await db.tx((tx) => tx.run(
         SELECT.one.from(SyncState).columns('reindexTargetHeight').where({ ID: 'SINGLETON' })
     ));
     return row?.reindexTargetHeight == null ? null : Number(row.reindexTargetHeight);
@@ -82,7 +86,7 @@ async function runReindex(db: DbService, progress: ReindexProgress, crawler: Rei
 // An open lower target stays: the blocks above it may still hold the old data.
 async function saveTarget(db: DbService, height: number): Promise<number> {
     return db.tx(async (tx) => {
-        const row: { reindexTargetHeight?: number | string | null } | null | undefined = await tx.run(
+        const row: Pick<SyncState, 'reindexTargetHeight'> | null | undefined = await tx.run(
             SELECT.one.from(SyncState).columns('reindexTargetHeight').where({ ID: 'SINGLETON' })
         );
         const target = row?.reindexTargetHeight == null ? height : Math.min(height, Number(row.reindexTargetHeight));
@@ -95,12 +99,14 @@ async function rollbackInSlices(db: DbService, progress: ReindexProgress, target
     for (;;) {
         // Every read runs in the slice's own transaction, never in the caller's request transaction.
         const { sliceFrom, result } = await db.tx(async (tx) => {
-            const top: { height?: number } | null | undefined = await tx.run(
+            const top: Pick<Block, 'height'> | null | undefined = await tx.run(
                 SELECT.one.from(Blocks).columns('height').where({ height: { '>=': target } }).orderBy('height desc')
             );
             const from = top?.height == null ? target : Math.max(target, Number(top.height) - sliceBlocks + 1);
-            const done = from === target ? { reindexTargetHeight: null, lastError: null, lastErrorAt: null } : {};
-            return { sliceFrom: from, result: await rollbackIndexedDataFromHeight(tx, from, { syncStatus: 'stopped', extraSyncState: { syncProgress: 0, ...done } }) };
+            const rolledBack = await rollbackIndexedDataFromHeight(tx, from, { syncStatus: 'stopped', extraSyncState: { syncProgress: 0 } });
+            // The rollback writes SyncState only when it removed blocks, so the last slice clears the target itself.
+            if (from === target) await tx.run(UPDATE.entity(SyncState).set(REINDEX_DONE).where({ ID: 'SINGLETON' }));
+            return { sliceFrom: from, result: rolledBack };
         });
         progress.blocksRolledBack += result.blocksRolledBack;
         progress.transactionsRolledBack += result.transactionsRolledBack;
@@ -168,7 +174,7 @@ export async function adoptNodeChain(db: DbService, node: FinalizedChain, opts: 
     const { height: nodeHeight } = await node.head();
     const [lowest]: Array<Pick<Block, 'height'>> = await db.run(SELECT.from(Blocks).columns('height').orderBy('height asc').limit(1)) ?? [];
     const [highest]: Array<Pick<Block, 'height'>> = await db.run(SELECT.from(Blocks).columns('height').orderBy('height desc').limit(1)) ?? [];
-    const walletStates = (await db.run(SELECT.from(WalletSyncStates).columns('accountId')) ?? []).length;
+    const walletStates = await countOf(db, SELECT.one.from(WalletSyncStates).columns('count(*) as count'));
     const report: ChainAdoption = {
         indexedHeight: highest ? Number(highest.height) : null, nodeHeight, lastCommonHeight: null, blocksAbove: 0, walletStates, verdict: 'same', applied: false
     };
@@ -183,7 +189,7 @@ export async function adoptNodeChain(db: DbService, node: FinalizedChain, opts: 
 
     const from = common === null ? first : common + 1;
     report.verdict = 'other-chain';
-    report.blocksAbove = (await db.run(SELECT.from(Blocks).columns('ID').where({ height: { '>=': from } })) ?? []).length;
+    report.blocksAbove = await countOf(db, SELECT.one.from(Blocks).columns('count(*) as count').where({ height: { '>=': from } }));
     if (!opts.apply) return report;
 
     // Wallet states first: an interrupted rollback is finished by the next start, a later delete would not be.

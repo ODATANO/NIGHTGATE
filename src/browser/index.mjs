@@ -32,18 +32,20 @@ export {
     prepareProveFieldsDiffer,
     prepareVaultBatch
 } from './attestation-vault-calls.mjs';
+import { ATTESTATION_VAULT_CIRCUITS } from './attestation-vault-calls.mjs';
+
+// The proof circuits are not listed, because a document holder can prove without the attester's secret key.
+const ATTESTER_GATED = ['attest', 'retract', 'grantDisclosure', 'revokeDisclosure', 'registerDocument', 'bindDocument', 'anchorContentRoot'];
+const MERKLE_WITNESSED = ['proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison'];
 
 /** Fixed facts about the shipped contracts. Address and key URL come from the server's `/contract-manifest` route. */
 export const CONTRACTS = {
     'attestation-vault': {
         name: 'attestation-vault',
         artifactSubpath: '@odatano/nightgate-tx/attestation-vault',
-        circuits: ['attest', 'retract', 'grantDisclosure', 'revokeDisclosure', 'registerDocument', 'bindDocument', 'anchorContentRoot', 'proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison'],
-        // Circuits that need the attester's secret key.
-        // The proof circuits are not listed, because a document holder can prove without it.
-        attesterGated: ['attest', 'retract', 'grantDisclosure', 'revokeDisclosure', 'registerDocument', 'bindDocument', 'anchorContentRoot'],
-        // Circuits that need the document's Merkle proof data as private input.
-        merkleWitnessed: ['proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison'],
+        circuits: [...ATTESTATION_VAULT_CIRCUITS],
+        attesterGated: [...ATTESTER_GATED],
+        merkleWitnessed: [...MERKLE_WITNESSED],
         hasPrivateState: false,
         // A document has up to `slotWidth` provable fields, stored as a Merkle tree of depth `merkleDepth`.
         // For a vault with another width, pass `slotWidth` to the prepare helpers and to buildAttestationVaultWitnesses.
@@ -55,9 +57,9 @@ export const CONTRACTS = {
     'attestation-vault-32': {
         name: 'attestation-vault-32',
         artifactSubpath: '@odatano/nightgate-tx/attestation-vault-32',
-        circuits: ['attest', 'retract', 'grantDisclosure', 'revokeDisclosure', 'registerDocument', 'bindDocument', 'anchorContentRoot', 'proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison'],
-        attesterGated: ['attest', 'retract', 'grantDisclosure', 'revokeDisclosure', 'registerDocument', 'bindDocument', 'anchorContentRoot'],
-        merkleWitnessed: ['proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership', 'proveDocumentComparison'],
+        circuits: [...ATTESTATION_VAULT_CIRCUITS],
+        attesterGated: [...ATTESTER_GATED],
+        merkleWitnessed: [...MERKLE_WITNESSED],
         hasPrivateState: false,
         slotWidth: 32,
         merkleDepth: 5

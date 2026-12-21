@@ -3,11 +3,14 @@
 // This module does not import `@sap/cds`, because the worker loads it too.
 
 import {
-    CONFIG_TABLE, configSpec, resolveOne, resolveConfigTable, capConfigKey, capConfigValue, isEnvOnlyKey,
-    type ConfigValue, type ConfigSpec
+    CONFIG_TABLE, configSpec, resolveOne, resolveConfigTable, capConfigKey, capConfigValue, isEnvOnlyKey, enumConfigValue,
+    type ConfigValue, type ConfigSpec, type EnumConfigKey, type EnumConfigValue
 } from './config-table';
 
 type WarnSink = (message: string) => void;
+
+/** The CAP config a getter reads in place of the registered one. `null` reads the environment only. */
+export type CapConfig = Record<string, unknown> | null;
 
 // eslint-disable-next-line no-console -- cds-free module: the console is the sink until one is installed
 let warnSink: WarnSink = (message) => console.warn(`[nightgate:config] ${message}`);
@@ -40,11 +43,6 @@ export function setConfigOverrideSource(source: (() => Record<string, unknown> |
     overrideSource = source;
 }
 
-/** Worker thread only: use this copy of the main thread's settings. */
-export function pinResolvedConfig(snapshot: Record<string, ConfigValue> | undefined | null): void {
-    pinned = snapshot ? { ...snapshot } : undefined;
-}
-
 export function __resetConfigForTests(): void {
     pinned = undefined;
     workerDataChecked = true;
@@ -66,13 +64,13 @@ function warnOnce(message: string): void {
     warnSink(message);
 }
 
-function read(spec: ConfigSpec): ConfigValue {
+function read(spec: ConfigSpec, cap?: CapConfig): ConfigValue {
     pinFromWorkerDataOnce();
     if (pinned) {
         // A key missing from the copy keeps its default.
         return Object.prototype.hasOwnProperty.call(pinned, spec.key) ? pinned[spec.key] : spec.default;
     }
-    const { value, warning } = resolveOne(spec, process.env, overrideSource?.());
+    const { value, warning } = resolveOne(spec, process.env, cap === undefined ? overrideSource?.() : cap);
     if (warning) warnOnce(warning);
     return value;
 }
@@ -90,16 +88,16 @@ export function configIsSet(key: string): boolean {
     return v !== undefined && v !== null && v !== '';
 }
 
-export function configInt(key: string): number | undefined {
+export function configInt(key: string, cap?: CapConfig): number | undefined {
     const spec = configSpec(key);
     if (spec.kind !== 'int' && spec.kind !== 'ms') throw new Error(`config: '${key}' is a ${spec.kind}, not a number`);
-    const v = read(spec);
+    const v = read(spec, cap);
     return typeof v === 'number' ? v : undefined;
 }
 
 /** Like `configInt`, for keys that have a default and so always have a value. */
-export function configNumber(key: string): number {
-    const v = configInt(key);
+export function configNumber(key: string, cap?: CapConfig): number {
+    const v = configInt(key, cap);
     if (v === undefined) throw new Error(`config: '${key}' has no value and no default`);
     return v;
 }
@@ -110,10 +108,10 @@ export function configMs(key: string): number {
     return configNumber(key);
 }
 
-export function configBool(key: string): boolean | undefined {
+export function configBool(key: string, cap?: CapConfig): boolean | undefined {
     const spec = configSpec(key);
     if (spec.kind !== 'bool') throw new Error(`config: '${key}' is a ${spec.kind}, not a boolean`);
-    const v = read(spec);
+    const v = read(spec, cap);
     return typeof v === 'boolean' ? v : undefined;
 }
 
@@ -121,23 +119,24 @@ export function configFlag(key: string): boolean {
     return configBool(key) === true;
 }
 
-export function configString(key: string): string | undefined {
+export function configString(key: string, cap?: CapConfig): string | undefined {
     const spec = configSpec(key);
     if (spec.kind === 'list' || spec.kind === 'bool' || spec.kind === 'int' || spec.kind === 'ms') {
         throw new Error(`config: '${key}' is a ${spec.kind}, not a string`);
     }
-    const v = read(spec);
+    const v = read(spec, cap);
     return typeof v === 'string' && v !== '' ? v : undefined;
 }
 
-export function configEnum<T extends string>(key: string): T | undefined {
-    return configString(key) as T | undefined;
+export function configEnum<K extends EnumConfigKey>(key: K, cap?: CapConfig): EnumConfigValue<K> | undefined {
+    const v = configString(key, cap);
+    return v === undefined ? undefined : enumConfigValue(key, v);
 }
 
-export function configList(key: string): string[] {
+export function configList(key: string, cap?: CapConfig): string[] {
     const spec = configSpec(key);
     if (spec.kind !== 'list') throw new Error(`config: '${key}' is a ${spec.kind}, not a list`);
-    const v = read(spec);
+    const v = read(spec, cap);
     return Array.isArray(v) ? v : [];
 }
 

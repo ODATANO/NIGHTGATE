@@ -32,19 +32,6 @@ describe('ERROR_CODES', () => {
         expect(raised.filter(status => !ERROR_CODES.FEE_SPONSOR_UNUSABLE.statuses.includes(status as 404))).toEqual([]);
     });
 
-    it('an error that crossed a thread keeps its own name and message; the text around it becomes its cause', () => {
-        class SyncError extends NightgateError {}
-        const thrown = new SyncError('WALLET_NOT_SYNCED', 'wallet not synced to tip after 1000ms', { exposeMessage: true });
-        const rebuilt = nightgateErrorFromPayload(thrown.toPayload(), { name: 'Error', message: 'send failed <- wallet not synced to tip after 1000ms <- socket closed' });
-        expect(rebuilt).toMatchObject({ name: 'SyncError', code: 'WALLET_NOT_SYNCED', status: 503, retryable: true, message: 'wallet not synced to tip after 1000ms' });
-        expect(rebuilt.cause).toMatchObject({ name: 'Error', message: 'send failed <- wallet not synced to tip after 1000ms <- socket closed' });
-        // The mark that keeps the message of a server error in production crosses with it.
-        expect((rebuilt as { $sanitize?: boolean }).$sanitize).toBe(false);
-        const plain = nightgateErrorFromPayload(new NightgateError('TX_FAILED', 'did not apply').toPayload(), { name: 'NightgateError', message: 'did not apply' });
-        expect(plain.cause).toBeUndefined();
-        expect((plain as { $sanitize?: boolean }).$sanitize).toBeUndefined();
-    });
-
     it('tell a job code and a number of the node from any other text', () => {
         expect(['TX_FAILED', 'UNKNOWN_ERROR', 'CHILD_FAILED'].every(isJobErrorCode)).toBe(true);
         expect(['RATE_LIMITED', 'TxFailed', 'TypeError', '', null, 1010].some(isJobErrorCode)).toBe(false);
@@ -122,10 +109,23 @@ describe('NightgateError', () => {
     });
 
     it('round-trips through a structured clone (the worker boundary)', () => {
-        const e = new NightgateError('SUBMIT_PHASE_FAILED', 'send failed', { info: { phase: 'send' } });
+        const e = new NightgateError('SUBMIT_PHASE_FAILED', 'request failed', { info: { phase: 'request' } });
         const back = nightgateErrorFromPayload(structuredClone(e.toPayload()));
         expect(isNightgateError(back)).toBe(true);
-        expect([back.code, back.status, back.retryable, back.message, back.info]).toEqual(['SUBMIT_PHASE_FAILED', 502, false, 'send failed', { phase: 'send' }]);
+        expect([back.code, back.status, back.retryable, back.message, back.info]).toEqual(['SUBMIT_PHASE_FAILED', 502, false, 'request failed', { phase: 'request' }]);
+    });
+
+    it('an error that crossed a thread keeps its own name and message; the text around it becomes its cause', () => {
+        class SyncError extends NightgateError {}
+        const thrown = new SyncError('WALLET_NOT_SYNCED', 'wallet not synced to tip after 1000ms', { exposeMessage: true });
+        const rebuilt = nightgateErrorFromPayload(thrown.toPayload(), { name: 'Error', message: 'send failed <- wallet not synced to tip after 1000ms <- socket closed' });
+        expect(rebuilt).toMatchObject({ name: 'SyncError', code: 'WALLET_NOT_SYNCED', status: 503, retryable: true, message: 'wallet not synced to tip after 1000ms' });
+        expect(rebuilt.cause).toMatchObject({ name: 'Error', message: 'send failed <- wallet not synced to tip after 1000ms <- socket closed' });
+        // The mark that keeps the message of a server error in production crosses with it.
+        expect((rebuilt as { $sanitize?: boolean }).$sanitize).toBe(false);
+        const plain = nightgateErrorFromPayload(new NightgateError('TX_FAILED', 'did not apply').toPayload(), { name: 'NightgateError', message: 'did not apply' });
+        expect(plain.cause).toBeUndefined();
+        expect((plain as { $sanitize?: boolean }).$sanitize).toBeUndefined();
     });
 
     it('rebuilds an unknown code as its status class and keeps the name', () => {
@@ -142,8 +142,6 @@ describe('NightgateError', () => {
 });
 
 describe('normalizeHttpError', () => {
-    const prodEnv = process.env.NODE_ENV;
-    afterEach(() => { if (prodEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prodEnv; });
 
     it('turns a numeric reject code into its status and class code', () => {
         const err: any = { code: 400, message: 'bad' };
@@ -173,7 +171,7 @@ describe('normalizeHttpError', () => {
     });
 
     it('gives a combined input error without own status the status of its parts, not 500', () => {
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('NODE_ENV', 'production');
         const err: any = { message: 'MULTIPLE_ERRORS', details: [
             { status: 400, code: 'ASSERT_DATA_TYPE', message: 'not a Map', target: 'document' },
             { status: 400, code: 'ASSERT_ARRAY', message: 'Value must be an array', target: 'proofFields' }] };
@@ -186,7 +184,7 @@ describe('normalizeHttpError', () => {
     });
 
     it('withholds a 5xx message in production itself, so the code survives', () => {
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('NODE_ENV', 'production');
         const err: any = { code: 503, message: 'secret upstream detail' };
         normalizeHttpError(err);
         expect([err.code, err.message, err.$sanitize]).toEqual(['UNAVAILABLE', 'Service Unavailable', false]);
@@ -196,7 +194,7 @@ describe('normalizeHttpError', () => {
     });
 
     it('strips everything but code, message and status from a 5xx it sanitizes', () => {
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('NODE_ENV', 'production');
         const err: any = { status: 502, message: 'upstream secret', reason: 'SECRET', innererror: { x: 1 }, details: [{ message: 'd' }], extra: 'e' };
         normalizeHttpError(err);
         expect(Object.keys(err).sort()).toEqual(['$sanitize', 'code', 'message', 'status']);
@@ -204,48 +202,12 @@ describe('normalizeHttpError', () => {
     });
 
     it('keeps 5xx messages outside production and ignores non-objects', () => {
-        delete process.env.NODE_ENV;
+        vi.stubEnv('NODE_ENV', undefined);
         const err: any = { code: 500, message: 'detail' };
         normalizeHttpError(err);
         expect(err.message).toBe('detail');
         expect(() => normalizeHttpError(undefined)).not.toThrow();
         expect(() => normalizeHttpError('x')).not.toThrow();
-    });
-});
-
-describe('a read the database stopped', () => {
-    it('answers 504 QUERY_TIMEOUT with the time limit and drops the statement text', () => {
-        const err: Record<string, unknown> = {
-            code: '57014', message: 'canceling statement due to statement timeout', status: 500, severity: 'ERROR', query: 'SELECT secret FROM t'
-        };
-        normalizeHttpError(err);
-        expect(err).toEqual({
-            status: 504, code: 'QUERY_TIMEOUT', $sanitize: false,
-            message: 'The read ran longer than 15 s and was stopped. Narrow the filter or sort by an indexed column.'
-        });
-    });
-
-    it('names a limit under a second in milliseconds', () => {
-        process.env.NIGHTGATE_QUERY_TIMEOUT_MS = '300';
-        try {
-            const err: Record<string, unknown> = { code: '57014', message: 'canceling statement due to statement timeout' };
-            normalizeHttpError(err);
-            expect(err.message).toMatch(/longer than 300 ms /);
-        } finally {
-            delete process.env.NIGHTGATE_QUERY_TIMEOUT_MS;
-        }
-    });
-
-    it('keeps its message in production', () => {
-        const saved = process.env.NODE_ENV;
-        process.env.NODE_ENV = 'production';
-        try {
-            const err: Record<string, unknown> = { code: '57014', message: 'canceling statement due to statement timeout', status: 500 };
-            normalizeHttpError(err);
-            expect(err.message).toMatch(/stopped/);
-        } finally {
-            process.env.NODE_ENV = saved;
-        }
     });
 });
 

@@ -4,41 +4,26 @@
 // Env: the server's NIGHTGATE_NODE_URL or NIGHTGATE_CRAWLER_NODE_URL, and NIGHTGATE_DB_URL or NIGHTGATE_DB_PATH.
 
 import { createRequire } from 'node:module';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { holdDatabase } from './lib/operator-tool.mjs';
 
 const require = createRequire(import.meta.url);
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const say = (message) => console.log(`[adopt-chain] ${message}`);
 
-
 const APPLY = process.argv.includes('--apply');
 const positional = process.argv.slice(2).filter(a => !a.startsWith('--'));
 
 const cds = require('@sap/cds');
-const { postgresCredentials, postgresKind } = await import(new URL('../docker/cds-config.mjs', import.meta.url).href);
-
-const dbUrl = String(process.env.NIGHTGATE_DB_URL ?? '').trim();
-if (dbUrl) {
-    cds.env.requires.kinds = { ...(cds.env.requires.kinds ?? {}), postgres: postgresKind() };
-    cds.env.requires.db = { kind: 'postgres', credentials: postgresCredentials(dbUrl) };
-} else {
-    const dbPath = path.resolve(positional[0] || process.env.NIGHTGATE_DB_PATH || path.join(packageRoot, 'db/midnight.db'));
-    if (!fs.existsSync(dbPath)) {
-        console.error(`[adopt-chain] no database at ${dbPath} (pass the path as an argument, set NIGHTGATE_DB_PATH, or NIGHTGATE_DB_URL for PostgreSQL)`);
-        process.exit(2);
-    }
-    cds.env.requires.db = { kind: 'sqlite', credentials: { url: dbPath } };
-}
+const { bindDatabase } = await import(new URL('../docker/cds-config.mjs', import.meta.url).href);
+try { bindDatabase(cds, { positional }); } catch (err) { console.error(`[adopt-chain] ${err.message}`); process.exit(2); }
 
 const fromServer = (file) => require(path.join(packageRoot, file));
 const { adoptNodeChain } = fromServer('srv/crawler/reindex.js');
 const { MidnightNodeProvider } = fromServer('srv/providers/MidnightNodeProvider.js');
 const { getNightgateConfig, resolveNightgateRuntimeConfig } = fromServer('srv/utils/nightgate-config.js');
 const { redactUrlCredentials } = fromServer('srv/utils/redact-url.js');
-const { configMs } = fromServer('srv/utils/config.js');
-const lease = fromServer('srv/utils/instance-lease.js');
 
 const { crawlerNodeUrl } = resolveNightgateRuntimeConfig(getNightgateConfig());
 if (!crawlerNodeUrl) {
@@ -50,22 +35,10 @@ const model = await cds.load('*');
 cds.model = cds.compile.for.nodejs(model);
 const db = await cds.connect.to('db');
 const node = new MidnightNodeProvider({ nodeUrl: crawlerNodeUrl, maxReconnectAttempts: 1 });
-const holder = `adopt-chain:${process.pid}`;
-let heldLease = false;
-let stopHeartbeat;
+let release;
 
 try {
-    if (APPLY) {
-        // The lease proves that no server writes to this database, and keeps one from starting meanwhile.
-        const ttlMs = configMs('NIGHTGATE_INSTANCE_LEASE_TTL_MS');
-        const attempt = await lease.tryAcquireInstanceLease(db, lease.BACKGROUND_LEASE_ROLE, holder, ttlMs);
-        if (!attempt.acquired) {
-            throw new Error(`a server holds this database (${attempt.holder}, last sign of life ${Math.round(attempt.heartbeatAgeMs / 1000)} s ago). Stop it first, then wait ${Math.round(ttlMs / 1000)} s.`);
-        }
-        heldLease = true;
-        stopHeartbeat = lease.startInstanceLeaseHeartbeat(db, lease.BACKGROUND_LEASE_ROLE, holder, Math.floor(ttlMs / 3),
-            () => console.error('[adopt-chain] ! another process took the database while this ran'), () => undefined);
-    }
+    if (APPLY) release = await holdDatabase(db, 'adopt-chain', fromServer);
 
     say(`node: ${redactUrlCredentials(crawlerNodeUrl)}`);
     await node.connect();
@@ -99,8 +72,7 @@ try {
     console.error(`[adopt-chain] ! ${err?.message ?? err}`);
     process.exitCode = 1;
 } finally {
-    stopHeartbeat?.();
     await node.disconnect().catch(() => undefined);
-    if (heldLease) await lease.releaseInstanceLease(db, lease.BACKGROUND_LEASE_ROLE, holder).catch(() => undefined);
+    await release?.();
     await cds.disconnect?.();
 }

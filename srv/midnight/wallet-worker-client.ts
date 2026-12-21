@@ -1,46 +1,40 @@
 // Main-thread side of the wallet worker pool. A wallet's facade key always picks the same worker,
 // so the per-wallet locks inside a worker stay valid. See `NIGHTGATE_SPONSOR_WORKERS` for sponsors.
 
-import type { NightgateNetwork } from '../utils/nightgate-config';
 import cds from '@sap/cds';
 import { Worker, MessageChannel, type MessagePort } from 'node:worker_threads';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import type { CapDbPrivateStateProvider } from './CapDbPrivateStateProvider';
-import type { MerkleProofBundle } from '../submission/contract-witnesses';
-import type { DeclaredTransfer, UnshieldedMove } from '../submission/submit-intent';
 import { errorName } from '../utils/format-error';
-import { nightgateErrorFromPayload, errorMessage, NightgateError } from '../utils/errors';
-import { isSubmittingMethod, WORKER_ROTATING, WORKER_ROTATED, WorkerSubmitError, isSubmitFailureCode, type SponsorPolicyArgs } from './wallet-worker-protocol';
+import { errorMessage, NightgateError } from '../utils/errors';
+import { withKeyedLock } from '../utils/keyed-lock';
+import {
+    isSubmittingMethod, WORKER_ROTATING, WORKER_ROTATED, WorkerSubmitError, isSubmitFailureCode, type RpcErrorPayload
+} from './wallet-worker-protocol';
+import { errorFromReply } from './worker-rpc/client';
+import { errorReplyOf, type WorkerRpcReply } from './worker-rpc/dispatch';
 import { getEncryptionKey } from '../utils/crypto';
 import { configEnum, configMs, configNumber, configNumberFrom, resolvedConfigSnapshot } from '../utils/config';
+import type { EnumConfigValue } from '../utils/config-table';
 import { recordDustCollapseSample, forgetDustCollapseStats, type DustCollapseSample } from './dust-collapse-stats';
 import type { profileWorker } from '#cds-models/NightgateAdminService';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { profileSeconds } from './cpu-profile';
+import type { InitArgs, SerializedBlobs } from './worker/context';
+import type { ContractRegistration } from './worker/artifacts';
+import type { RegisterDustGenerationOutcome, WalletBalanceSnapshot } from './worker/tokens';
+import type { WalletWorkerHandlers } from './worker/rpc';
 import type { SyncProgressSnapshot } from './worker/facades';
 import type { SubmitIntent } from './worker/submit';
-import type { RpcErrorPayload } from './wallet-worker-protocol';
 
 const log = cds.log('nightgate:worker-client');
 
-export interface WalletInitArgs {
-    sessionId: string;
-    seedHex: string;
-    /** BIP32 account index the seed signs with. Default 0. */
-    accountIndex?: number;
-    networkId: NightgateNetwork;
-    indexerHttpUrl: string;
-    indexerWsUrl: string;
-    proofServerUrl: string;
-    relayUrl: string;
-    restoreBlobs?: { shielded?: string; unshielded?: string; dust?: string };
-}
+/** Tells the workers of this process from those of an earlier one with the same pid. */
+const PROCESS_TAG = randomBytes(8).toString('hex');
 
-export interface SerializedBlobs {
-    shielded?: string;
-    unshielded?: string;
-    dust?: string;
-}
+export type WalletInitArgs = InitArgs;
+export type { SerializedBlobs };
 
 export type StateSaveSink = (event: {
     sessionId: string;
@@ -68,10 +62,10 @@ type WorkerMessage =
 type WorkerPortMessage =
     | ({ kind: 'submit-intent' } & SubmitIntent)
     | { kind?: undefined; ok: true; result?: unknown }
-    | { kind?: undefined; ok?: false; error?: RpcErrorPayload | string };
+    | { kind?: undefined; ok?: false; error?: RpcErrorPayload };
 
 const syncProgressCache = new Map<string, WalletSyncProgress>();
-/** Which worker a wallet reported from, so a crash clears only that worker's wallets. */
+/** The worker each wallet was sent to. A wallet stays there, and a crash clears only that worker's wallets. */
 const sessionWorker = new Map<string, string>();
 
 // A worker exit rejects these, because their ports would never reply.
@@ -120,9 +114,6 @@ export function workerResourceLimits(env: NodeJS.ProcessEnv = process.env): { ma
     return { maxYoungGenerationSizeMb: Math.max(16, n) };
 }
 
-// Stores the saves of one wallet one after another in arrival order; wallets do not wait for each other.
-const stateSaveChains = new Map<string, Promise<void>>();
-
 function rejectPendingRpcs(slot: WorkerSlot, reason: string, name?: string): void {
     for (const p of [...slot.pendingRpcs]) {
         const err = new Error(reason);
@@ -135,9 +126,7 @@ function rejectPendingRpcs(slot: WorkerSlot, reason: string, name?: string): voi
 const RPC_TIMEOUT_MS = configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS');
 const INTENT_PERSIST_WARN_MS = 5_000;
 
-/**
- * One private state provider per submission, so concurrent calls never share the current contract address.
- */
+// One provider per submission: it is bound to the account and its storage password.
 const privateStateProviders = new Map<string, CapDbPrivateStateProvider>();
 
 export function registerPrivateStateProvider(proxyId: string, provider: CapDbPrivateStateProvider): void {
@@ -154,7 +143,7 @@ function resolveWorkerEntry(): string {
 
 // ---- Worker pool: which worker holds which wallet --------------------------------------------
 
-export type SponsorWorkersMode = 'shared' | 'dedicated';
+export type SponsorWorkersMode = EnumConfigValue<'NIGHTGATE_SPONSOR_WORKERS'>;
 
 /** Wallets assigned to a worker of their own (pool sponsors under `dedicated`). */
 const dedicatedFacades = new Set<string>();
@@ -166,7 +155,7 @@ export function walletWorkerPoolConfig(): { walletWorkers: number; sponsorWorker
     if (!poolConfig) {
         poolConfig = {
             walletWorkers: Math.max(1, Math.floor(configNumber('NIGHTGATE_WALLET_WORKERS'))),
-            sponsorWorkers: configEnum<SponsorWorkersMode>('NIGHTGATE_SPONSOR_WORKERS') ?? 'shared'
+            sponsorWorkers: configEnum('NIGHTGATE_SPONSOR_WORKERS') ?? 'shared'
         };
     }
     return poolConfig;
@@ -249,7 +238,7 @@ async function startWorkerSlot(slot: WorkerSlot): Promise<void> {
     const entry = resolveWorkerEntry();
     const worker = new Worker(entry, {
         // The worker gets its config from here and never reads the environment.
-        workerData: { encryptionKeyRing: getEncryptionKey().toSpec() ?? null, config: resolvedConfigSnapshot(), workerId: slot.id },
+        workerData: { encryptionKeyRing: getEncryptionKey().toSpec() ?? null, config: resolvedConfigSnapshot(), workerId: slot.id, processTag: PROCESS_TAG },
         resourceLimits: workerResourceLimits(),
         // false sends worker output to the main process streams.
         stderr: false,
@@ -277,19 +266,15 @@ async function startWorkerSlot(slot: WorkerSlot): Promise<void> {
         if (msg?.kind === 'state-save') {
             // Ack only a stored save. One wallet's saves are stored in arrival order,
             // because a restored dust state relies on the last save winning.
-            const key = String(msg.sessionId ?? '');
-            const chain = (stateSaveChains.get(key) ?? Promise.resolve())
-                .then(async () => {
-                    if (!stateSaveSink) {
-                        log.error(`${tag}: state save of ${key.slice(0, 16)} dropped, no state-save sink is wired`);
-                        return;
-                    }
-                    await stateSaveSink(msg);
-                    if (msg.seq != null) worker.postMessage({ kind: 'state-save-ack', sessionId: msg.sessionId, seq: msg.seq });
-                })
-                .catch(() => { /* no ack; the sink logs its own failures */ });
-            stateSaveChains.set(key, chain);
-            void chain.then(() => { if (stateSaveChains.get(key) === chain) stateSaveChains.delete(key); });
+            const key = msg.sessionId;
+            void withKeyedLock(`wallet-state-save:${key}`, async () => {
+                if (!stateSaveSink) {
+                    log.error(`${tag}: state save of ${key.slice(0, 16)} dropped, no state-save sink is wired`);
+                    return;
+                }
+                await stateSaveSink(msg);
+                if (msg.seq != null) worker.postMessage({ kind: 'state-save-ack', sessionId: key, seq: msg.seq });
+            }).catch(() => { /* no ack; the sink logs its own failures */ });
         } else if (msg?.kind === 'log') {
             const level = msg.level === 'warn' ? 'warn'
                 : msg.level === 'error' ? 'error'
@@ -298,20 +283,20 @@ async function startWorkerSlot(slot: WorkerSlot): Promise<void> {
             cds.log('nightgate:worker')[level](msg.message);
         } else if (msg?.kind === 'sync-progress') {
             if (msg.sessionId && msg.snapshot) {
-                const snapshot = msg.snapshot as WalletSyncProgress;
+                const snapshot = msg.snapshot;
                 // Catch-up pushes carry no dust figures, so keep the previous ones.
                 const previousDust = syncProgressCache.get(msg.sessionId)?.dust;
                 if (!snapshot.dust && previousDust) snapshot.dust = previousDust;
                 syncProgressCache.set(msg.sessionId, snapshot);
-                sessionWorker.set(String(msg.sessionId), slot.id);
+                sessionWorker.set(msg.sessionId, slot.id);
             }
         } else if (msg?.kind === 'save-stats') {
-            if (msg.sessionId && msg.dust) recordDustCollapseSample(msg.sessionId, msg.dust as DustCollapseSample);
+            if (msg.sessionId && msg.dust) recordDustCollapseSample(msg.sessionId, msg.dust);
         } else if (msg?.kind === 'private-state-rpc') {
             dispatchPrivateStateRpc(msg);
         } else if (msg?.kind === 'rotating') {
             slot.rotationAnnouncedBy = worker;
-            slot.drainingWorker = worker;
+            markDraining(slot, worker);
             log.info(`${tag} announced its rotation (${msg.generations} artifact generations, ${msg.inflight ?? 0} call(s) draining); new calls wait for the respawn`);
         } else if (msg?.kind === 'rotation-done') {
             // Terminated from here so the worker never exits while it is still replying.
@@ -393,11 +378,11 @@ async function shutDownWorker(slot: WorkerSlot, w: Worker, timeoutMs: number): P
     const tag = slots.size > 1 || slot.id !== DEFAULT_SLOT ? `worker ${slot.id}` : 'worker';
     try {
         // The worker ends its saves before this call times out, so its reply still arrives.
-        const r = await rpcOnce<{ evicted: number; failed: number }>(slot, 'shutdown', { budgetMs: Math.max(1_000, timeoutMs - SHUTDOWN_REPLY_MARGIN_MS) }, timeoutMs);
+        const r = await rpcOnce(slot, 'shutdown', { budgetMs: Math.max(1_000, timeoutMs - SHUTDOWN_REPLY_MARGIN_MS) }, timeoutMs);
         if (r.failed > 0) log.error(`${tag} shutdown: ${r.evicted} facade(s) evicted, ${r.failed} WITHOUT a confirmed final save`);
         else log.info(`${tag} shutdown: ${r.evicted} facade(s) evicted, all saves confirmed`);
     } catch (err) {
-        if ((err as Error)?.name === WORKER_ROTATING) {
+        if (errorName(err) === WORKER_ROTATING) {
             // A restarting worker saves its wallets itself, so wait for its exit.
             log.info(`${tag} is rotating during shutdown; waiting for its own facade flush and exit`);
             if (!slot.drainingWorker) slot.drainingWorker = w;
@@ -452,7 +437,12 @@ export function setStateSaveSink(sink: StateSaveSink | undefined): void {
 export type SubmitIntentInfo = SubmitIntent;
 export type SubmitIntentHook = (intent: SubmitIntentInfo) => Promise<void>;
 
-async function rpc<T>(method: string, args: unknown, timeoutMs: number = RPC_TIMEOUT_MS, onSubmitIntent?: SubmitIntentHook): Promise<T> {
+type WorkerMethod = keyof WalletWorkerHandlers;
+/** The arguments of a worker method as the main thread sends them. The dispatcher adds the reply port. */
+type WorkerArgs<M extends WorkerMethod> = Omit<Parameters<WalletWorkerHandlers[M]>[0], '__replyPort'>;
+type WorkerResult<M extends WorkerMethod> = Awaited<ReturnType<WalletWorkerHandlers[M]>>;
+
+async function rpc<M extends WorkerMethod>(method: M, args: WorkerArgs<M>, timeoutMs: number = RPC_TIMEOUT_MS, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<M>> {
     assertSameWorker(method, args);
     const slot = slotOf(workerIdFor(facadeKeyOf(args)));
     // Retry once on the new worker after a planned restart. A submitting call is never
@@ -460,12 +450,12 @@ async function rpc<T>(method: string, args: unknown, timeoutMs: number = RPC_TIM
     for (let attempt = 0; ; attempt++) {
         await waitForDrainingWorker(slot);
         try {
-            return await rpcOnce<T>(slot, method, args, timeoutMs, onSubmitIntent);
+            return await rpcOnce(slot, method, args, timeoutMs, onSubmitIntent);
         } catch (err) {
-            const name = (err as Error)?.name;
+            const name = errorName(err);
             if (attempt === 0 && name === WORKER_ROTATING) {
                 // This refusal can arrive before the `rotating` message, because they use different ports.
-                if (!slot.drainingWorker && slot.worker) slot.drainingWorker = slot.worker;
+                if (!slot.drainingWorker && slot.worker) markDraining(slot, slot.worker);
                 continue;
             }
             if (attempt === 0 && name === WORKER_ROTATED && !isSubmittingMethod(method)) continue;
@@ -474,26 +464,27 @@ async function rpc<T>(method: string, args: unknown, timeoutMs: number = RPC_TIM
     }
 }
 
-async function waitForDrainingWorker(slot: WorkerSlot): Promise<void> {
-    const w = slot.drainingWorker;
-    if (!w) return;
+/** Marks the worker as draining. It is terminated when it has not exited within the drain limit, with or without a waiting call. */
+function markDraining(slot: WorkerSlot, worker: Worker): void {
+    if (slot.drainingWorker === worker) return;
+    slot.drainingWorker = worker;
     const ceiling = drainMaxMs();
-    await new Promise<void>(resolve => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const done = () => { if (timer) clearTimeout(timer); resolve(); };
-        w.once('exit', done);
-        // The exit already happened before we subscribed.
-        if (slot.drainingWorker !== w) { w.off('exit', done); resolve(); return; }
-        timer = setTimeout(() => {
-            if (slot.drainingWorker !== w) return;
-            log.warn(`worker ${slot.id} rotation drain exceeded ${ceiling}ms; terminating the draining worker (in-flight submits announced their identifiers, reconciliation resolves them)`);
-            void w.terminate().catch(() => undefined);
-        }, ceiling);
-        timer.unref();
-    });
+    const timer = setTimeout(() => {
+        if (slot.drainingWorker !== worker) return;
+        log.warn(`worker ${slot.id} rotation drain exceeded ${ceiling}ms; terminating the draining worker (in-flight submits announced their identifiers, reconciliation resolves them)`);
+        void worker.terminate().catch(() => undefined);
+    }, ceiling);
+    timer.unref();
+    worker.once('exit', () => clearTimeout(timer));
 }
 
-async function rpcOnce<T>(slot: WorkerSlot, method: string, args: unknown, timeoutMs: number, onSubmitIntent?: SubmitIntentHook): Promise<T> {
+function waitForDrainingWorker(slot: WorkerSlot): Promise<void> {
+    const w = slot.drainingWorker;
+    if (!w) return Promise.resolve();
+    return new Promise<void>(resolve => { w.once('exit', () => resolve()); });
+}
+
+async function rpcOnce<M extends WorkerMethod>(slot: WorkerSlot, method: M, args: WorkerArgs<M>, timeoutMs: number, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<M>> {
     if (!slot.worker) {
         if (!everStarted) {
             throw new Error('wallet-worker not started');
@@ -501,7 +492,7 @@ async function rpcOnce<T>(slot: WorkerSlot, method: string, args: unknown, timeo
         await startWorkerSlot(slot);
     }
     const worker = slot.worker!;
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<WorkerResult<M>>((resolve, reject) => {
         const { port1, port2 } = new MessageChannel();
         let settled = false;
         // Set once the worker answered. The call settles only after this call's submit hooks are done too.
@@ -583,34 +574,25 @@ async function rpcOnce<T>(slot: WorkerSlot, method: string, args: unknown, timeo
             }
             finish(() => {
                 if (msg?.ok) {
-                    resolve(msg.result as T);
+                    resolve(msg.result as WorkerResult<M>);
                     return;
                 }
                 const payload = msg?.error;
-                if (payload && typeof payload === 'object' && typeof payload.message === 'string') {
-                    const coded = payload.nightgate
-                        ? nightgateErrorFromPayload(payload.nightgate, { name: payload.name, message: payload.message })
-                        : undefined;
+                if (payload) {
                     const code = payload.code;
                     if (isSubmitFailureCode(code)) {
                         const submitErr = new WorkerSubmitError({ ...payload, code });
-                        if (coded) submitErr.cause = coded;
+                        if (payload.nightgate) submitErr.cause = errorFromReply(payload);
                         reject(submitErr);
                         return;
                     }
-                    if (coded) {
-                        reject(coded);
-                        return;
-                    }
-                    const err = new Error(payload.message);
-                    if (typeof payload.name === 'string' && payload.name) err.name = payload.name;
-                    reject(err);
+                    reject(errorFromReply(payload));
                 } else {
-                    reject(new Error(typeof payload === 'string' ? payload : 'worker rpc failed'));
+                    reject(new Error('worker rpc failed'));
                 }
             });
         });
-        port2.once('messageerror', err => finish(() => reject(err as Error)));
+        port2.once('messageerror', err => finish(() => reject(err)));
         try {
             worker.postMessage(
                 { kind: 'rpc', method, args, port: port1 },
@@ -618,7 +600,7 @@ async function rpcOnce<T>(slot: WorkerSlot, method: string, args: unknown, timeo
             );
         } catch (err) {
             // Never sent, so fail now instead of waiting for the timeout.
-            pending.reject(err as Error);
+            pending.reject(err instanceof Error ? err : new Error(errorMessage(err)));
         }
     });
 }
@@ -643,8 +625,8 @@ function dispatchPrivateStateRpc(msg: PrivateStateRpcMessage): void {
     if (!provider) {
         port.postMessage({
             ok: false,
-            error: { name: 'PrivateStateProxyMissing', message: `Unknown proxyId=${String(proxyId).slice(0, 16)}` }
-        });
+            error: { name: 'PrivateStateProxyMissing', message: `Unknown proxyId=${String(proxyId).slice(0, 16)}`, causes: [] }
+        } satisfies WorkerRpcReply);
         port.close();
         return;
     }
@@ -652,15 +634,9 @@ function dispatchPrivateStateRpc(msg: PrivateStateRpcMessage): void {
     (async () => {
         try {
             const result = await dispatchPrivateStateMethod(provider, String(method), args ?? []);
-            port.postMessage({ ok: true, result });
+            port.postMessage({ ok: true, result } satisfies WorkerRpcReply);
         } catch (err: unknown) {
-            port.postMessage({
-                ok: false,
-                error: {
-                    name: errorName(err),
-                    message: errorMessage(err)
-                }
-            });
+            port.postMessage({ ok: false, error: errorReplyOf(err) } satisfies WorkerRpcReply);
         } finally {
             port.close();
         }
@@ -689,21 +665,19 @@ async function dispatchPrivateStateMethod(
     }
 }
 
-export function walletInit(args: WalletInitArgs): Promise<{
-    facadeReady: boolean;
-    alreadyExisted: boolean;
-    sdkVersion?: string;
-}> {
+export function walletInit(args: WalletInitArgs): Promise<WorkerResult<'init'>> {
+    // A wallet never moves, so its worker is fixed once its build is sent, also when the build fails.
+    sessionWorker.set(args.sessionId, workerIdFor(args.sessionId));
     return rpc('init', args);
 }
 
 /** Waits until the wallet is synced. Fails after `timeoutMs` in total or after `stallMs` without progress. */
-export function walletWaitForSyncedState(sessionId: string, timeoutMs?: number, stallMs?: number): Promise<{ synced: true }> {
+export function walletWaitForSyncedState(sessionId: string, timeoutMs?: number, stallMs?: number): Promise<WorkerResult<'waitForSyncedState'>> {
     const workerBudgetMs = timeoutMs ?? 12 * 60 * 60 * 1000;
     return rpc('waitForSyncedState', { sessionId, timeoutMs, stallMs }, workerBudgetMs + 5 * 60 * 1000);
 }
 
-export async function walletEvict(sessionId: string): Promise<{ evicted: boolean; saved?: boolean }> {
+export async function walletEvict(sessionId: string): Promise<WorkerResult<'evict'>> {
     try {
         // The caller stops tracking saves for this session once we reply, so the final save must be stored first.
         return await rpc('evict', { sessionId, awaitSaveAck: true });
@@ -727,7 +701,7 @@ export function walletGetSyncProgress(sessionId: string): WalletSyncProgress | n
 }
 
 export interface WalletWorkerStatus {
-    /** A worker has been started at least once in this process. */
+    /** A worker was started and the pool was not stopped since. */
     started: boolean;
     /** Every worker that was started is alive. */
     running: boolean;
@@ -771,208 +745,81 @@ export function getWalletWorkerStatus(): WalletWorkerStatus {
     };
 }
 
-/** Registers the wallet's NIGHT UTXOs for dust generation. `syncTimeoutMs` 0 or unset waits forever. */
-export function walletRegisterDustGeneration(args: {
-    sessionId: string;
-    dustReceiverAddress?: string;
-    syncTimeoutMs?: number;
-}, onSubmitIntent?: SubmitIntentHook): Promise<RegisterDustGenerationOutcome> {
+/** Registers the wallet's NIGHT UTXOs for dust generation. `syncTimeoutMs` 0 or unset uses `NIGHTGATE_BALANCE_SYNC_TIMEOUT_MS`. */
+export function walletRegisterDustGeneration(args: WorkerArgs<'registerDustGeneration'>, onSubmitIntent?: SubmitIntentHook): Promise<RegisterDustGenerationOutcome> {
     return rpc('registerDustGeneration', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
-export interface RegisterDustGenerationOutcome {
-    /** Null when nothing was registered. */
-    txId: string | null;
-    txHash: string | null;
-    changed: boolean;
-    reason: 'already-registered' | 'no-night-utxos' | null;
-    registeredCount: number;
-    /** All NIGHT UTXOs of the wallet, registered or not, at the time of the call. */
-    totalNightUtxos: number;
-    /** The receiver that was applied. Null when nothing was registered. */
-    dustReceiverAddress: string | null;
-    /** The receiver the call asked for, applied or not. */
-    requestedReceiver: string;
-    registeredUtxosBefore: number;
-    /** Registered NIGHT UTXOs after the tx applied locally. Null when not seen in time. */
-    registeredUtxosAfter: number | null;
-    /** Whether the new count was seen within NIGHTGATE_DUST_REGISTER_SETTLE_MS. */
-    settled: boolean;
-    /** Whether the registration merged the UTXOs into fewer ones. Null when not seen. */
-    consolidated: boolean | null;
-    message: string;
-}
-
 /** Deregisters ALL registered NIGHT UTXOs. */
-export function walletDeregisterDustGeneration(args: {
-    sessionId: string;
-    syncTimeoutMs?: number;
-    /** Fee sponsor session, for a wallet that has no dust of its own. */
-    sponsorSessionId?: string;
-}, onSubmitIntent?: SubmitIntentHook): Promise<{
-    txId: string | null;
-    txHash: string | null;
-    deregisteredCount: number;
-    totalNightUtxos: number;
-}> {
+export function walletDeregisterDustGeneration(args: WorkerArgs<'deregisterDustGeneration'>, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'deregisterDustGeneration'>> {
     return rpc('deregisterDustGeneration', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
 /** Sends NIGHT, or the token `tokenType`. The receiver address decides shielded or unshielded. `amount` is in atoms as a decimal string. */
-export function walletTransferToken(args: {
-    sessionId: string;
-    receiverAddress: string;
-    amount: string;
-    ttlIso?: string;
-    syncTimeoutMs?: number;
-    /** Raw token type (64 hex) to send instead of NIGHT. */
-    tokenType?: string;
-}, onSubmitIntent?: SubmitIntentHook): Promise<{
-    txId: string;
-    txHash: string;
-    toLedger: 'shielded' | 'unshielded';
-    amount: string;
-    receiverAddress: string;
-}> {
+export function walletTransferToken(args: WorkerArgs<'transferToken'>, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'transferToken'>> {
     return rpc('transferToken', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
-/** A wallet's balances as the worker reports them. Amounts are decimal strings in atoms. */
-export interface WalletBalanceSnapshot {
-    shieldedNight: string;
-    unshieldedNight: string;
-    /** All other shielded tokens with a balance. Raw 64-hex type and amount in atoms. */
-    shieldedTokens: Array<{ tokenType: string; amount: string }>;
-    dustBalance: string;
-    registeredNightUtxoCount: number;
-    totalNightUtxoCount: number;
-    dustUtxoCount: number;
-    /** Dust notes free to pay a fee now. */
-    dustAvailableCount: number;
-    dustPendingCount: number;
-    dustPendingValue: string;
-    /** How often this process restored the dust wallet from a snapshot taken before a build. */
-    dustRestoreCount: number;
-}
-
-export function walletGetBalance(args: {
-    sessionId: string;
-    syncTimeoutMs?: number;
-    /** Timeout for the call itself, so polling a stuck worker does not pile up calls. */
-    rpcTimeoutMs?: number;
-}): Promise<WalletBalanceSnapshot> {
+/** `rpcTimeoutMs` bounds the call itself, so polling a stuck worker does not pile up calls. */
+export function walletGetBalance(args: WorkerArgs<'getBalance'> & { rpcTimeoutMs?: number }): Promise<WalletBalanceSnapshot> {
     const { rpcTimeoutMs, ...rest } = args;
     return rpc('getBalance', rest, rpcTimeoutMs);
 }
 
 /** Fee estimate for `walletTransferToken` without proving or sending. Dust atoms as a decimal string. */
-export function walletEstimateTransferFee(args: {
-    sessionId: string;
-    receiverAddress: string;
-    amount: string;
-    ttlIso?: string;
-    syncTimeoutMs?: number;
-    tokenType?: string;
-}): Promise<{ fee: string; toLedger: 'shielded' | 'unshielded' }> {
+export function walletEstimateTransferFee(args: WorkerArgs<'estimateTransferFee'>): Promise<WorkerResult<'estimateTransferFee'>> {
     return rpc('estimateTransferFee', args);
 }
 
-export interface WorkerContractRegistration {
-    artifactPath: string;
-    /** Hash of the contract module and its verifier keys. The worker caches modules by it. */
-    artifactDigest?: string;
-    privateStateId: string;
-    zkConfigPath: string;
-    /** Number of content slots of an attestation vault contract. 16 by default, 32 for attestation-vault-32. */
-    slotWidth?: number;
-}
+/** What the worker gets of a resolved contract, built by `workerRegistration`. */
+export type WorkerContractRegistration = ContractRegistration;
+export type { RegisterDustGenerationOutcome, WalletBalanceSnapshot };
 
-export interface WalletDeployContractArgs {
-    sessionId: string;
-    proxyId: string;
-    contractName: string;
-    registration: WorkerContractRegistration;
-    indexerHttpUrl: string;
-    indexerWsUrl: string;
-    proofServerUrl: string;
-    networkId: NightgateNetwork;
-    /** Initial private state for the new contract. Must be plain JSON. */
-    initialPrivateState: unknown;
-    sponsorSessionId?: string;
-    /** For attestation vault contracts: the recovery identity (64 hex) passed to the constructor. */
-    recoveryId?: string;
-}
-
-export interface WalletSubmitContractCallArgs {
-    sessionId: string;
-    proxyId: string;
-    contractName: string;
-    registration: WorkerContractRegistration;
-    contractAddress: string;
-    circuit: string;
-    args: unknown[];
-    indexerHttpUrl: string;
-    indexerWsUrl: string;
-    proofServerUrl: string;
-    networkId: NightgateNetwork;
-    merkleProof?: MerkleProofBundle;
-    initialPrivateState?: unknown;
-    sponsorSessionId?: string;
-}
+export type WalletDeployContractArgs = WorkerArgs<'deployContract'>;
+export type WalletSubmitContractCallArgs = WorkerArgs<'submitContractCall'>;
+export type WalletSubmitContractCallBatchArgs = WorkerArgs<'submitContractCallBatch'>;
 
 /** Private state goes through the provider registered under `proxyId`. */
-export function walletDeployContract(args: WalletDeployContractArgs, onSubmitIntent?: SubmitIntentHook): Promise<{
-    txId: string;
-    txHash: string;
-    contractAddress: string;
-    onChainStatus: string;
-}> {
+export function walletDeployContract(args: WalletDeployContractArgs, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'deployContract'>> {
     return rpc('deployContract', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
-export function walletSubmitContractCall(args: WalletSubmitContractCallArgs, onSubmitIntent?: SubmitIntentHook): Promise<{
-    txId: string;
-    txHash: string;
-    onChainStatus: string;
-    /** Height of the block the transaction landed in; null when the node did not report it. */
-    blockHeight: number | null;
-}> {
+export function walletSubmitContractCall(args: WalletSubmitContractCallArgs, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'submitContractCall'>> {
     return rpc('submitContractCall', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
 /** Builds, signs and finalizes a call as the caller. The fee is not paid and nothing is sent. */
-export function walletBuildSponsorableTx(
-    args: Omit<WalletSubmitContractCallArgs, 'sponsorSessionId'>
-): Promise<{ finalizedTxB64: string; serializedBytes: number }> {
+export function walletBuildSponsorableTx(args: WorkerArgs<'buildSponsorableTx'>): Promise<WorkerResult<'buildSponsorableTx'>> {
     return rpc('buildSponsorableTx', args);
 }
 
 /** Pays the dust fee for a tx the caller finalized and sends it, if the sponsor rules allow it. */
-export function walletSponsorFinalizedTx(args: SponsorPolicyArgs & {
-    sponsorSessionId: string;
-    finalizedTxB64: string;
-    networkId: WalletSubmitContractCallArgs['networkId'];
-}, onSubmitIntent?: SubmitIntentHook): Promise<{ txId: string; txHash: string; circuits: string[]; contractAddress: string; deployed?: string[]; minted?: string[]; unshielded?: UnshieldedMove[] }> {
+export function walletSponsorFinalizedTx(args: WorkerArgs<'sponsorFinalizedTx'>, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'sponsorFinalizedTx'>> {
     return rpc('sponsorFinalizedTx', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
-export interface WalletSubmitContractCallBatchArgs extends Omit<WalletSubmitContractCallArgs, 'circuit' | 'args'> {
-    /** The calls of one tx, in order. A call's own `merkleProof` replaces the batch-level one. */
-    calls: Array<{ circuit: string; args: unknown[]; merkleProof?: MerkleProofBundle }>;
-    /** The calls after `orderedPrefix` do not depend on each other, so the worker may reorder them. */
-    independentCalls?: boolean;
-    orderedPrefix?: number;
+export function walletSubmitContractCallBatch(args: WalletSubmitContractCallBatchArgs, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'submitContractCallBatch'>> {
+    return rpc('submitContractCallBatch', args, RPC_TIMEOUT_MS, onSubmitIntent);
 }
 
-export function walletSubmitContractCallBatch(args: WalletSubmitContractCallBatchArgs, onSubmitIntent?: SubmitIntentHook): Promise<{
-    txId: string;
-    txHash: string;
-    onChainStatus: string;
-    circuits: string[];
-    /** Height of the block the transaction landed in; null when the node did not report it. */
-    blockHeight: number | null;
-}> {
-    return rpc('submitContractCallBatch', args, RPC_TIMEOUT_MS, onSubmitIntent);
+/** Pays the fee of a caller tx that is not bound yet, so the sponsor can still add its dust spend. */
+export function walletSponsorUnboundTx(args: WorkerArgs<'sponsorUnboundTx'>, onSubmitIntent?: SubmitIntentHook): Promise<WorkerResult<'sponsorUnboundTx'>> {
+    return rpc('sponsorUnboundTx', args, RPC_TIMEOUT_MS, onSubmitIntent);
+}
+
+/** Checks that caller bytes are a plain transfer and nothing else. `unshielded` holds the terms an unshielded one shows. Throws `SPONSOR_REFUSED` otherwise. */
+export async function walletDescribeTransfer(args: WorkerArgs<'describeTransfer'>): Promise<WorkerResult<'describeTransfer'>> {
+    return rpc('describeTransfer', args, RPC_TIMEOUT_MS);
+}
+
+/** Checks that caller bytes are a proven transaction, bound or not. Throws `SPONSOR_REFUSED` for anything else. */
+export async function walletDescribeTransaction(args: WorkerArgs<'describeTransaction'>): Promise<WorkerResult<'describeTransaction'>> {
+    return rpc('describeTransaction', args, RPC_TIMEOUT_MS);
+}
+
+/** Reads the terms and input nullifiers of one swap half. Throws for anything else. */
+export async function walletDescribeSwapHalf(args: WorkerArgs<'describeSwapHalf'>): Promise<WorkerResult<'describeSwapHalf'>> {
+    return rpc('describeSwapHalf', args, RPC_TIMEOUT_MS);
 }
 
 /** Test only. */
@@ -980,7 +827,6 @@ export function __resetWalletWorkerForTests(): void {
     slots.clear();
     everStarted = false;
     stateSaveSink = undefined;
-    stateSaveChains.clear();
     syncProgressCache.clear();
     sessionWorker.clear();
     dedicatedFacades.clear();
@@ -990,44 +836,4 @@ export function __resetWalletWorkerForTests(): void {
     lastExitCode = null;
     lastExitAt = null;
     workerRotationCount = 0;
-}
-
-/** What a sponsored swap exchanged, from the maker's side. Amounts in atoms. */
-export interface SponsoredSwapTerms {
-    gives: { tokenType: string; amount: string };
-    wants: { tokenType: string; amount: string };
-}
-
-/** Pays the fee of a caller tx that is not bound yet, so the sponsor can still add its dust spend. */
-export function walletSponsorUnboundTx(args: SponsorPolicyArgs & {
-    sponsorSessionId: string;
-    /** The caller's transaction; absent for a swap. */
-    unboundTxB64?: string;
-    /** The two halves of a shielded swap, proven but not bound. The worker checks and merges them. */
-    swap?: { makerHalfB64: string; takerHalfB64: string };
-    allowSwaps?: boolean;
-    /** A plain transfer with the terms the caller declares. The worker checks its shape. */
-    transfer?: { txB64: string; tokenType: string; amount: string };
-    allowTransfers?: boolean;
-    networkId: WalletSubmitContractCallArgs['networkId'];
-}, onSubmitIntent?: SubmitIntentHook): Promise<{
-    txId: string; txHash: string; circuits: string[]; contractAddress: string; note: string; deployed?: string[]; minted?: string[];
-    swap?: SponsoredSwapTerms; transfer?: DeclaredTransfer; unshielded?: UnshieldedMove[]; nullifiers?: string[];
-}> {
-    return rpc('sponsorUnboundTx', args, RPC_TIMEOUT_MS, onSubmitIntent);
-}
-
-/** Checks that caller bytes are a plain transfer and nothing else. `unshielded` holds the terms an unshielded one shows. Throws `SPONSOR_REFUSED` otherwise. */
-export async function walletDescribeTransfer(args: { txB64: string }): Promise<{ bound: boolean; inputs: number; outputs: number; nullifiers: string[]; unshielded?: { tokenType: string; amount: string; to: string; night: boolean } }> {
-    return rpc('describeTransfer', args, RPC_TIMEOUT_MS);
-}
-
-/** Checks that caller bytes are a proven transaction, bound or not. Throws `SPONSOR_REFUSED` for anything else. */
-export async function walletDescribeTransaction(args: { txB64: string }): Promise<{ bytes: number; bound: boolean }> {
-    return rpc('describeTransaction', args, RPC_TIMEOUT_MS);
-}
-
-/** Reads the terms and input nullifiers of one swap half. Throws for anything else. */
-export async function walletDescribeSwapHalf(args: { halfB64: string }): Promise<SponsoredSwapTerms & { bound: boolean; inputs: number; nullifiers: string[] }> {
-    return rpc('describeSwapHalf', args, RPC_TIMEOUT_MS);
 }

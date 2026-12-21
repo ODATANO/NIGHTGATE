@@ -1,14 +1,12 @@
-/**
- * Sponsor policy: the transfer right, the unshielded-offer right and its type list.
- * The platform opens them, a grant can only follow and narrow.
- */
+/** Sponsor policy: the transfer right, the unshielded offer right and its type list. The platform opens them, a grant can only narrow. */
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-vi.mock('@sap/cds', () => {
-    const cds: any = { log: vi.fn(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() })) };
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
+    const cds: any = { log: mockedCdsLog() };
     cds.default = cds;
     return cds;
 });
@@ -33,24 +31,24 @@ const N2 = 'cd'.repeat(32);
 
 describe('allowTransfers, allowUnshieldedOffers and the unshielded type list', () => {
     beforeEach(() => {
-        for (const k of ENV_KEYS) delete process.env[k];
+        for (const k of ENV_KEYS) vi.stubEnv(k, undefined);
         __resetSponsorPolicyForTests();
     });
 
     it('are off by default and read from env', () => {
         expect(getGlobalSponsorPolicy()).toMatchObject({ allowTransfers: false, allowUnshieldedOffers: false, allowedUnshieldedTokenTypes: [] });
-        process.env.NIGHTGATE_SPONSOR_ALLOW_TRANSFERS = 'true';
-        process.env.NIGHTGATE_SPONSOR_ALLOW_UNSHIELDED_OFFERS = '1';
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES = `0x${N1.toUpperCase()}, ${N1}`;
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_TRANSFERS', 'true');
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_UNSHIELDED_OFFERS', '1');
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES', `0x${N1.toUpperCase()}, ${N1}`);
         expect(getGlobalSponsorPolicy()).toMatchObject({ allowTransfers: true, allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: [N1] });
-        process.env.NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES = 'abc';
+        vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES', 'abc');
         expect(() => getGlobalSponsorPolicy()).toThrow(SponsorPolicyUnavailableError);
     });
 
     it('are read from the policy file; a bad edit keeps the last good policy', () => {
         const file = path.join(tmpDir, 'policy.json');
         fs.writeFileSync(file, JSON.stringify({ allowTransfers: true, allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: [N1, N2] }));
-        process.env.NIGHTGATE_SPONSOR_POLICY_FILE = file;
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', file);
         expect(getGlobalSponsorPolicy()).toMatchObject({ allowTransfers: true, allowUnshieldedOffers: true, allowedUnshieldedTokenTypes: [N1, N2] });
         fs.writeFileSync(file, JSON.stringify({ allowUnshieldedOffers: 'yes' }));
         expect(getGlobalSponsorPolicy().allowUnshieldedOffers).toBe(true);

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import cds from '@sap/cds';
 import { startJobWithRows } from '../../srv/submission/actions/common';
 import { Documents } from '#cds-models/midnight';
@@ -34,5 +34,27 @@ describe('startJobWithRows', () => {
         const db = { run: vi.fn(async (_q: unknown): Promise<any> => undefined) };
         await startJobWithRows(db, Documents, ['doc-1'], insert, async () => ({ jobId: 'old', status: 'succeeded' as const, deduplicated: true }));
         expect(db.run.mock.calls.filter(([q]) => isDelete(q))).toHaveLength(1);
+    });
+
+    describe('a cleanup that fails', () => {
+        const failingDelete = () => ({ run: vi.fn(async (q: unknown): Promise<any> => { if (isDelete(q)) throw new Error('database is locked'); }) });
+        const LEFT_BEHIND = '1 row(s) of a job that did not start were not removed: database is locked';
+        let warn: MockInstance;
+        beforeEach(() => { warn = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => undefined); });
+        afterEach(() => { warn.mockRestore(); });
+
+        it('is logged and does not replace the reason no job started', async () => {
+            const db = failingDelete();
+            const reason = new Error('idempotency key was used with a different payload');
+            await expect(startJobWithRows(db, Documents, ['doc-1'], insert, async () => { throw reason; })).rejects.toBe(reason);
+            expect(db.run).toHaveBeenCalledTimes(2);
+            expect(warn).toHaveBeenCalledWith(LEFT_BEHIND);
+        });
+
+        it('is logged and does not fail a repeated request', async () => {
+            const earlier = { jobId: 'old', status: 'succeeded' as const, deduplicated: true };
+            await expect(startJobWithRows(failingDelete(), Documents, ['doc-1'], insert, async () => earlier)).resolves.toBe(earlier);
+            expect(warn).toHaveBeenCalledWith(LEFT_BEHIND);
+        });
     });
 });

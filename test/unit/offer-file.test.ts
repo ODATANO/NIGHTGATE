@@ -1,7 +1,4 @@
-/**
- * srv/utils/offer-file.ts: transaction bytes as bech32m text under `swapoffer`,
- * and the two forms a caller may hand a transaction over in.
- */
+/** srv/utils/offer-file.ts: transaction bytes as bech32m text under `swapoffer`, and the two forms a caller may send a transaction in. */
 import { bech32, bech32m } from '@scure/base';
 import {
     OFFER_FILE_HRP, OfferFileError, encodeOfferFile, decodeOfferFile, looksLikeOfferFile, transactionBytesOf

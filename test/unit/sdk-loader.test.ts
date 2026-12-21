@@ -1,78 +1,39 @@
 /**
- * Tests for srv/midnight/sdk-loader.ts.
- *
- * The Midnight SDK packages are ESM-only. The compiled `import('foo')`
- * resolves through the module graph, which means vi.mock() captures the same
- * path. We provide tiny stubs so the loader exercises its caching + in-flight
- * dedup logic without ever touching the real SDK.
+ * Tests for srv/midnight/sdk-loader.ts. The SDK packages are replaced by small stubs.
  */
 
 vi.mock('@midnightntwrk/midnight-js-indexer-public-data-provider', () => ({ __esModule: true, marker: 'indexer' }));
 vi.mock('@midnightntwrk/ledger-v9', () => ({ __esModule: true, marker: 'ledger-v9' }));
+vi.mock('@midnightntwrk/ledger-v8', () => ({ __esModule: true, marker: 'ledger-v8' }));
 
-import {
-    loadMidnightSdk,
-    loadLedger,
-    resetMidnightSdkCache
-} from '../../srv/midnight/sdk-loader';
+import { loadIndexerSdk, loadLedger, loadLedger8, once } from '../../srv/midnight/sdk-loader';
 
 describe('sdk-loader', () => {
-    beforeEach(() => {
-        resetMidnightSdkCache();
+    it('each loader answers with its own package', async () => {
+        expect(await loadIndexerSdk()).toMatchObject({ marker: 'indexer' });
+        expect(await loadLedger()).toMatchObject({ marker: 'ledger-v9' });
+        expect(await loadLedger8()).toMatchObject({ marker: 'ledger-v8' });
     });
 
-    describe('loadMidnightSdk', () => {
-        it('loads the indexer provider package, the one the main thread uses', async () => {
-            const bundle: any = await loadMidnightSdk();
-            expect(Object.keys(bundle)).toEqual(['indexer']);
-            expect(bundle.indexer.marker).toBe('indexer');
-        });
-
-        it('returns the cached bundle on subsequent calls (same object reference)', async () => {
-            const first = await loadMidnightSdk();
-            const second = await loadMidnightSdk();
-            expect(second).toBe(first);
-        });
-
-        it('returns the same in-flight Promise to concurrent callers', async () => {
-            const [first, second] = await Promise.all([loadMidnightSdk(), loadMidnightSdk()]);
-            expect(second).toBe(first);
-        });
-
-        it('re-loads the SDK after resetMidnightSdkCache()', async () => {
-            const first = await loadMidnightSdk();
-            resetMidnightSdkCache();
-            const second: any = await loadMidnightSdk();
-            // Different bundle object after reset: the module cache survives,
-            // but the loader's in-memory pointer was nulled, so we get a fresh
-            // bundle composition.
-            expect(second).not.toBe(first);
-            expect(second.indexer.marker).toBe('indexer');
-        });
+    it('a package is loaded once, for later and for concurrent callers', async () => {
+        const load = vi.fn(async () => ({ marker: 'loaded' }));
+        const loader = once(load);
+        const [first, second] = await Promise.all([loader(), loader()]);
+        expect(second).toBe(first);
+        expect(await loader()).toBe(first);
+        expect(load).toHaveBeenCalledTimes(1);
     });
 
-    describe('loadLedger', () => {
-        it('loads ledger-v9 and caches it', async () => {
-            const first: any = await loadLedger();
-            expect(first.marker).toBe('ledger-v9');
-            const second = await loadLedger();
-            expect(second).toBe(first);
-        });
-
-        it('returns the in-flight ledger promise to concurrent callers', async () => {
-            const [a, b] = await Promise.all([loadLedger(), loadLedger()]);
-            expect(b).toBe(a);
-        });
-
-        it('re-loads ledger after resetMidnightSdkCache() without throwing', async () => {
-            await loadLedger();
-            resetMidnightSdkCache();
-            // Underlying module identity comes from the runner's module cache,
-            // so we can't assert `!== first` like we do for the bundle
-            // wrappers. The observable behaviour is "doesn't throw, returns
-            // the module".
-            const second: any = await loadLedger();
-            expect(second.marker).toBe('ledger-v9');
-        });
+    it('a failed load is forgotten, so the next call loads again', async () => {
+        const load = vi.fn<() => Promise<string>>()
+            .mockRejectedValueOnce(new Error('package not found'))
+            .mockResolvedValue('loaded');
+        const loader = once(load);
+        const failed = [loader(), loader()];
+        await expect(failed[0]).rejects.toThrow('package not found');
+        await expect(failed[1]).rejects.toThrow('package not found');
+        expect(await loader()).toBe('loaded');
+        expect(await loader()).toBe('loaded');
+        expect(load).toHaveBeenCalledTimes(2);
     });
 });

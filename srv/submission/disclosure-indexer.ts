@@ -3,14 +3,12 @@
 import cds from '@sap/cds';
 import { DisclosureGrants, type DisclosureGrant } from '#cds-models/midnight';
 import { readDisclosureGrantsInWorker } from '../midnight/decode-worker-client';
-import { enumerateGrants, type DisclosureLedger, type DisclosureGrantRecord } from './disclosure-grants';
-import type { DbRunner } from '../utils/db-types';
-import { indexerQuery } from '../utils/indexer-graphql';
+import type { DisclosureGrantRecord } from './disclosure-grants';
+import { affectedRows, type DbRunner } from '../utils/db-types';
+import { indexerTipHeight } from '../midnight/public-data-provider';
+import { withKeyedLock } from '../utils/keyed-lock';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
-
-export { enumerateGrants };
-export type { DisclosureLedger, DisclosureGrantRecord };
 
 export interface ReindexDeps {
     db: DbRunner;
@@ -34,9 +32,6 @@ export interface ReindexResult {
 
 export const DEFAULT_SWEEP_GRACE_MS = 10 * 60 * 1000;
 
-// One reindex per contract at a time. Two parallel runs could let the older state win.
-const reindexChains = new Map<string, Promise<unknown>>();
-
 function heightOf(row: { changedAtHeight?: unknown } | null | undefined): number | null {
     const h = row?.changedAtHeight;
     if (h === null || h === undefined || h === '') return null;
@@ -46,12 +41,8 @@ function heightOf(row: { changedAtHeight?: unknown } | null | undefined): number
 
 /** Writes one contract's grants into the table and marks active rows that are gone on-chain inactive. Safe to repeat. Keeps an existing `grantedTxHash`. */
 export function reindexDisclosures(deps: ReindexDeps): Promise<ReindexResult> {
-    const key = deps.contractAddress.toLowerCase();
-    const previous = reindexChains.get(key) ?? Promise.resolve();
-    const run = previous.catch(() => undefined).then(() => reindexOnce(deps));
-    reindexChains.set(key, run);
-    run.finally(() => { if (reindexChains.get(key) === run) reindexChains.delete(key); }).catch(() => undefined);
-    return run;
+    // One reindex per contract at a time. Two parallel runs could let the older state win.
+    return withKeyedLock(`disclosure-reindex:${deps.contractAddress.toLowerCase()}`, () => reindexOnce(deps));
 }
 
 async function reindexOnce(deps: ReindexDeps): Promise<ReindexResult> {
@@ -121,24 +112,13 @@ async function reindexOnce(deps: ReindexDeps): Promise<ReindexResult> {
             const modifiedAtMs = r.modifiedAt ? Date.parse(r.modifiedAt) : NaN;
             if (Number.isFinite(modifiedAtMs) && modifiedAtMs > cutoff) continue;
         }
-        await db.run(UPDATE.entity(DisclosureGrants)
+        // A row changed since it was read keeps its state and is not counted.
+        deactivated += affectedRows(await db.run(UPDATE.entity(DisclosureGrants)
             .set({ isActive: false, modifiedAt: now, ...stamp })
-            .where({ ID: r.ID, changedAtHeight: rowHeight }));
-        deactivated++;
+            .where({ ID: r.ID, changedAtHeight: rowHeight })));
     }
 
     return { indexed: onChain.length, deactivated, snapshotHeight: height };
-}
-
-/** Latest indexer block height, or null on failure. The reindex then runs without a height. */
-export async function queryIndexerTipHeight(indexerHttpUrl: string, fetchFn: typeof fetch = fetch): Promise<number | null> {
-    try {
-        const data = await indexerQuery<{ block?: { height?: unknown } }>(indexerHttpUrl, '{ block { height } }', { fetchFn });
-        const h = Number(data?.block?.height);
-        return Number.isInteger(h) && h >= 0 ? h : null;
-    } catch {
-        return null;
-    }
 }
 
 export interface ReindexForContractArgs {
@@ -162,7 +142,7 @@ export async function reindexDisclosuresForContract(
         db,
         contractAddress,
         atHeight: args.atHeight ?? null,
-        queryTipHeight: () => queryIndexerTipHeight(contractProvidersConfig.indexerHttpUrl),
+        queryTipHeight: () => indexerTipHeight(contractProvidersConfig.indexerHttpUrl),
         readGrants: (addr, atHeight) => readDisclosureGrantsInWorker({
             contractAddress: addr,
             atHeight,

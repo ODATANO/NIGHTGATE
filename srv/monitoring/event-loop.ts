@@ -4,7 +4,7 @@
 import { monitorEventLoopDelay, type IntervalHistogram } from 'node:perf_hooks';
 import { configMs } from '../utils/config';
 
-export const EVENT_LOOP_WINDOW_MS = 30_000;
+const EVENT_LOOP_WINDOW_MS = 30_000;
 
 export interface EventLoopLagGauges {
     p50Ms: number;

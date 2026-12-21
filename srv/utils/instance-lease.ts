@@ -1,16 +1,22 @@
 // Only one process per database may run background work such as jobs and the crawler.
 // It holds a lease row in `InstanceLeases` and refreshes it regularly. A clean shutdown deletes the row.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 import { NightgateError } from './errors';
 import { InstanceLeases } from '#cds-models/midnight';
-import type { DbRunner } from './db-types';
+import { affectedRows, type DbRunner } from './db-types';
 import { isUniqueViolation } from './db-errors';
+import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 
 export const BACKGROUND_LEASE_ROLE = 'background';
+
+/** The holder name of this process. It is new with every start, so no other process can take this one's lease row for its own. */
+export function newLeaseHolder(instanceId: string): string {
+    // The column holds 200 characters.
+    return `${instanceId.slice(0, 160)}/${process.pid}/${randomBytes(8).toString('hex')}`;
+}
 
 export type LeaseAttempt =
     | { acquired: true }
@@ -68,16 +74,12 @@ export function __resetInstanceLeaseForTests(): void {
     fenced = false;
 }
 
-function affected(value: unknown): number {
-    return typeof value === 'number' ? value : Number((value as { changes?: number } | null)?.changes ?? 0);
-}
-
 /** Takes the lease when it is ours, free, or not refreshed for `ttlMs`. Otherwise returns the process that holds it. */
 export async function tryAcquireInstanceLease(
     db: DbRunner, role: string, holder: string, ttlMs: number, now: number = Date.now(), afterInsertRace = false
 ): Promise<LeaseAttempt> {
     const nowIso = new Date(now).toISOString();
-    if (affected(await db.run(UPDATE.entity(InstanceLeases).set({ heartbeatAt: nowIso }).where({ role, instanceId: holder }))) > 0) {
+    if (affectedRows(await db.run(UPDATE.entity(InstanceLeases).set({ heartbeatAt: nowIso }).where({ role, instanceId: holder }))) > 0) {
         return { acquired: true };
     }
     // The update only matches a stale row, so if two processes try at once only one wins.
@@ -85,7 +87,7 @@ export async function tryAcquireInstanceLease(
     const takeover = await db.run(UPDATE.entity(InstanceLeases)
         .set({ instanceId: holder, acquiredAt: nowIso, heartbeatAt: nowIso })
         .where({ role }).and({ heartbeatAt: { '<': staleBefore } }));
-    if (affected(takeover) > 0) return { acquired: true };
+    if (affectedRows(takeover) > 0) return { acquired: true };
     const row = await db.run(SELECT.one.from(InstanceLeases).columns('instanceId', 'heartbeatAt').where({ role }));
     if (!row) {
         try {
@@ -117,14 +119,14 @@ export async function acquireInstanceLease(
         deadline ??= now + ttlMs;
         if (now >= deadline) throw new InstanceLeaseHeldError(attempt.holder, attempt.heartbeatAgeMs);
         opts.onWait?.(attempt.holder, deadline - now);
-        await sleep(Math.min(pollMs, deadline! - now));
+        await sleep(Math.min(pollMs, deadline - now));
     }
 }
 
 /** Refreshes the lease. Returns false when another process has taken it over. */
 export async function renewInstanceLease(db: DbRunner, role: string, holder: string): Promise<boolean> {
     const n = await db.run(UPDATE.entity(InstanceLeases).set({ heartbeatAt: new Date().toISOString() }).where({ role, instanceId: holder }));
-    return affected(n) > 0;
+    return affectedRows(n) > 0;
 }
 
 export async function releaseInstanceLease(db: DbRunner, role: string, holder: string): Promise<void> {

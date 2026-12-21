@@ -1,6 +1,4 @@
-// Width-variant coverage of the server layers: the slotWidth registration
-// attribute and the vault-family witness factory dispatch. The
-// width-parameterized builders are the kit's and tested with the circuits.
+// The slotWidth attribute of a registration. The width-parameterized builders are the kit's and tested with the circuits.
 import { describe, test, expect, afterEach } from 'vitest';
 import {
     registerContract,
@@ -8,7 +6,6 @@ import {
     getContractRegistration,
     slotWidthOf
 } from '../../srv/submission/contract-registry';
-import { buildAttestationVaultWitnesses, getContractWitnessFactory } from '../../srv/submission/contract-witnesses';
 
 const WIDE = 'width-test-vault-32';
 
@@ -23,8 +20,11 @@ describe('contract-registry slotWidth', () => {
         expect(slotWidthOf(undefined)).toBe(16);
     });
 
-    test('stores and freezes an explicit width', () => {
-        registerContract(WIDE, { ...base, slotWidth: 32 });
+    test('stores a frozen copy with an explicit width', () => {
+        const given = { ...base, slotWidth: 32 };
+        registerContract(WIDE, given);
+        given.slotWidth = 16;
+        expect(Object.isFrozen(getContractRegistration(WIDE))).toBe(true);
         expect(getContractRegistration(WIDE)?.slotWidth).toBe(32);
         expect(slotWidthOf(getContractRegistration(WIDE))).toBe(32);
     });
@@ -34,14 +34,5 @@ describe('contract-registry slotWidth', () => {
     // 64-bit mask survives neither Number nor a signed Integer64 column.
     test.each([0, 3, 8, 15, 17, 64, 128, -16])('rejects invalid width %d', (w) => {
         expect(() => registerContract(WIDE, { ...base, slotWidth: w })).toThrow(/slotWidth must be 16 or 32/);
-    });
-});
-
-describe('contract-witnesses factory dispatch', () => {
-    test('both vault packages get the vault witnesses, by the package they are and not by a name that starts alike', () => {
-        expect(getContractWitnessFactory('attestation-vault')).toBe(buildAttestationVaultWitnesses);
-        expect(getContractWitnessFactory('attestation-vault-32')).toBe(buildAttestationVaultWitnesses);
-        expect(getContractWitnessFactory('attestation-vault-v2-alias')).toBeUndefined();
-        expect(getContractWitnessFactory('counter')).toBeUndefined();
     });
 });

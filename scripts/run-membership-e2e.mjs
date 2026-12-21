@@ -2,124 +2,13 @@
 // Run: node --env-file=.env scripts/run-membership-e2e.mjs
 // Env: NIGHTGATE_URL, LACE_VIEWING_KEY, LACE_MNEMONIC.
 
-import bip39 from 'bip39';
-import { Agent, setGlobalDispatcher } from 'undici';
 import { blake2b } from '@noble/hashes/blake2b';
 import { bytesToHex } from '@noble/hashes/utils';
+import { fail, step, pretty, post, fn, pollJob, pollVerify, waitForServer, walletCredentials } from './lib/e2e-client.mjs';
 
-setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0, connectTimeout: 30_000 }));
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 
-const URL_BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const ENDPOINT = `${URL_BASE}/odata/v4/midnight`;
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
-const PREWARM_TIMEOUT_MS = parseInt(process.env.E2E_PREWARM_TIMEOUT_MIN || '240', 10) * 60_000;
-const JOB_POLL_MS = parseInt(process.env.E2E_JOB_POLL_INTERVAL_MS || '5000', 10);
-const READ_TIMEOUT_MS = parseInt(process.env.E2E_READ_TIMEOUT_MIN || '10', 10) * 60_000;
-const READ_POLL_MS = 5000;
-
-function fail(msg) { console.error(`FAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
-function pretty(o) { return JSON.stringify(o, null, 2); }
 const blake2b256Hex = (s) => bytesToHex(blake2b(Buffer.from(s, 'utf8'), { dkLen: 32 }));
-
-if (!VK) fail('LACE_VIEWING_KEY env var is required');
-if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
-
-async function post(p, body, timeoutMs = 60 * 60 * 1000) {
-    const r = await fetch(`${ENDPOINT}${p}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
-    });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
-async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-async function get(p) {
-    const r = await fetch(`${ENDPOINT}${p}`, { signal: AbortSignal.timeout(120_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-// OData unbound-function call path. Numbers go unquoted, strings quoted.
-function fn(name, params) {
-    const parts = Object.entries(params)
-        .filter(([, v]) => v !== undefined && v !== null)
-        .map(([k, v]) => `${k}=${typeof v === 'number' ? v : `'${v}'`}`);
-    return `/${name}(${parts.join(',')})`;
-}
-
-async function pollJob(sessionId, jobId, label, { expect = 'succeed', timeoutMs = PREWARM_TIMEOUT_MS, intervalMs = JOB_POLL_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let last = null;
-    while (Date.now() < deadline) {
-        const r = await jobStatus(jobId, sessionId);
-        if (r.status !== 200) fail(`getJobStatus(${jobId}) → HTTP ${r.status}: ${pretty(r.body)}`);
-        const { status, result, errorCode, errorMessage } = r.body;
-        if (status !== last) { process.stdout.write(`\n     [${label}] ${jobId.slice(0, 8)} status=${status}`); last = status; }
-        else process.stdout.write('.');
-
-        if (status === 'succeeded') {
-            process.stdout.write('\n');
-            if (expect === 'fail') fail(`[${label}] expected job to FAIL but it succeeded: ${result}`);
-            return result ?? {};
-        }
-        if (status === 'failed') {
-            process.stdout.write('\n');
-            if (expect === 'fail') { console.log(`     [${label}] failed as expected: ${errorCode} :: ${errorMessage}`); return { failed: true, errorCode, errorMessage }; }
-            fail(`[${label}] job failed: ${errorCode} :: ${errorMessage}`);
-        }
-        if (status === 'reconciliation_required') {
-            process.stdout.write('\n');
-            if (expect === 'fail') { console.log(`     [${label}] reconciliation_required (terminal) :: accepted as non-success: ${errorCode} :: ${errorMessage}`); return { failed: true, reconciliation: true, errorCode, errorMessage }; }
-            fail(`[${label}] job entered reconciliation_required: ${errorCode} :: ${errorMessage}`);
-        }
-        await new Promise(res => setTimeout(res, intervalMs));
-    }
-    fail(`[${label}] job ${jobId} did not finish within ${timeoutMs / 1000}s`);
-}
-
-async function pollVerify(p, label, { expectTrue = true, timeoutMs = READ_TIMEOUT_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let lastSeen = null;
-    while (Date.now() < deadline) {
-        const r = await get(p);
-        if (r.status !== 200) fail(`GET ${p} → HTTP ${r.status}: ${pretty(r.body)}`);
-        const tag = `verified=${r.body?.verified}`;
-        if (tag !== lastSeen) { process.stdout.write(`\n     [${label}] ${tag}`); lastSeen = tag; }
-        else process.stdout.write('.');
-        if (r.body?.verified === true) {
-            process.stdout.write('\n');
-            if (!expectTrue) fail(`[${label}] expected verified=false but state says true`);
-            return r.body;
-        }
-        if (!expectTrue) { process.stdout.write('\n'); return r.body; } // one read is enough for a negative
-        await new Promise(res => setTimeout(res, READ_POLL_MS));
-    }
-    fail(`[${label}] did not reach verified=true within ${timeoutMs / 1000}s`);
-}
-
-async function waitForServer() {
-    step('Waiting for NIGHTGATE');
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-        try { const r = await fetch(`${URL_BASE}/odata/v4/midnight-indexer/getHealth()`); if (r.ok) { console.log('OK   server up'); return; } } catch {}
-        await new Promise(res => setTimeout(res, 1000));
-    }
-    fail(`Server at ${URL_BASE} did not respond within 30s`);
-}
 
 (async () => {
     await waitForServer();

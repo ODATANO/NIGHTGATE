@@ -17,10 +17,11 @@ const ok = (label, detail) => console.log(`  OK    ${label}${detail ? `  ${detai
 const warn = (label, detail) => console.log(`  WARN  ${label}${detail ? `  ${detail}` : ''}`);
 const fail = (label, detail) => { failed = true; console.log(`  FAIL  ${label}${detail ? `  ${detail}` : ''}`); };
 
-async function get(path) {
+/** Reads a function. A status listed in `also` returns its body like a 200. */
+async function get(path, also = []) {
   const res = await fetch(`${BASE}${path}`, { headers, signal: AbortSignal.timeout(20000) });
   const body = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(`HTTP ${res.status}${body?.error?.message ? `: ${body.error.message}` : ''}`);
+  if (!res.ok && !also.includes(res.status)) throw new Error(`HTTP ${res.status}${body?.error?.message ? `: ${body.error.message}` : ''}`);
   return body;
 }
 
@@ -36,8 +37,10 @@ try {
 }
 
 try {
-  const r = await get('/odata/v4/midnight-indexer/getReadiness()');
-  const checks = Object.entries(r.checks || {}).map(([k, v]) => `${k}=${v ? 'ok' : 'DOWN'}`).join(' ');
+  // A server that is not ready answers 503 with the same body.
+  const r = await get('/odata/v4/midnight-indexer/getReadiness()', [503]);
+  if (!r?.checks) throw new Error('the answer carries no checks');
+  const checks = Object.entries(r.checks).map(([k, v]) => `${k}=${v ? 'ok' : 'DOWN'}`).join(' ');
   const line = `${checks}${r.crawlerEnabled === false ? ' (crawler disabled)' : ''}`;
   r.ready ? ok('readiness', line) : fail('readiness', line);
   for (const w of r.runtimeWarnings || []) warn('runtime', w);

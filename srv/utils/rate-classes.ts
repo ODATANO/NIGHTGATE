@@ -6,8 +6,8 @@ import { configNumber } from './config';
 
 export { RATE_CLASSES, RATE_CLASS_NAMES, type RateClass } from './rate-class-table';
 
-/** Names of the limits that are not a class: the grant budgets and the shared indexer read budget. */
-export const BUDGET_LIMIT_NAMES = ['grant-hour', 'grant-day', 'grant-value', 'indexer-budget'] as const;
+/** Names of the limits that are not a class: the grant budgets, the shared indexer read budget and a caller's reads at the same time. */
+export const BUDGET_LIMIT_NAMES = ['grant-hour', 'grant-day', 'grant-value', 'indexer-budget', 'query-concurrency'] as const;
 
 interface RejectingRequest extends RateKeySource {
     reject?: (status: number, message: string) => unknown;
@@ -40,7 +40,7 @@ export function rateClassLimit(cls: RateClass): number {
     return overrideSource?.()[cls] ?? configNumber(RATE_CLASSES[cls].envKey);
 }
 
-export function rateClassLimiter(cls: RateClass): RateLimiter {
+function rateClassLimiter(cls: RateClass): RateLimiter {
     let limiter = limiters.get(cls);
     if (!limiter) {
         const spec = RATE_CLASSES[cls];
@@ -83,9 +83,10 @@ export function peekRateClassForGrant(cls: RateClass, grantId: string, scope: st
 export interface RateLimitRefusal {
     name: string;
     limit: number;
-    windowSeconds: number;
+    /** Left out for a limit that is no count per window. The `RateLimit` headers then stay as they are. */
+    windowSeconds?: number;
     retryAfterMs: number;
-    /** Added to the message when the limit is not a plain count, such as a value budget. */
+    /** Replaces the limit in the message when it is not a plain count, such as a value budget. */
     detail?: string;
 }
 
@@ -94,9 +95,10 @@ export function rejectRateLimited(req: RejectingRequest, refusal: RateLimitRefus
     const seconds = Math.max(1, Math.ceil(refusal.retryAfterMs / 1000));
     rateLimitedCounts.set(refusal.name, (rateLimitedCounts.get(refusal.name) ?? 0) + 1);
     setHeader(req, 'Retry-After', String(seconds));
-    noteRateLimitHeaders(req, { name: refusal.name, limit: refusal.limit, remaining: 0, windowSeconds: refusal.windowSeconds, resetSeconds: seconds });
-    const window = describeWindow(refusal.windowSeconds * 1000);
-    const what = refusal.detail ?? `${refusal.name}: ${refusal.limit} per ${window}`;
+    const { windowSeconds } = refusal;
+    if (windowSeconds !== undefined) noteRateLimitHeaders(req, { name: refusal.name, limit: refusal.limit, remaining: 0, windowSeconds, resetSeconds: seconds });
+    const perWindow = windowSeconds === undefined ? '' : ` per ${describeWindow(windowSeconds * 1000)}`;
+    const what = refusal.detail ?? `${refusal.name}: ${refusal.limit}${perWindow}`;
     req.reject?.(429, `Rate limited (${what}). Retry after ${seconds}s`);
 }
 

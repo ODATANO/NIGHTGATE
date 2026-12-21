@@ -1,10 +1,10 @@
-/**
- * The midnight-js PublicDataProvider over the NIGHTGATE API (`src/txbuilder/api-provider.mjs`).
- * The server client and the sealed record types are stubs; what is asserted is which read answers which SDK call.
- * The record shapes against the real SDK are pinned in txbuilder-real-sdk.test.ts.
- */
+/** The PublicDataProvider over the API in src/txbuilder/api-provider.mjs: which read answers which SDK call.
+ *  The server client and the record types are stubs. txbuilder-real-sdk.test.ts checks the records against the real SDK. */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+vi.mock('@midnightntwrk/ledger-v8', () => ({ Transaction: class V8Transaction {} }));
+vi.mock('@midnightntwrk/ledger-v9', () => ({ Transaction: class V9Transaction {} }));
 
 const importProvider = () => import('../../src/txbuilder/api-provider.mjs' as string);
 
@@ -17,8 +17,22 @@ const mjTypes = {
     SerializedContractState: sealed('contract'),
     SerializedZswapChainState: sealed('zswap'),
     SerializedLedgerParameters: sealed('params'),
-    LedgerTransaction: { fromBytes: (era: string, stage: string, raw: Uint8Array) => ({ era, stage, text: Buffer.from(raw).toString('utf8') }) }
+    LedgerTransaction: { fromBytes: (era: string, stage: string, raw: Uint8Array) => sealedTx(era, stage, Buffer.from(raw).toString('utf8')) }
 };
+/** The decoded deploy: its identifiers and its actions by segment. Each test may set its own. */
+let decoded: { identifiers: string[]; intents: Map<number, { actions: Array<{ address: string }> }> };
+const deployDecoded = () => ({ identifiers: ['id0', 'id1'], intents: new Map([[1, { actions: [{ address: ADDRESS }] }]]) });
+function sealedTx(era: string, stage: string, text: string) {
+    const tx = { era, stage, text };
+    // Not enumerable, so a test compares the handle by its bytes alone.
+    Object.defineProperty(tx, 'deserialize', {
+        value: (decoders: Record<string, unknown>) => {
+            if (!decoders[era]) throw new Error(`no decoder for ${era}`);
+            return { identifiers: () => decoded.identifiers, intents: decoded.intents };
+        }
+    });
+    return tx;
+}
 const V9 = 2_000_000;
 const V8 = 1_000_300;
 // Bytes that start with `v8` count as written by ledger 8, everything else as ledger 9.
@@ -31,7 +45,7 @@ function fakeClient(over: Record<string, any> = {}) {
     return {
         contractStateAt: vi.fn(async () => ({ contractAddress: ADDRESS, height: 12, state: b64('s12'), zswapState: b64('z12'), ledgerParameters: b64('p12'), blockHash: '0xb12' })),
         transactionByTxId: vi.fn(async () => null),
-        contractDeploy: vi.fn(async () => ({ extrinsicHash: '0xdeploy', blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [], identifiers: ['id0', 'id1'], txId: 'id1' })),
+        contractDeploy: vi.fn(async () => ({ extrinsicHash: '0xdeploy', blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [] })),
         ledgerTransaction: vi.fn(async () => b64('tx')),
         ...over
     };
@@ -155,6 +169,8 @@ describe('apiPublicDataProvider: contract state', () => {
 });
 
 describe('apiPublicDataProvider: the deploy', () => {
+    beforeEach(() => { decoded = deployDecoded(); });
+
     it('queryDeployContractState reads the state at the deploy\'s block', async () => {
         const { apiPublicDataProvider } = await importProvider();
         const client = fakeClient();
@@ -165,7 +181,7 @@ describe('apiPublicDataProvider: the deploy', () => {
 
     it('watchForDeployTxData maps the server\'s result status to the SDK\'s names and waits for an unindexed deploy', async () => {
         const { apiPublicDataProvider } = await importProvider();
-        const deploy = { extrinsicHash: '0xdeploy', txHash: 'de01', blockHeight: 7, blockHash: '0xb7', status: 'PARTIAL_SUCCESS', failedSegments: [1], identifiers: ['id0'], txId: 'id0' };
+        const deploy = { extrinsicHash: '0xdeploy', txHash: 'de01', blockHeight: 7, blockHash: '0xb7', status: 'PARTIAL_SUCCESS', failedSegments: [1] };
         const contractDeploy = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(deploy);
         const provider: any = apiPublicDataProvider({ client: fakeClient({ contractDeploy }), mjTypes, mjUtils, mjProtocol, protocolVersion: V9, pollMs: 1 });
         const data = await provider.watchForDeployTxData(ADDRESS);
@@ -175,9 +191,22 @@ describe('apiPublicDataProvider: the deploy', () => {
 
     it('watchForDeployTxData falls back to the stored hash while the ledger hash is unknown', async () => {
         const { apiPublicDataProvider } = await importProvider();
-        const deploy = { extrinsicHash: '0xdeploy', txHash: null, blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [], identifiers: ['id0'], txId: 'id0' };
+        const deploy = { extrinsicHash: '0xdeploy', txHash: null, blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [] };
         const provider: any = apiPublicDataProvider({ client: fakeClient({ contractDeploy: vi.fn(async () => deploy) }), mjTypes, mjUtils, mjProtocol, protocolVersion: V9, pollMs: 1 });
         expect(await provider.watchForDeployTxData(ADDRESS)).toEqual(expect.objectContaining({ txHash: '0xdeploy' }));
+    });
+
+    it('reads the identifiers from the transaction and names the deploy by the one at its action', async () => {
+        const { apiPublicDataProvider } = await importProvider();
+        const other = 'cd'.repeat(32);
+        decoded = { identifiers: ['id0', 'id1', 'id2'], intents: new Map([[2, { actions: [{ address: ADDRESS }] }], [1, { actions: [{ address: other }] }]]) };
+        const provider: any = apiPublicDataProvider({ client: fakeClient(), mjTypes, mjUtils, mjProtocol, protocolVersion: V9 });
+        expect(await provider.watchForDeployTxData('0x' + ADDRESS.toUpperCase())).toEqual(expect.objectContaining({ identifiers: ['id0', 'id1', 'id2'], txId: 'id1' }));
+        // Fewer identifiers than actions: any identifier names the transaction.
+        decoded = { identifiers: ['id0'], intents: new Map([[1, { actions: [{ address: other }, { address: ADDRESS }] }]]) };
+        expect(await provider.watchForDeployTxData(ADDRESS)).toEqual(expect.objectContaining({ identifiers: ['id0'], txId: 'id0' }));
+        decoded = { identifiers: [], intents: new Map() };
+        await expect(provider.watchForDeployTxData(ADDRESS)).rejects.toThrow(/carries no identifier/);
     });
 
     it('a deploy without a ledger transaction on the server is an error, not a record', async () => {
@@ -188,7 +217,7 @@ describe('apiPublicDataProvider: the deploy', () => {
 
     it('names the ledger of a deploy from before the fork, and of its states from their bytes', async () => {
         const { apiPublicDataProvider } = await importProvider();
-        const deploy = { extrinsicHash: '0xdeploy', blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [], identifiers: ['id0'], txId: 'id0', protocolVersion: V8 };
+        const deploy = { extrinsicHash: '0xdeploy', blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [], protocolVersion: V8 };
         const client = fakeClient({
             contractDeploy: vi.fn(async () => deploy),
             ledgerTransaction: vi.fn(async () => b64('v8tx')),
@@ -208,7 +237,7 @@ describe('apiPublicDataProvider: the deploy', () => {
 
     it('reads a translated state as ledger 9 even at a height from before the fork', async () => {
         const { apiPublicDataProvider } = await importProvider();
-        const deploy = { extrinsicHash: '0xdeploy', blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [], identifiers: ['id0'], txId: 'id0', protocolVersion: V8 };
+        const deploy = { extrinsicHash: '0xdeploy', blockHeight: 7, blockHash: '0xb7', status: 'SUCCESS', failedSegments: [], protocolVersion: V8 };
         const provider: any = apiPublicDataProvider({ client: fakeClient({ contractDeploy: vi.fn(async () => deploy) }), mjTypes, mjUtils, mjProtocol, protocolVersion: V9 });
         expect((await provider.queryDeployContractState(ADDRESS)).contractState.era).toBe('v9');
     });

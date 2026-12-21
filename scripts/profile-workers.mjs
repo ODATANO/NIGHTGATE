@@ -1,6 +1,6 @@
 // CPU profile of the main thread and every worker thread of a running NIGHTGATE process, with the callers of hot wasm calls.
 // Run: node scripts/profile-workers.mjs [seconds] [host:port] after opening the inspector with SIGUSR1 or --inspect.
-// In the container: docker exec -e NODE_PATH=/app/node_modules <container> node /app/scripts/profile-workers.mjs 15
+// In the container: docker exec <container> node /app/scripts/profile-workers.mjs 15
 
 import WebSocket from 'ws';
 

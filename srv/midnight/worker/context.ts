@@ -4,11 +4,12 @@
 // Must stay the first import. The worker modules import each other in a cycle,
 // and config is read at load time.
 import { configEnum, setConfigWarnSink } from '../../utils/config';
-import type { NightgateNetwork } from '../../utils/nightgate-config';
+import type { NightgateNetwork, ProvingMode } from '../../utils/nightgate-config';
 import { RpcErrorPayload } from '../wallet-worker-protocol';
 import { parseMidnightAddress, receiverKind, RECEIVER_PREFIXES } from '../../utils/midnight-address';
 import type * as AddressFormat from '@midnightntwrk/wallet-sdk-address-format';
 import type * as LedgerV9 from '@midnightntwrk/ledger-v9';
+import { loadAddressFormat, loadLedger } from '../sdk-loader';
 import type * as ShieldedSdk from '@midnightntwrk/wallet-sdk-shielded';
 import type * as UnshieldedSdk from '@midnightntwrk/wallet-sdk-unshielded-wallet';
 import type * as DustSdk from '@midnightntwrk/wallet-sdk-dust-wallet';
@@ -47,6 +48,8 @@ export interface InitArgs {
     proofServerUrl: string;
     relayUrl: string;
     restoreBlobs?: { shielded?: string; unshielded?: string; dust?: string };
+    // optional; true = answer whether the wallet is loaded and build nothing
+    onlyIfLoaded?: boolean;
 }
 
 export interface SerializedBlobs {
@@ -110,6 +113,13 @@ export interface FacadeEntry {
 
 export const facades = new Map<string, FacadeEntry>();
 
+/** The loaded wallet of a session. Throws for a session whose wallet is not loaded. */
+export function requireFacade(sessionId: string): FacadeEntry {
+    const entry = facades.get(sessionId);
+    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+    return entry;
+}
+
 /** Puts a fresh sub-wallet into a facade and returns the old one. The facade reads its sub-wallets per call; the SDK types them read-only. */
 export function replaceSubWallet<K extends 'dust' | 'shielded'>(facade: FacadeSdk.WalletFacade, kind: K, fresh: FacadeSdk.WalletFacade[K]): FacadeSdk.WalletFacade[K] {
     const slots = facade as { -readonly [P in K]: FacadeSdk.WalletFacade[P] };
@@ -144,28 +154,16 @@ export interface ContractsSdkBundle {
     types: typeof MidnightJsTypes;
 }
 
-export let cachedLedger: typeof LedgerV9 | undefined;
-/** Returns the same ledger module instance that `loadSdk` uses. */
-export async function loadLedger(): Promise<typeof LedgerV9> {
-    cachedLedger ??= await import('@midnightntwrk/ledger-v9');
-    return cachedLedger;
-}
+export { loadAddressFormat, loadLedger };
+
 let cachedWallet: Omit<WalletSdk, 'ledger' | 'facade'> | undefined;
 let cachedFacadeSdk: typeof FacadeSdk | undefined;
 let cachedContractsSdk: ContractsSdkBundle | undefined;
-export let cachedAddressFormat: typeof AddressFormat | undefined;
-
-export async function loadAddressFormat(): Promise<typeof AddressFormat> {
-    if (cachedAddressFormat) return cachedAddressFormat;
-    cachedAddressFormat = await import('@midnightntwrk/wallet-sdk-address-format');
-    return cachedAddressFormat;
-}
-
 /** The ledger 9 variant of the dust wallet, which reads and spends the core dust state. */
-export type DustV2Sdk = typeof DustV2;
+type DustV2Sdk = typeof DustV2;
 
 // Cached as a promise so concurrent first calls share one import.
-export let cachedDustV2: Promise<DustV2Sdk> | undefined;
+let cachedDustV2: Promise<DustV2Sdk> | undefined;
 export function loadDustV2Sdk(): Promise<DustV2Sdk> {
     cachedDustV2 ??= import('@midnightntwrk/wallet-sdk-dust-wallet/v2');
     return cachedDustV2;
@@ -179,7 +177,7 @@ export async function muteNodeProbeLog(): Promise<void> {
 }
 
 // Used to open a separate node connection for each submit.
-export let cachedNodeClient: Promise<NodeClientSdk> | undefined;
+let cachedNodeClient: Promise<NodeClientSdk> | undefined;
 export function loadNodeClientSdk(): Promise<NodeClientSdk> {
     cachedNodeClient ??= Promise.all([
         import('@midnightntwrk/wallet-sdk-node-client/effect'),
@@ -194,10 +192,8 @@ export function loadNodeClientSdk(): Promise<NodeClientSdk> {
     return cachedNodeClient;
 }
 
-export type ProvingMode = 'server' | 'wasm';
-
 export function resolveProvingMode(): ProvingMode {
-    return configEnum<ProvingMode>('NIGHTGATE_PROVING_MODE') ?? 'server';
+    return configEnum('NIGHTGATE_PROVING_MODE') ?? 'server';
 }
 
 export async function loadSdk(): Promise<WalletSdk> {
@@ -228,28 +224,6 @@ export async function loadContractsSdk(): Promise<ContractsSdkBundle> {
     ]);
     cachedContractsSdk = { contracts, indexer, proof, zk, compactJs, types };
     return cachedContractsSdk;
-}
-
-export let resolvedSdkVersion: string | undefined;
-export function getSdkVersion(): string {
-    if (resolvedSdkVersion) return resolvedSdkVersion;
-    try {
-        const fs = require('fs');
-        const path = require('path');
-        let pkgPath: string | undefined;
-        // The package's `exports` map blocks require.resolve() of its package.json, so search the paths by hand.
-        const searchDirs = require.resolve.paths('@midnightntwrk/wallet-sdk-facade') ?? [];
-        for (const dir of searchDirs) {
-            const candidate = path.join(dir, '@midnightntwrk', 'wallet-sdk-facade', 'package.json');
-            if (fs.existsSync(candidate)) { pkgPath = candidate; break; }
-        }
-        if (!pkgPath) throw new Error('package.json not located');
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-        resolvedSdkVersion = `wallet-sdk-facade@${pkg.version}`;
-    } catch {
-        resolvedSdkVersion = 'wallet-sdk-facade@unknown';
-    }
-    return resolvedSdkVersion;
 }
 
 /** Encodes a Midnight address object as Bech32m. Strings are returned unchanged. */

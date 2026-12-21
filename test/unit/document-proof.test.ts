@@ -1,33 +1,22 @@
-/**
- * The document-proof handlers:
- *   - prepareDocumentProof validation ladder + response shape
- *   - prepareMembershipSet
- *   - attestAgentOutput: envelope canonical form, payload hash, delegation
- *     to anchorDocument, defaults, validation ladder
- *
- * Pure circuits are faked with a deterministic stand-in (sha256 over tagged
- * concatenations); the builders themselves are the kit's.
- */
+/** The document proof handlers prepareDocumentProof, prepareMembershipSet and attestAgentOutput.
+ *  The pure circuits are a sha256 stand-in. The tree builders are the kit's own. */
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
         env: { requires: { nightgate: {} } },
-        log: vi.fn(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }))
+        log: mockedCdsLog()
     };
     cds.default = cds;
     return cds;
 });
 
 import { sha256 } from '@noble/hashes/sha256';
-import {
-    canonicalize,
-    blake2b256Hex,
-    registerDocumentProofHandlers,
-    PureCircuitsUnavailableError,
-    MAX_PROOF_FIELDS,
-    type PureCircuits
-} from '../../srv/submission/document-proof';
+import { canonicalize, blake2b256Hex, MAX_PROOF_FIELDS, type PureCircuits } from '@odatano/contract-kit';
+import { registerDocumentProofHandlers, PureCircuitsUnavailableError } from '../../srv/submission/document-proof';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
+import { NightgateError } from '../../srv/utils/errors';
+import { fakeRequest, fakeService, type FakeRequestOptions } from '../fixtures/fake-request';
 
 /** Deterministic fake pure circuits: tagged sha256 concatenations. */
 const fakeEmptyLeafKey = new Uint8Array(32);
@@ -52,23 +41,11 @@ function refold(leafHex: string, siblings: string[], dirs: boolean[]): string {
     return Buffer.from(node).toString('hex');
 }
 
-let __ipCounter = 0;
-function makeReq(data: Record<string, unknown>, opts: { user?: any } = {}) {
-    __ipCounter += 1;
-    return {
-        data,
-        user: 'user' in opts ? opts.user : { id: 'user-1' },
-        reject: vi.fn((code: number, message: string) => ({ __rejected: true, code, message })),
-        http: { req: { ip: `172.18.${(__ipCounter >> 8) & 0xff}.${__ipCounter & 0xff}` } }
-    } as any;
-}
+const makeReq = (data: Record<string, unknown>, options: FakeRequestOptions = {}) => fakeRequest(data, { user: { id: 'user-1' }, ...options });
 
 describe('prepareDocumentProof handler', () => {
-    const handlers: Record<string, Function> = {};
-    const srv = {
-        on(event: string, h: Function) { handlers[event] = h; },
-        send: vi.fn()
-    } as any;
+    const srv = fakeService();
+    const { handlers } = srv;
     const loadPure = vi.fn(async () => fakePure);
 
     beforeEach(() => {
@@ -88,8 +65,6 @@ describe('prepareDocumentProof handler', () => {
             [{ document: [1], proofFields: [{ field: 'a' }] }, 'JSON object'],
             [{ document: {}, proofFields: [] }, 'proofFields is required'],
             [{ document: {}, proofFields: [{ field: 'a' }, { field: 'a' }] }, 'duplicate'],
-            [{ document: {}, proofFields: [{ field: 'a', scale: 0 }] }, 'scale'],
-            [{ document: {}, proofFields: [{ field: 'a', kind: 'hex' }] }, "kind must be 'uint' or 'bytes'"],
             [{ document: {}, proofFields: [{ field: 'a', kind: 'bytes', scale: 100 }] }, "not applicable to kind 'bytes'"],
             [{ document: { a: 7 }, proofFields: [{ field: 'a', kind: 'bytes' }] }, 'requires a string'],
             [{ document: { a: -1 }, proofFields: [{ field: 'a' }] }, 'non-negative']
@@ -111,7 +86,7 @@ describe('prepareDocumentProof handler', () => {
         loadPure.mockRejectedValueOnce(new PureCircuitsUnavailableError("contract 'nope' is not registered"));
         const req = makeReq({ ...VALID, contractName: 'nope' });
         await handlers.prepareDocumentProof(req);
-        expect(req.reject).toHaveBeenCalledWith(404, expect.stringContaining('nope'));
+        expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'PURE_CIRCUITS_UNAVAILABLE', status: 404, message: expect.stringContaining('nope') }));
     });
 
     it('returns payload hash, canonical form, root and witness fields', async () => {
@@ -129,11 +104,8 @@ describe('prepareDocumentProof handler', () => {
 });
 
 describe('prepareMembershipSet handler', () => {
-    const handlers: Record<string, Function> = {};
-    const srv = {
-        on(event: string, h: Function) { handlers[event] = h; },
-        send: vi.fn()
-    } as any;
+    const srv = fakeService();
+    const { handlers } = srv;
     const loadPure = vi.fn(async () => fakePure);
 
     beforeEach(() => {
@@ -206,18 +178,14 @@ describe('prepareMembershipSet handler', () => {
         loadPure.mockRejectedValueOnce(new PureCircuitsUnavailableError("contract 'nope' is not registered"));
         const req = makeReq({ allowedValues: LIST, contractName: 'nope' });
         await handlers.prepareMembershipSet(req);
-        expect(req.reject).toHaveBeenCalledWith(404, expect.stringContaining('nope'));
+        expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'PURE_CIRCUITS_UNAVAILABLE', status: 404, message: expect.stringContaining('nope') }));
     });
 });
 
 describe('attestAgentOutput handler', () => {
-    const handlers: Record<string, Function> = {};
-    const sendSpy = vi.fn();
+    const srv = fakeService();
+    const { handlers, send: sendSpy } = srv;
     const findSpy = vi.fn();
-    const srv = {
-        on(event: string, h: Function) { handlers[event] = h; },
-        send: sendSpy
-    } as any;
 
     beforeEach(() => {
         vi.clearAllMocks();
@@ -279,6 +247,22 @@ describe('attestAgentOutput handler', () => {
             contractAddress: '0xvault',
             contentType: 'application/vnd.nightgate.agent-output.v1+json'
         });
+    });
+
+    it('a refusal of anchorDocument reaches the caller with its code, its status and its job', async () => {
+        const conflict = Object.assign(new NightgateError('IDEMPOTENCY_KEY_CONFLICT', 'key used'), { '@nightgate.job': { jobId: 'job-0', status: 'running', chainStatus: null } });
+        const busy = new NightgateError('JOB_ADMISSION_BUSY', 'busy', { exposeMessage: true });
+        for (const err of [conflict, busy]) {
+            sendSpy.mockRejectedValueOnce(err);
+            const req = makeReq({ ...VALID, idempotencyKey: 'k1', producedAt: '2026-08-07T10:00:00.000Z' });
+            await handlers.attestAgentOutput(req);
+            expect(req.reject).toHaveBeenCalledWith(err);
+        }
+        // Any other error keeps its HTTP status.
+        sendSpy.mockRejectedValueOnce(Object.assign(new Error('not yours'), { status: 403 }));
+        const req = makeReq({ ...VALID, producedAt: '2026-08-07T10:00:00.000Z' });
+        await handlers.attestAgentOutput(req);
+        expect(req.reject).toHaveBeenCalledWith(403, 'not yours');
     });
 
     it("records the anchor job under the caller's agent grant", async () => {

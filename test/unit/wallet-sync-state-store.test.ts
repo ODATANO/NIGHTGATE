@@ -1,10 +1,4 @@
-/**
- * Tests for srv/submission/wallet-sync-state-store.ts.
- *
- * The store goes through standard CAP `cds.connect.to('db').run(...)`.
- * Tests use a hand-rolled in-memory `cds` mock, same pattern as
- * `block-processor-persistence.test.ts`.
- */
+/** srv/submission/wallet-sync-state-store.ts against an in-memory `cds` mock. */
 
 import { CURRENT_ENCRYPTION_VERSION } from '../../srv/utils/storage-encryption';
 
@@ -15,7 +9,7 @@ const store = new Map<string, any>();
 const keysStore = vi.hoisted(() => new Map<string, any>());
 const runMock = vi.hoisted(() => (vi.fn(async (q: any) => {
     if (!q || typeof q !== 'object') return undefined;
-    const table = q.entity === 'midnight.AccountKeys' ? keysStore : store;
+    const table = q.entity === AccountKeys ? keysStore : store;
     if (q.kind === 'selectOne') {
         return table.get(q.where.accountId) ?? null;
     }
@@ -36,46 +30,11 @@ const runMock = vi.hoisted(() => (vi.fn(async (q: any) => {
     return undefined;
 })));
 
-vi.mock('@sap/cds', () => {
-    const SELECT = {
-        one: {
-            from: vi.fn((entity: string) => ({
-                where: vi.fn((where: Record<string, unknown>) => ({
-                    kind: 'selectOne', entity, where
-                }))
-            }))
-        }
-    };
-    const INSERT = {
-        into: vi.fn((entity: string) => ({
-            entries: vi.fn((entry: Record<string, unknown>) => ({
-                kind: 'insert', entity, entry
-            }))
-        }))
-    };
-    const UPDATE = {
-        entity: vi.fn((entity: string) => ({
-            set: vi.fn((set: Record<string, unknown>) => ({
-                where: vi.fn((where: Record<string, unknown>) => ({
-                    kind: 'update', entity, set, where
-                }))
-            }))
-        }))
-    };
-    const DELETE = {
-        from: vi.fn((entity: string) => ({
-            where: vi.fn((where: Record<string, unknown>) => ({
-                kind: 'delete', entity, where
-            }))
-        }))
-    };
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog, taggedQl } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
+    const { SELECT, INSERT, UPDATE, DELETE } = taggedQl();
     const cds: any = {
-        log: (() => {
-            const _c: Record<string, any> = {};
-            return (name: string) => (_c[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })(),
+        log: mockedCdsLog(),
         ql: { SELECT, INSERT, UPDATE, DELETE },
         connect: { to: vi.fn(async () => ({ run: runMock })) },
         env: { requires: {} }
@@ -87,19 +46,19 @@ vi.mock('@sap/cds', () => {
 import {
     saveSyncState,
     loadSyncState,
-    getWalletSdkVersion,
     evictEncryptionKey,
     clearAllEncryptionKeys,
     __resetDbHandleForTests,
     __resetEncryptionCacheForTests,
     __getEncryptionCacheSizeForTests,
-    deriveStableSalt
+    deriveStableSalt,
+    type SaveSyncStateArgs
 } from '../../srv/submission/wallet-sync-state-store';
 import { extractEncryptedComponents, StorageEncryption, decryptWithPassword } from '../../srv/utils/storage-encryption';
 import { getEncryptionKey, __resetKeyRingForTests, inspectCiphertext } from '../../srv/utils/crypto';
 import { resolveAccountDek, syncStatePassphraseFromDek, clearAllAccountDeks } from '../../srv/submission/account-keys';
-import { SALT_LABEL_DEK } from '../../srv/submission/wallet-sync-state-store';
 import nodeCrypto from 'node:crypto';
+import { AccountKeys, WalletSyncStates } from '#cds-models/midnight';
 
 const PASS = 'a-deterministic-passphrase-32-bytes-or-more-please';
 const SDK  = 'wallet-sdk-facade@1.2.3';
@@ -152,44 +111,17 @@ describe('saveSyncState / loadSyncState round-trip', () => {
         expect(loaded).toBeNull();
     });
 
-    test('returns null when sdkVersion does not match', async () => {
-        await saveSyncState({
-            accountId: 'acct-B',
-            passphrase: PASS,
-            sdkVersion: 'wallet-sdk-facade@1.0.0',
-            states: { shielded: 'sh-1' }
-        });
-        const loaded = await loadSyncState({
-            accountId: 'acct-B',
-            passphrase: PASS,
-            expectedSdkVersion: 'wallet-sdk-facade@2.0.0'
-        });
-        expect(loaded).toBeNull();
-    });
-
-    test('refuses a snapshot of an earlier SDK', async () => {
-        await saveSyncState({ accountId: 'acct-earlier', passphrase: PASS, sdkVersion: 'wallet-sdk-facade@5.0.0', states: { dust: 'du-4' } });
-        expect(await loadSyncState({ accountId: 'acct-earlier', passphrase: PASS, expectedSdkVersion: 'wallet-sdk-facade@5.0.1' })).toBeNull();
-    });
-
-    test('refuses a newer snapshot under an older SDK', async () => {
-        await saveSyncState({
-            accountId: 'acct-newer',
-            passphrase: PASS,
-            sdkVersion: 'wallet-sdk-facade@5.0.1',
-            states: { dust: 'du-5' }
-        });
-        const loaded = await loadSyncState({
-            accountId: 'acct-newer',
-            passphrase: PASS,
-            expectedSdkVersion: 'wallet-sdk-facade@5.0.0'
-        });
-        expect(loaded).toBeNull();
+    test('refuses a snapshot of an older and of a newer SDK', async () => {
+        await saveSyncState({ accountId: 'acct-sdk', passphrase: PASS, sdkVersion: 'wallet-sdk-facade@5.0.1', states: { dust: 'du-5' } });
+        expect(await loadSyncState({ accountId: 'acct-sdk', passphrase: PASS, expectedSdkVersion: 'wallet-sdk-facade@5.0.2' })).toBeNull();
+        expect(await loadSyncState({ accountId: 'acct-sdk', passphrase: PASS, expectedSdkVersion: 'wallet-sdk-facade@5.0.0' })).toBeNull();
+        expect(await loadSyncState({ accountId: 'acct-sdk', passphrase: PASS, expectedSdkVersion: 'wallet-sdk-facade@5.0.1' })).toMatchObject({ dust: 'du-5' });
     });
 
     test('a partial save drops the parts stored for another SDK, network or seed', async () => {
         const full = { shielded: 'sh-old', unshielded: 'un-old', dust: 'du-old' };
-        const cases = [
+        type Labels = Pick<SaveSyncStateArgs, 'sdkVersion' | 'networkId' | 'seedFingerprint'>;
+        const cases: Array<{ id: string; before: Labels; after: Labels }> = [
             { id: 'acct-relabel-sdk', before: { sdkVersion: 'wallet-sdk-facade@1.0.0' }, after: { sdkVersion: SDK } },
             { id: 'acct-relabel-net', before: { sdkVersion: SDK, networkId: 'preview' }, after: { sdkVersion: SDK, networkId: 'preprod' } },
             { id: 'acct-relabel-seed', before: { sdkVersion: SDK, seedFingerprint: 'fp-A' }, after: { sdkVersion: SDK, seedFingerprint: 'fp-B' } }
@@ -304,33 +236,31 @@ describe('saveSyncState / loadSyncState round-trip', () => {
 });
 
 describe('concurrent save serialization', () => {
-    test('concurrent saves for the same accountId all complete', async () => {
-        const saves = [0, 1, 2, 3, 4].map(i =>
-            saveSyncState({
-                accountId: 'acct-conc',
-                passphrase: PASS,
-                sdkVersion: SDK,
-                states: { shielded: `sh-${i}` }
-            })
-        );
-        await Promise.all(saves);
-
-        const loaded = await loadSyncState({
-            accountId: 'acct-conc',
-            passphrase: PASS,
-            expectedSdkVersion: SDK
+    test('concurrent saves never interleave their read and write, and the last write stays', async () => {
+        const plain = runMock.getMockImplementation()!;
+        const steps: string[] = [];
+        // Each snapshot query yields to the event loop, so saves that were not queued would interleave here.
+        runMock.mockImplementation(async (q: any) => {
+            if (q?.entity !== WalletSyncStates) return plain(q);
+            steps.push(q.kind === 'selectOne' ? 'read' : 'write');
+            await new Promise(resolve => setImmediate(resolve));
+            return plain(q);
         });
-        expect(loaded).not.toBeNull();
-        expect(['sh-0', 'sh-1', 'sh-2', 'sh-3', 'sh-4']).toContain(loaded!.shielded);
-    });
-});
+        try {
+            await Promise.all([0, 1, 2, 3, 4].map(i => saveSyncState({
+                accountId: 'acct-conc', passphrase: PASS, sdkVersion: SDK, states: { shielded: `sh-${i}` }
+            })));
+        } finally {
+            runMock.mockImplementation(plain);
+        }
+        expect(steps).toEqual(Array(5).fill(['read', 'write']).flat());
 
-describe('getWalletSdkVersion', () => {
-    test('returns a stable, non-empty version string', () => {
-        const v1 = getWalletSdkVersion();
-        const v2 = getWalletSdkVersion();
-        expect(v1).toBe(v2);
-        expect(v1).toMatch(/^wallet-sdk-facade@/);
+        const written = runMock.mock.calls.map(([q]) => q)
+            .filter((q: any) => q?.entity === WalletSyncStates && q.kind !== 'selectOne');
+        const lastBlob = (q: any) => (q.kind === 'insert' ? [q.entry].flat()[0] : q.set).shieldedStateBlob;
+        const loaded = await loadSyncState({ accountId: 'acct-conc', passphrase: PASS, expectedSdkVersion: SDK });
+        expect(store.get('acct-conc').shieldedStateBlob).toBe(lastBlob(written.at(-1)));
+        expect(['sh-0', 'sh-1', 'sh-2', 'sh-3', 'sh-4']).toContain(loaded!.shielded);
     });
 });
 
@@ -475,11 +405,11 @@ describe('account-key binding of the blob passphrase', () => {
     let saved: Record<string, string | undefined> = {};
     beforeEach(() => {
         saved = Object.fromEntries(RING_ENV.map(k => [k, process.env[k]]));
-        for (const k of RING_ENV) delete process.env[k];
+        for (const k of RING_ENV) vi.stubEnv(k, undefined);
         __resetKeyRingForTests();
     });
     afterEach(() => {
-        for (const k of RING_ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+        for (const k of RING_ENV) { if (saved[k] === undefined) vi.stubEnv(k, undefined); else vi.stubEnv(k, saved[k]); }
         __resetKeyRingForTests();
     });
     const saltOf = (blobB64: string) => extractEncryptedComponents(Buffer.from(blobB64, 'base64')).salt;
@@ -493,7 +423,7 @@ describe('account-key binding of the blob passphrase', () => {
         // The viewing-key seal is wrapped in the ring envelope, not stored bare.
         expect(inspectCiphertext(key.wrappedDekByViewingKey)).toEqual({ keyId: getEncryptionKey().activeId });
         const dekPass = await dekPassphraseOf('acct-ring', PASS);
-        expect(saltOf(row.dustStateBlob).equals(deriveStableSalt('acct-ring', dekPass, SALT_LABEL_DEK))).toBe(true);
+        expect(saltOf(row.dustStateBlob).equals(deriveStableSalt('acct-ring', dekPass))).toBe(true);
         expect(() => decryptWithPassword(row.dustStateBlob, PASS)).toThrow();
         expect(decryptWithPassword(row.dustStateBlob, dekPass)).toBe('du-ring');
     });
@@ -519,17 +449,34 @@ describe('account-key binding of the blob passphrase', () => {
         expect(again).toMatchObject({ shielded: 'sh-1', unshielded: 'un-1', dust: 'du-2' });
     });
 
+    test('a partial save writes only the blobs it changes: a kept one is not written back, one under another key is dropped', async () => {
+        const id = 'acct-partial';
+        await saveSyncState({ accountId: id, passphrase: PASS, sdkVersion: SDK, states: { shielded: 'sh-1', unshielded: 'un-1', dust: 'du-1' } });
+        const elsewhere = new StorageEncryption('a-passphrase-of-another-account-key', nodeCrypto.randomBytes(32));
+        store.set(id, { ...store.get(id), unshieldedStateBlob: elsewhere.encrypt('un-elsewhere') });
+        runMock.mockClear();
+
+        await saveSyncState({ accountId: id, passphrase: PASS, sdkVersion: SDK, states: { dust: 'du-2' } });
+        const update = runMock.mock.calls.map(([q]) => q).find(q => q?.kind === 'update' && 'sdkVersion' in q.set);
+        expect(Object.keys(update.set)).not.toContain('shieldedStateBlob');
+        expect(update.set.unshieldedStateBlob).toBeNull();
+        expect(update.set.dustStateBlob).toEqual(expect.any(String));
+        const loaded = await loadSyncState({ accountId: id, passphrase: PASS, expectedSdkVersion: SDK });
+        expect(loaded).toMatchObject({ shielded: 'sh-1', dust: 'du-2' });
+        expect(loaded!.unshielded).toBeUndefined();
+    });
+
     test('a rotation with the old key still in the ring re-seals the account key under the active key; a key that left without a rewrap is a cold start', async () => {
-        process.env.ENCRYPTION_KEYS = 'k1=' + 'a'.repeat(32);
-        process.env.ENCRYPTION_KEY_ACTIVE = 'k1';
+        vi.stubEnv('ENCRYPTION_KEYS', 'k1=' + 'a'.repeat(32));
+        vi.stubEnv('ENCRYPTION_KEY_ACTIVE', 'k1');
         __resetKeyRingForTests();
         await saveSyncState({ accountId: 'acct-dek', passphrase: PASS, sdkVersion: SDK, states: { dust: 'du-dek' } });
         expect(inspectCiphertext(keysStore.get('acct-dek').wrappedDek).keyId).toBe('k1');
         expect(inspectCiphertext(keysStore.get('acct-dek').wrappedDekByViewingKey).keyId).toBe('k1');
 
         // Both keys in the ring, k2 active: the load re-seals both seals under k2.
-        process.env.ENCRYPTION_KEYS = 'k1=' + 'a'.repeat(32) + ',k2=' + 'b'.repeat(32);
-        process.env.ENCRYPTION_KEY_ACTIVE = 'k2';
+        vi.stubEnv('ENCRYPTION_KEYS', 'k1=' + 'a'.repeat(32) + ',k2=' + 'b'.repeat(32));
+        vi.stubEnv('ENCRYPTION_KEY_ACTIVE', 'k2');
         __resetKeyRingForTests();
         __resetEncryptionCacheForTests();
         clearAllAccountDeks();
@@ -541,11 +488,17 @@ describe('account-key binding of the blob passphrase', () => {
 
         // k2 leaves without a rewrap: the viewing-key seal is wrapped in the ring too, so the passphrase alone
         // opens nothing, a cold start, never a crash.
-        process.env.ENCRYPTION_KEYS = 'k3=' + 'c'.repeat(32);
-        process.env.ENCRYPTION_KEY_ACTIVE = 'k3';
+        vi.stubEnv('ENCRYPTION_KEYS', 'k3=' + 'c'.repeat(32));
+        vi.stubEnv('ENCRYPTION_KEY_ACTIVE', 'k3');
         __resetKeyRingForTests();
         __resetEncryptionCacheForTests();
         clearAllAccountDeks();
         await expect(loadSyncState({ accountId: 'acct-dek', passphrase: PASS, expectedSdkVersion: SDK })).resolves.toBeNull();
+    });
+});
+
+describe('the salt of a stored snapshot', () => {
+    it('stays the one snapshots were written with, so they stay readable', () => {
+        expect(deriveStableSalt('acct', 'pw').toString('hex')).toBe('05be5a43455b883c8cac5694cc5300be8484366a8d6f9a2a2e90e660cac38a06');
     });
 });

@@ -2,19 +2,15 @@
 // Only rejects that a fresh build can fix are retried here. Other retries are up to the caller.
 
 import cds from '@sap/cds';
-import { classificationHaystack, ledgerErrorCode } from '../utils/format-error';
 import { findNightgateError, errorMessage, isJobErrorCode, isNodeRejectCode, type ErrorCode, type JobErrorCode, type NodeRejectCode } from '../utils/errors';
-import { DUST_RACE_LEDGER_CODES, dustRaceLedgerCode } from './dust-race';
+import { STALE_TRANSCRIPT_LEDGER_CODE } from '../utils/node-rejects';
 import { classifySubmitFailure } from '../midnight/submit-error-classification';
-import { carriedSubmitFailure, type BatchCallStageInfo } from '../midnight/wallet-worker-protocol';
-import { reportExternalExecution, reportExternalSubmission, reportBroadcastOn, reportSubmissionRejectedOn, SponsorAttemptBookkeepingPendingError } from './job-execution-context';
-import { withLockContentionRetry } from './db-write-retry';
+import { carriedSubmitFailure } from '../midnight/wallet-worker-protocol';
+import { reportExternalExecution, reportSubmitted, reportBroadcastOn, reportSubmissionRejectedOn, SponsorAttemptBookkeepingPendingError } from './job-execution-context';
+import { runInOneTransaction, withLockContentionRetry } from './db-write-retry';
 import { isPreInclusionReject } from './sponsor-pool';
-import type { SubmitIntentHook } from '../midnight/wallet-worker-client';
 import { setTimeout as sleep } from 'node:timers/promises';
-const { INSERT, UPDATE } = cds.ql;
 import { PendingSubmissions, type PendingSubmission } from '#cds-models/midnight';
-const log = cds.log('nightgate:submit');
 import {
     type ContractProvidersConfig,
     type WalletMaterial
@@ -31,30 +27,25 @@ import {
     unregisterPrivateStateProvider,
     type WalletDeployContractArgs,
     type WalletSubmitContractCallArgs,
-    type WalletSubmitContractCallBatchArgs
+    type WalletSubmitContractCallBatchArgs,
+    type WorkerContractRegistration,
+    type SubmitIntentHook
 } from '../midnight/wallet-worker-client';
 import { configNumber, configMs } from '../utils/config';
-import type { DbRunner, TxCapableDb } from '../utils/db-types';
+import type { TxCapableDb } from '../utils/db-types';
 import type { SubmitIntentCoordinates } from './submit-intent';
+
+const { INSERT, UPDATE } = cds.ql;
+const log = cds.log('nightgate:submit');
 
 // ---- Types ----------------------------------------------------------------
 
-export type ActionType = 'DEPLOY' | 'CALL' | 'UPDATE';
+export type ActionType = PendingSubmission['actionType'];
 export type SubmissionStatus = PendingSubmission['status'];
-
-/** Registration data for the worker. The compiled contract cannot be copied to another thread. */
-export interface ContractRegistrationMeta {
-    artifactPath:   string;
-    /** Digest of the contract build. The worker caches modules by it. */
-    artifactDigest?: string;
-    privateStateId: string;
-    zkConfigPath:   string;
-    slotWidth?:     number;
-}
 
 export interface DeployArgs<PS = unknown> {
     contractName: string;
-    registration: ContractRegistrationMeta;
+    registration: WorkerContractRegistration;
     initialPrivateState: PS;
     sessionId: string;
     /** Vault contracts only: recovery identity (64 hex) passed to the constructor. */
@@ -66,7 +57,7 @@ export interface CallArgs {
     circuit: string;
     args: unknown[];
     contractName: string;
-    registration: ContractRegistrationMeta;
+    registration: WorkerContractRegistration;
     sessionId: string;
     /** Private input for the field proof circuits. Never passed as a circuit argument. */
     merkleProof?: MerkleProofBundle;
@@ -96,7 +87,7 @@ export interface CallBatchArgs {
     /** Calls in one transaction, in order. A per-call `merkleProof` replaces the batch-level one. */
     calls: Array<{ circuit: string; args: unknown[]; merkleProof?: MerkleProofBundle }>;
     contractName: string;
-    registration: ContractRegistrationMeta;
+    registration: WorkerContractRegistration;
     sessionId: string;
     merkleProof?: MerkleProofBundle;
     initialPrivateState?: unknown;
@@ -113,16 +104,8 @@ export interface CallBatchResult extends CallResult {
 
 export interface SubmissionErrorClassification {
     code: ErrorCode | JobErrorCode | NodeRejectCode;
-    retryable: boolean;
-    knownIssueRef?: string;
     message: string;
-    /** The dust spend was built on an outdated dust state. Nothing was sent and no fee spent, so a rebuild can succeed. */
-    transient?: 'dust-race';
-    /** For `BATCH_CAUSALITY_VIOLATION`: the position and stage of every call. */
-    calls?: BatchCallStageInfo[];
 }
-
-export { DUST_RACE_LEDGER_CODES, dustRaceLedgerCode };
 
 export class SubmissionError extends Error {
     constructor(
@@ -166,7 +149,7 @@ export class TransactionSubmitter {
     }
 
     /**
-     * Rebuilds after rejects before the node's pool that a fresh build fixes, a dust race (1010/170, 1010/196) or an outdated contract state (1010/104). Each kind has its own retry budget.
+     * Rebuilds after rejects before the node's pool that a fresh build fixes, a dust race (1010/170, 1010/171, 1010/196) or an outdated contract state (1010/104). Each kind has its own retry budget.
      */
     private async withRebuildRetry<T>(what: string, ledger: BoundAttemptLedger, attempt: () => Promise<T>): Promise<T> {
         const dustRetries = configNumber('NIGHTGATE_DUST_RACE_RETRIES');
@@ -222,7 +205,7 @@ export class TransactionSubmitter {
             } satisfies SubmitIntentCoordinates;
             const targetRow = rowId ?? cds.utils.uuid();
             const reuse = rowId !== null;
-            await withLockContentionRetry(`boundAttempt(${targetRow.slice(0, 8)})`, () => this.runInOneTransaction(db, async (tx) => {
+            await withLockContentionRetry(`boundAttempt(${targetRow.slice(0, 8)})`, () => runInOneTransaction(db, async (tx) => {
                 if (reuse) {
                     await tx.run(UPDATE.entity(PendingSubmissions).set({ txId: intent.txId, txHash: intent.txHash, submitIntentData: JSON.stringify(coordinates) }).where({ ID: targetRow }));
                 } else {
@@ -242,7 +225,7 @@ export class TransactionSubmitter {
             const closing = rowId;
             const announced = txId;
             try {
-                await withLockContentionRetry(`rejectAttempt(${closing.slice(0, 8)})`, () => this.runInOneTransaction(db, async (tx) => {
+                await withLockContentionRetry(`rejectAttempt(${closing.slice(0, 8)})`, () => runInOneTransaction(db, async (tx) => {
                     await tx.run(UPDATE.entity(PendingSubmissions).set({ status: 'failed', errorCode: 'REJECTED', errorMessage: why.slice(0, 500) }).where({ ID: closing }));
                     await reportSubmissionRejectedOn(tx, { submissionId: closing, txId: announced });
                 }), msg => log.warn(msg));
@@ -255,12 +238,6 @@ export class TransactionSubmitter {
             rowId = null; txId = null;
         };
         return { onSubmitIntent, rejectAnnouncedAttempt, current: () => ({ rowId, txId }) };
-    }
-
-    /** Runs `fn` in one transaction. A test double without `tx` runs it directly. */
-    private runInOneTransaction<T>(db: TxCapableDb, fn: (tx: DbRunner) => Promise<T>): Promise<T> {
-        if (typeof db?.tx === 'function') return db.tx(fn);
-        return fn(db);
     }
 
     /** Returns the row id the SubmissionError should name. */
@@ -330,9 +307,8 @@ export class TransactionSubmitter {
         return { submissionId: rowId, txId: result.txId, txHash: result.txHash, contractAddress: args.contractAddress, status, circuits, blockHeight: result.blockHeight ?? null };
     }
 
-    /**
-     * One worker submit with its attempt row. Sends with rebuild retries, books a failure, checks the result and records the on-chain status. Throws a SubmissionError for every outcome but success.
-     */
+    /** One worker submit with its attempt row: send with rebuild retries, book a failure, record the on-chain status.
+     *  A failed submit throws a SubmissionError. A failed bookkeeping and a database error are thrown as they are. */
     private async runSubmit<R extends { txId: string; txHash: string; onChainStatus: string; blockHeight?: number | null }>(o: {
         shape: { actionType: ActionType; contractAddress: string | null; circuit: string | null; sessionId: string };
         /** Names the attempt in retry logs. */
@@ -344,14 +320,16 @@ export class TransactionSubmitter {
         send: (proxyId: string, onSubmitIntent: SubmitIntentHook) => Promise<R>;
         contractAddressOf: (result: R) => string | undefined;
     }): Promise<{ rowId: string; result: R; status: SubmissionStatus }> {
-        const submissionId = await this.insertPending(o.shape.actionType, o.shape.contractAddress, o.shape.circuit, o.shape.sessionId);
+        const submissionId = cds.utils.uuid();
+        // The job names its attempt row before the row exists. A job that ends in between leaves no row behind that nobody closes.
+        await reportExternalExecution({ submissionId });
+        await this.insertPending(submissionId, o.shape);
         const ledger = this.boundAttemptLedger(submissionId, o.shape);
         let release: (() => void) | null = null;
         let result: R;
         try {
             const proxy = await this.registerPrivateStateProxy();
             release = proxy.release;
-            await reportExternalExecution({ submissionId });
             result = await this.withRebuildRetry(o.label, ledger, () => o.send(proxy.proxyId, ledger.onSubmitIntent));
         } catch (err) {
             // A call that announced its tx cannot be cancelled. If this side gave up first, the worker may still land the tx
@@ -359,7 +337,7 @@ export class TransactionSubmitter {
             if (release && ledger.current().txId) setTimeout(release, configMs('NIGHTGATE_WORKER_RPC_TIMEOUT_MS')).unref?.();
             else release?.();
             if (err instanceof SponsorAttemptBookkeepingPendingError) throw err;
-            const classification = classifySubmissionError(err, this.deps.network);
+            const classification = classifySubmissionError(err, this.deps.network, { announced: ledger.current().txId != null });
             const named = await this.settleFailedAttempt(ledger, submissionId, err, classification);
             throw new SubmissionError(named, classification, err);
         }
@@ -371,13 +349,12 @@ export class TransactionSubmitter {
         if (!txHash || !contractAddress) {
             const classification: SubmissionErrorClassification = {
                 code: 'MALFORMED_RESULT',
-                retryable: false,
                 message: `Worker ${o.worker} returned without txHash${o.shape.actionType === 'DEPLOY' ? '/contractAddress' : ''}`
             };
             await this.markFailed(rowId, classification);
             throw new SubmissionError(rowId, classification);
         }
-        await reportExternalSubmission({ submissionId: rowId, txHash });
+        await reportSubmitted({ submissionId: rowId, txHash });
 
         const status: SubmissionStatus = onChainStatus === 'SucceedEntirely' ? 'included' : 'failed';
         await this.updateAfterSdk(rowId, {
@@ -390,7 +367,6 @@ export class TransactionSubmitter {
         if (status === 'failed') {
             throw new SubmissionError(rowId, {
                 code: 'TX_FAILED',
-                retryable: false,
                 message: `${o.what} on-chain status ${onChainStatus}`
             });
         }
@@ -494,24 +470,20 @@ export class TransactionSubmitter {
     }
 
     private async insertPending(
-        actionType: ActionType,
-        contractAddress: string | null,
-        circuit: string | null,
-        sessionId: string
-    ): Promise<string> {
+        submissionId: string,
+        shape: { actionType: ActionType; contractAddress: string | null; circuit: string | null; sessionId: string }
+    ): Promise<void> {
         const db = await this.getDb();
-        const submissionId = cds.utils.uuid();
         await db.run(INSERT.into(PendingSubmissions).entries({
             ID: submissionId,
             txHash: null,
-            contractAddress,
-            circuit,
-            actionType,
+            contractAddress: shape.contractAddress,
+            circuit: shape.circuit,
+            actionType: shape.actionType,
             submittedAt: new Date().toISOString(),
             status: 'pending',
-            sessionId
+            sessionId: shape.sessionId
         }));
-        return submissionId;
     }
 
     private async updateAfterSdk(submissionId: string, patch: Record<string, unknown>): Promise<void> {
@@ -544,14 +516,11 @@ export class TransactionSubmitter {
 const KNOWN_ISSUE_1016_MAINNET =
     'https://forum.midnight.network/t/1190 (mainnet 1016 Immediately Dropped: deterministic rejection, early May 2026)';
 
-export function classifySubmissionError(err: unknown, network: NightgateNetwork): SubmissionErrorClassification {
+/** `announced` says whether the failed call had announced a tx. Unknown counts as maybe sent. */
+export function classifySubmissionError(err: unknown, network: NightgateNetwork, sent: { announced?: boolean } = {}): SubmissionErrorClassification {
     // Keep an existing classification as is. The wrapper text lacks the node's
     // "Custom error: N", so classifying again would turn `1010/188` into `1010`.
-    const prior = (err as SubmissionError | undefined)?.classification;
-    if (prior && typeof prior.code === 'string' && typeof prior.retryable === 'boolean'
-        && typeof prior.message === 'string') {
-        return prior;
-    }
+    if (err instanceof SubmissionError) return err.classification;
 
     const message = errorMessage(err);
     const name = err instanceof Error ? err.name : 'Error';
@@ -559,129 +528,87 @@ export function classifySubmissionError(err: unknown, network: NightgateNetwork)
     const carried = carriedSubmitFailure(err);
     // The worker marks every failure it cannot name as `internal`; a coded error among the causes names it.
     const named = carried?.code === 'internal' ? findNightgateError(err) : undefined;
-    if (named) return { code: named.code, retryable: isJobErrorCode(named.code) && named.retryable, message };
+    if (named) return { code: named.code, message };
     if (carried) return classificationFromSubmitFailure(carried, message, network);
 
-    // Match on text for errors that did not come through the worker.
-    if (name === 'TxFailedError' || message.includes('TxFailedError')) {
-        return { code: 'TX_FAILED', retryable: false, message };
-    }
+    // A failure that carries a code of the table keeps it. Its message may quote a cause that the text checks below would misread.
+    const coded = findNightgateError(err);
+    if (coded) return { code: coded.code, message };
+    const own = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined;
+    if (isJobErrorCode(own)) return { code: own, message };
+    // The worker client names an error after the job code it stands for, such as WORKER_ROTATED.
+    if (isJobErrorCode(name)) return { code: name, message };
 
-    // Our own batch order check, matched by message because midnight-js drops the error name.
-    // It must run before the 1010 checks, because its text mentions 1010/188.
-    if (/violates the ledger's causality constraint/.test(message)) {
-        return { code: 'BATCH_CAUSALITY_VIOLATION', retryable: false, message };
-    }
-    if (/runs out of gas on the ledger/.test(message)) {
-        return { code: 'BATCH_GAS_BUDGET_EXCEEDED', retryable: false, message };
-    }
-
-    // Node rejects are wrapped by the SDK, so search the whole inspected error. 1010 means an invalid
-    // transaction and its `Custom error: N` becomes `1010/N`. 1014 is a pool reject.
-    // Stack traces are left out, so a position like `x.js:1010:27` cannot match.
-    const haystack = `${message} ${classificationHaystack(err)}`;
-    // Checked first, so the priority numbers in its text are not read as a 1010 code.
-    if (/priority is too low/i.test(haystack)) return priorityReject(message);
-    if (/\b1010\s*:|invalid transaction/i.test(haystack)) {
-        const raced = dustRaceLedgerCode(err);
-        if (raced) return dustRace(nodeCode(raced), message);
-        const custom = ledgerErrorCode(haystack);
-        if (custom === '104') return { code: STALE_TRANSCRIPT_CODE, retryable: false, message: staleTranscriptMessage(message) };
-        if (custom === '103') return { code: ZSWAP_INVALID_CODE, retryable: false, message: zswapInvalidMessage(message) };
-        return invalidTransaction(nodeCode(custom ? `1010/${custom}` : '1010'), custom, message);
-    }
-    if (/\b1014\s*:/.test(haystack)) {
-        return { code: '1014', retryable: false, message: `Pool reject (Substrate 1014): ${message}` };
-    }
-    if (/\b1016\s*:|Immediately\s*Dropped/i.test(haystack)) return poolDropped(network, message);
-
-    if (/ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|socket hang up|timeout|disconnected from|Normal Closure|Abnormal Closure|WebSocket is not connected/i.test(haystack)) {
-        return { code: 'NETWORK_OR_TIMEOUT', retryable: true, message };
-    }
+    // An error that came through no sending worker call is read with the worker's rules.
+    const read = classifySubmitFailure(err, sent);
+    if (read.code !== 'internal') return classificationFromSubmitFailure(read, message, network);
 
     if (/ContractTypeError|IncompleteCallTxPrivateStateConfig|IncompleteFindContractPrivateStateConfig/.test(name)) {
-        return { code: 'CONTRACT_CONFIG_INVALID', retryable: false, message: `${name}: ${message}` };
+        return { code: 'CONTRACT_CONFIG_INVALID', message: `${name}: ${message}` };
     }
 
-    if (name === 'WalletSigningNotAvailable' || /WalletSigningNotAvailable/.test(message)) {
-        return {
-            code: 'WALLET_SIGNING_NOT_AVAILABLE',
-            retryable: false,
-            message: `${message} (session needs encryptedSeedKey to sign/balance transactions)`
-        };
-    }
-
-    // A failure that carries a code of the table keeps it. Only a code the table marks for jobs decides about a new attempt.
-    const coded = findNightgateError(err);
-    if (coded) return { code: coded.code, retryable: isJobErrorCode(coded.code) && coded.retryable, message };
-    const own = (err as { code?: unknown; retryable?: unknown } | null)?.code;
-    if (isJobErrorCode(own)) return { code: own, retryable: (err as { retryable?: unknown }).retryable === true, message };
-    // The worker client names an error after the job code it stands for, such as WORKER_ROTATED.
-    if (isJobErrorCode(name)) return { code: name, retryable: false, message };
-
-    // Unknown errors are not retried, to avoid hammering the node. The name of the error goes into the message, never into the code.
-    return { code: 'UNKNOWN_ERROR', retryable: false, message: name && name !== 'Error' ? `${name}: ${message}` : message };
+    // The name of an unknown error goes into the message, never into the code.
+    return { code: 'UNKNOWN_ERROR', message: name && name !== 'Error' ? `${name}: ${message}` : message };
 }
 
 const ZSWAP_INVALID_CODE = '1010/103';
 const zswapInvalidMessage = (message: string): string =>
     `Shielded offer refused (Substrate 1010, ledger error 103: a coin the transaction spends is already spent, or its proof refers to a coin tree state the node no longer accepts); nothing entered the pool and no fee was spent; a swap offer ends here once another fill of it landed, or when a half is too old: build a new half against the current state: ${message}`;
 
-const STALE_TRANSCRIPT_CODE = '1010/104';
+const STALE_TRANSCRIPT_CODE = `1010/${STALE_TRANSCRIPT_LEDGER_CODE}`;
 const staleTranscriptMessage = (message: string): string =>
     `Transaction refused against the current contract state (Substrate 1010, ledger error 104: the call's transcript no longer fits, typically its gas budget after another transaction on the same contract grew a map); nothing entered the pool and no fee was spent; build the call again against the current state and submit the new bytes: ${message}`;
 
-// The classifications both paths share: the text match and the worker's coded failure.
 const priorityReject = (message: string): SubmissionErrorClassification =>
-    ({ code: '1014', retryable: false, message: `Pool priority reject (Substrate 1014, priority too low): ${message}` });
+    ({ code: '1014', message: `Pool priority reject (Substrate 1014, priority too low): ${message}` });
 const poolDropped = (network: NightgateNetwork, message: string): SubmissionErrorClassification => network === 'mainnet'
-    ? { code: '1016', retryable: false, knownIssueRef: KNOWN_ISSUE_1016_MAINNET, message: `Mainnet deterministic rejection (1016 Immediately Dropped). Known issue; see ${KNOWN_ISSUE_1016_MAINNET}` }
-    : { code: '1016', retryable: true, message: `Transaction pool full or immediately dropped: ${message}` };
+    ? { code: '1016', message: `Mainnet deterministic rejection (1016 Immediately Dropped). Known issue; see ${KNOWN_ISSUE_1016_MAINNET}` }
+    : { code: '1016', message: `Transaction pool full or immediately dropped: ${message}` };
 /** A ledger code as the node's reject number. A text that is none counts as the plain 1010. */
 const nodeCode = (code: string): NodeRejectCode => (isNodeRejectCode(code) ? code : '1010');
 const invalidTransaction = (code: NodeRejectCode, ledgerError: string | null, message: string): SubmissionErrorClassification =>
-    ({ code, retryable: false, message: `Invalid transaction (Substrate 1010${ledgerError ? `, ledger error ${ledgerError}` : ''}): ${message}` });
+    ({ code, message: `Invalid transaction (Substrate 1010${ledgerError ? `, ledger error ${ledgerError}` : ''}): ${message}` });
 const dustRace = (code: NodeRejectCode, message: string): SubmissionErrorClassification => ({
-    code, retryable: true, transient: 'dust-race',
+    code,
     message: `Transient dust race (Substrate 1010, ledger error ${code.slice(5)}): the dust spend was built against a dust state the node has already moved past; nothing entered the pool and no fee was spent, rebuild and resubmit: ${message}`
 });
 
 function classificationFromSubmitFailure(
-    info: { code: string; ledgerCode?: string; retryable: boolean; calls?: BatchCallStageInfo[] },
+    info: { code: string; ledgerCode?: string },
     message: string,
     network: NightgateNetwork
 ): SubmissionErrorClassification {
     switch (info.code) {
         case 'dust-race':
             if (info.ledgerCode === 'pool-invalid') {
-                return { code: 'POOL_INVALID', retryable: true, transient: 'dust-race', message: `Pool status Invalid (a competing transaction consumed a note first, or the transaction is invalid); rebuild and resubmit: ${message}` };
+                return { code: 'POOL_INVALID', message: `Pool status Invalid (a competing transaction consumed a note first, or the transaction is invalid); rebuild and resubmit: ${message}` };
             }
             return dustRace(nodeCode(info.ledgerCode ?? '1010'), message);
         case 'pre-mempool-reject': {
             const ledger = info.ledgerCode ?? '1010';
-            if (ledger === 'intent-rejected') return { code: 'SUBMIT_INTENT_REJECTED', retryable: false, message };
-            if (ledger === 'intent-timeout') return { code: 'SUBMIT_INTENT_TIMEOUT', retryable: false, message: `The announced transaction was not recorded in time; nothing was broadcast, a new idempotencyKey may retry: ${message}` };
+            if (ledger === 'intent-rejected') return { code: 'SUBMIT_INTENT_REJECTED', message };
+            if (ledger === 'intent-timeout') return { code: 'SUBMIT_INTENT_TIMEOUT', message: `The announced transaction was not recorded in time; nothing was broadcast, so the call may be sent again: ${message}` };
             if (ledger === '1014') return priorityReject(message);
             if (ledger === '1016') return poolDropped(network, message);
-            if (ledger === STALE_TRANSCRIPT_CODE) return { code: ledger, retryable: false, message: staleTranscriptMessage(message) };
-            if (ledger === ZSWAP_INVALID_CODE) return { code: ledger, retryable: false, message: zswapInvalidMessage(message) };
+            if (ledger === STALE_TRANSCRIPT_CODE) return { code: ledger, message: staleTranscriptMessage(message) };
+            if (ledger === ZSWAP_INVALID_CODE) return { code: ledger, message: zswapInvalidMessage(message) };
             return invalidTransaction(nodeCode(ledger), ledger.startsWith('1010/') ? ledger.slice(5) : null, message);
         }
         case 'transport':
-            return { code: 'NETWORK_OR_TIMEOUT', retryable: true, message };
+            return { code: 'NETWORK_OR_TIMEOUT', message };
         case 'ambiguous':
             // Never rebuilt, because the sent transaction may still land.
-            return { code: 'SUBMIT_AMBIGUOUS', retryable: false, message };
+            return { code: 'SUBMIT_AMBIGUOUS', message };
         case 'landed-not-applied':
-            return { code: 'TX_FAILED', retryable: false, message };
+            return { code: 'TX_FAILED', message };
         case 'policy':
-            return { code: 'SPONSOR_REFUSED', retryable: false, message };
+            return { code: 'SPONSOR_REFUSED', message };
         case 'causality':
-            return { code: 'BATCH_CAUSALITY_VIOLATION', retryable: false, message, ...(info.calls?.length ? { calls: info.calls } : {}) };
+            return { code: 'BATCH_CAUSALITY_VIOLATION', message };
         case 'gas-budget':
-            return { code: 'BATCH_GAS_BUDGET_EXCEEDED', retryable: false, message };
+            return { code: 'BATCH_GAS_BUDGET_EXCEEDED', message };
         default:
-            return { code: 'UNKNOWN_ERROR', retryable: false, message };
+            return { code: 'UNKNOWN_ERROR', message };
     }
 }
 

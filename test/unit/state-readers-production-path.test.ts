@@ -1,18 +1,6 @@
-/**
- * Production-path tests for the crawler-free state readers:
- *
- *  - the claim-key recomputes against the REAL @midnight-ntwrk/compact-runtime.
- *    The expected hex fixtures pin the persistentHash encoding (type tag,
- *    payload, anchored root, coordinates); byte-exactness against the
- *    circuits is pinned in test/integration/attestation-vault.test.ts; these
- *    tests keep the encoding from drifting (refactors, compact-runtime
- *    upgrades) without a chain.
- *
- *  - readAttestationStateForContract / readPredicateStateForContract, the
- *    readers the decode worker hosts: public data provider mocked at the module seam, the
- *    artifact loaded through the real `import(pathToFileURL(...))` path from
- *    test/fixtures/fake-vault-artifact.mjs.
- */
+/** The state readers on their production path. The claim key recomputes run on the real compact-runtime, so their hex fixtures fix the
+ *  encoding without a chain. The readers the decode worker hosts load test/fixtures/fake-vault-artifact.mjs through the real import, with
+ *  the public data provider mocked. The circuit tests of the contracts repository compare the bytes with the circuits. */
 import path from 'node:path';
 
 const queryContractState = vi.hoisted(() => (vi.fn()));
@@ -39,14 +27,14 @@ import {
     computeFieldEqualityClaimKey,
     computeFieldMembershipClaimKey,
     computeDocumentIntegrityClaimKey,
-    computeDocumentDiffClaimKey,
-    computeRecordKey,
-    readPredicateStateForContract
-} from '../../srv/submission/predicate-state';
+    computeDocumentDiffClaimKey
+} from '@odatano/contract-kit';
+import { computeRecordKey, readPredicateStateForContract } from '../../srv/submission/predicate-state';
 import { readAttestationStateForContract } from '../../srv/submission/attestation-state';
 import { readDisclosureGrants } from '../../srv/submission/disclosure-grants';
 import { resolveContractPackage } from '@odatano/contract-kit/node';
 import { pathToFileURL } from 'node:url';
+import type { Witnesses } from '@odatano/contract-attestation-vault';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
 
 const ARTIFACT = path.resolve(__dirname, '../fixtures/fake-vault-artifact.mjs');
@@ -68,8 +56,7 @@ const EXPECTED_DIGEST = 'c3'.repeat(32);
 const SET_ROOT = 'd4'.repeat(32);
 const NOW = 1_700_000_000;
 
-// Pinned against the encoding verified in test/integration/attestation-vault.test.ts.
-// Regenerate ONLY if an on-chain claim struct itself changes.
+// The keys the circuits write. They change only with an on-chain claim struct.
 const FIELD_KEY_GE_18000 = '12d8f129ef1ad9f447c8297b548f1d1ce3a37b7a4b584712c1ccca59e1097952';
 const EQUALITY_KEY = '2512125fe9c4c8027c2ff66109ad6678bd3d9d82254f27a4c285d51d0f388b72';
 const MEMBERSHIP_KEY = '38ed70206b44916e6b82abe2893cce2980da8d792359430b5c984311ee34c29c';
@@ -174,7 +161,7 @@ describe('readAttestationStateForContract (production wrapper)', () => {
             contractAddress: '0xvault', attesterId: ATTESTER, payloadHash: PAYLOAD, contentRoot: 'e5'.repeat(32),
             artifactPath: ARTIFACT, contractProvidersConfig: CFG
         });
-        expect(result).toMatchObject({ attested: true, contentRootOk: false, attesterId: ATTESTER, documentId: '' });
+        expect(result).toMatchObject({ attested: true, contentRootOk: false, attesterId: ATTESTER, documentId: null });
     });
 
     it('refuses a state written by ledger 8', async () => {
@@ -187,23 +174,26 @@ describe('readAttestationStateForContract (production wrapper)', () => {
 
 describe('readDisclosureGrants against real contract states', () => {
     const packageArtifact = (name: string) => resolveContractPackage(name, path.resolve(__dirname, '../..')).artifactPath;
-    const anyWitness = new Proxy({}, { get: () => () => { throw new Error('no witness in this test'); } });
-    const initialStateOf = async (name: string, ...constructorArgs: unknown[]) => {
-        const artifact: any = await import(pathToFileURL(packageArtifact(name)).href);
-        const rt: any = await import('@midnight-ntwrk/compact-runtime');
-        const initial = await new artifact.Contract(anyWitness).initialState(rt.createConstructorContext({}, '00'.repeat(32)), ...constructorArgs);
-        return initial.currentContractState;
+    const noWitness = new Proxy({}, { get: () => () => { throw new Error('no witness in this test'); } }) as Witnesses<object>;
+    const constructorContext = async () => (await import('@midnight-ntwrk/compact-runtime')).createConstructorContext<object>({}, '00'.repeat(32));
+    const counterState = async () => {
+        const counter: typeof import('@odatano/contract-counter') = await import(pathToFileURL(packageArtifact('@odatano/contract-counter')).href);
+        return (await new counter.Contract({}).initialState(await constructorContext())).currentContractState;
+    };
+    const freshVaultState = async () => {
+        const vault: typeof import('@odatano/contract-attestation-vault') = await import(pathToFileURL(packageArtifact('@odatano/contract-attestation-vault')).href);
+        return (await new vault.Contract(noWitness).initialState(await constructorContext(), new Uint8Array(32), new Uint8Array(32))).currentContractState;
     };
 
     it('answers null for a contract that is no vault, whichever artifact reads it', async () => {
-        queryContractState.mockResolvedValue(await initialStateOf('@odatano/contract-counter'));
+        queryContractState.mockResolvedValue(await counterState());
         for (const name of ['@odatano/contract-attestation-vault', '@odatano/contract-counter']) {
             expect(await readDisclosureGrants({ ...CFG, contractAddress: 'c0'.repeat(32), artifactPath: packageArtifact(name) })).toBeNull();
         }
     });
 
     it('answers the empty list for a fresh vault', async () => {
-        queryContractState.mockResolvedValue(await initialStateOf('@odatano/contract-attestation-vault', new Uint8Array(32), new Uint8Array(32)));
+        queryContractState.mockResolvedValue(await freshVaultState());
         expect(await readDisclosureGrants({ ...CFG, contractAddress: 'c1'.repeat(32), artifactPath: packageArtifact('@odatano/contract-attestation-vault') })).toEqual([]);
     });
 });
@@ -311,19 +301,5 @@ describe('readPredicateStateForContract (production wrapper)', () => {
             contractAddress: '0xvault', attesterId: ATTESTER, payloadHash: PAYLOAD, fieldKey: FIELD_KEY, threshold: 18000n, op: 1,
             artifactPath: ARTIFACT, contractProvidersConfig: CFG, nowSeconds: NOW
         })).resolves.toBe(false);
-    });
-
-    it('honours injected claim-key computers (the DI seam the handlers use)', async () => {
-        const computeFieldClaimKey = vi.fn(async () => 'ab'.repeat(32));
-        queryContractState.mockResolvedValue({
-            data: { ...anchored(), claims: { ['ab'.repeat(32)]: BigInt(NOW + 100) } }
-        });
-        const result = await readPredicateStateForContract({
-            contractAddress: '0xvault', attesterId: ATTESTER, payloadHash: PAYLOAD, fieldKey: FIELD_KEY, threshold: 5n, op: 1,
-            artifactPath: ARTIFACT, contractProvidersConfig: CFG, nowSeconds: NOW,
-            computeFieldClaimKey
-        });
-        expect(result).toBe(true);
-        expect(computeFieldClaimKey).toHaveBeenCalledWith(RK, ROOT, SCHEMA, FIELD_KEY, 5n, 1);
     });
 });

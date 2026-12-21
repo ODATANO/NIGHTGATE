@@ -102,7 +102,7 @@ describe('MidnightNodeProvider connection management', () => {
             expect(socket.terminate).toHaveBeenCalledTimes(1);
             expect(provider.isConnected()).toBe(false);
             expect(warn).toHaveBeenCalledWith(expect.stringContaining('No answer from ws://localhost:9944'));
-            expect(warn).toHaveBeenCalledWith('Connection lost, attempting reconnect...');
+            expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Connection lost/));
         } finally {
             warn.mockRestore();
             await provider.disconnect();
@@ -146,7 +146,7 @@ describe('MidnightNodeProvider connection management', () => {
 
             await expect(connectPromise).rejects.toThrow('socket failed');
             expect(provider.isConnected()).toBe(false);
-            expect(errorSpy).toHaveBeenCalledWith('WebSocket error:', 'socket failed');
+            expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(/WebSocket error/), 'socket failed');
         } finally {
             errorSpy.mockRestore();
         }
@@ -171,7 +171,7 @@ describe('MidnightNodeProvider connection management', () => {
         await rejection;
 
         expect(close).toHaveBeenCalled();
-        expect(provider.getPendingRequestCount()).toBe(0);
+        expect((provider as any).pendingRequests.size).toBe(0);
         expect(provider.isConnected()).toBe(false);
     });
 
@@ -256,14 +256,14 @@ describe('MidnightNodeProvider connection management', () => {
             await Promise.resolve();
             await Promise.resolve();
 
-            expect(errorSpy).toHaveBeenCalledWith('Reconnect callback failed:', 'callback failed');
+            expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(/Reconnect callback failed/), 'callback failed');
             expect(provider.isConnected()).toBe(true);
         } finally {
             errorSpy.mockRestore();
         }
     });
 
-    it('signals abandonment ONCE past the configured limit but keeps reconnecting with a capped delay', async () => {
+    it('signals abandonment once past the configured limit and keeps reconnecting, at most every interval x 12', async () => {
         const provider = new MidnightNodeProvider({
             nodeUrl: 'ws://localhost:9944',
             reconnectInterval: 100,
@@ -277,19 +277,23 @@ describe('MidnightNodeProvider connection management', () => {
         try {
             (provider as any).reconnectAttempts = 2;
             (provider as any).attemptReconnect();
-            expect(errorSpy).toHaveBeenCalledWith('Max reconnect attempts (2) reached');
+            expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(/Node unreachable after 2 attempts/));
             expect(failed).toHaveBeenCalledTimes(1);
-            // a timer is scheduled anyway: an indexer never gives up on its node
-            expect((provider as any).reconnectTimer).not.toBeNull();
-            // attempt 3 fires after interval x 3, fails, and reschedules; the
-            // abandonment signal does not repeat within the same outage
+            // Attempt 3 waits interval x 3, fails and schedules attempt 4. The signal does not repeat.
             await vi.advanceTimersByTimeAsync(300);
-            await Promise.resolve();
             expect(connectSpy).toHaveBeenCalledTimes(1);
             expect(failed).toHaveBeenCalledTimes(1);
-            expect((provider as any).reconnectTimer).not.toBeNull();
-            // the delay is capped at interval x 12
             expect((provider as any).reconnectAttempts).toBe(4);
+            // Far past the cap the wait stays at interval x 12.
+            clearTimeout((provider as any).reconnectTimer);
+            (provider as any).reconnecting = false;
+            (provider as any).reconnectAttempts = 30;
+            (provider as any).attemptReconnect();
+            await vi.advanceTimersByTimeAsync(1199);
+            expect(connectSpy).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(connectSpy).toHaveBeenCalledTimes(2);
+            expect(failed).toHaveBeenCalledTimes(1);
         } finally {
             if ((provider as any).reconnectTimer) clearTimeout((provider as any).reconnectTimer);
             errorSpy.mockRestore();
@@ -319,7 +323,7 @@ describe('MidnightNodeProvider connection management', () => {
 
         expect(connectSpy).toHaveBeenCalledTimes(2);
         expect(callback).toHaveBeenCalledTimes(1);
-        expect(errorSpy).toHaveBeenCalledWith('Reconnect failed:', 'reconnect failed');
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(/Reconnect failed/), 'reconnect failed');
 
         errorSpy.mockRestore();
         connectSpy.mockRestore();
@@ -327,7 +331,7 @@ describe('MidnightNodeProvider connection management', () => {
 });
 
 describe('MidnightNodeProvider RPC wrappers', () => {
-    it('delegates chain, state, and system helpers to rpc with the expected methods', async () => {
+    it('delegates the chain and state helpers to rpc with the expected methods', async () => {
         const provider = new MidnightNodeProvider({ nodeUrl: 'ws://localhost:9944' });
         const rpcSpy = vi.spyOn(provider, 'rpc').mockResolvedValue(undefined);
 
@@ -376,7 +380,7 @@ describe('MidnightNodeProvider core RPC flow', () => {
         }));
 
         await expect(promise).resolves.toEqual({ peers: 2, isSyncing: false, shouldHavePeers: true });
-        expect(provider.getPendingRequestCount()).toBe(0);
+        expect((provider as any).pendingRequests.size).toBe(0);
     });
 
     it('rejects RPC errors returned by the node', async () => {
@@ -423,7 +427,7 @@ describe('MidnightNodeProvider core RPC flow', () => {
                 }
             }));
 
-            expect(warnSpy).toHaveBeenCalledWith('Invalid JSON message received');
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/Invalid JSON/));
             expect(callback).toHaveBeenCalledWith({ number: '0x2a' });
         } finally {
             warnSpy.mockRestore();
@@ -449,7 +453,7 @@ describe('MidnightNodeProvider core RPC flow', () => {
             await Promise.resolve();
 
             expect(callback).toHaveBeenCalledWith({ number: '0x2a' });
-            expect(errorSpy).toHaveBeenCalledWith('Subscription callback failed:', 'callback failed');
+            expect(errorSpy).toHaveBeenCalledWith(expect.stringMatching(/Subscription callback failed/), 'callback failed');
         } finally {
             errorSpy.mockRestore();
         }
@@ -469,13 +473,13 @@ describe('MidnightNodeProvider core RPC flow', () => {
 
         await provider.subscribeFinalizedHeads(vi.fn());
         await provider.subscribeFinalizedHeads(vi.fn());
-        expect(provider.getSubscriptionCount()).toBe(2);
+        expect((provider as any).subscriptions.size).toBe(2);
 
         await provider.unsubscribeFinalizedHeads('sub-1');
-        expect(provider.getSubscriptionCount()).toBe(1);
+        expect((provider as any).subscriptions.size).toBe(1);
 
         await provider.unsubscribeFinalizedHeads('sub-2');
-        expect(provider.getSubscriptionCount()).toBe(0);
+        expect((provider as any).subscriptions.size).toBe(0);
 
         await provider.disconnect();
         expect(close).toHaveBeenCalled();
@@ -483,12 +487,7 @@ describe('MidnightNodeProvider core RPC flow', () => {
         expect(rpcSpy).toHaveBeenNthCalledWith(1, 'chain_subscribeFinalizedHeads', []);
         expect(rpcSpy).toHaveBeenNthCalledWith(2, 'chain_subscribeFinalizedHeads', []);
     });
-
-    it('parses hex block numbers for callers', () => {
-        expect(MidnightNodeProvider.parseBlockNumber('0x2a')).toBe(42);
-    });
 });
-// ---- rpcBatch (parallel catch-up transport) --------------------------------
 
 describe('MidnightNodeProvider rpcBatch', () => {
     beforeEach(() => {
@@ -575,7 +574,7 @@ describe('MidnightNodeProvider rpcBatch', () => {
         }
         socket.emit('message', JSON.stringify({ jsonrpc: '2.0', id: singleId, result: '0xseven' }));
         await expect(single).resolves.toBe('0xseven');
-        expect(provider.getPendingRequestCount()).toBe(0);
+        expect((provider as any).pendingRequests.size).toBe(0);
     });
 
     it('times out unanswered sub-requests', async () => {
@@ -615,8 +614,6 @@ describe('MidnightNodeProvider rpcBatch', () => {
     });
 });
 
-// ---- lifecycle edge branches ------------------------------------------------
-
 describe('MidnightNodeProvider lifecycle edges', () => {
     beforeEach(() => {
         mockWebSocketInstances.length = 0;
@@ -655,7 +652,7 @@ describe('MidnightNodeProvider lifecycle edges', () => {
         expect(seen).toEqual([{ number: '0x1' }]);
     });
 
-    it('parseBlockNumber rejects non-hex input', () => {
+    it('parseBlockNumber reads hex and refuses anything else', () => {
         expect(() => MidnightNodeProvider.parseBlockNumber('zz')).toThrow(/Invalid block number hex/);
         expect(MidnightNodeProvider.parseBlockNumber('0x2a')).toBe(42);
     });

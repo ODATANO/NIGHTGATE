@@ -1,10 +1,9 @@
 // Server-side minting with the `token-factory` contract. The wallet session is the issuer.
 // The issuer secret comes from the session's seed, so each token name belongs to one session and nobody else can mint more of it.
-// SPDX-License-Identifier: Apache-2.0
 import { issuerKeyOf, tokenTypeOf } from '@odatano/contract-kit';
 import { importRegisteredArtifact, getContractRegistration } from './contract-registry';
 import { deriveTokenFactoryIssuerSecret } from './contract-witnesses';
-import { withSessionRoleSeeds, type SessionSeedOptions } from './wallet-material-factory';
+import { derivedForSession, type SessionSeedOptions } from './wallet-material-factory';
 import { NightgateError } from '../utils/errors';
 import { HEX64_RE } from '../utils/hex';
 
@@ -72,19 +71,15 @@ export interface FactoryToken {
     tokenType: string;
 }
 
-/** The session's issuer key on the factory. Cached per session, because the seed never changes. */
-const issuerKeyCache = new Map<string, string>();
-
 export interface TokenFactoryOps {
     issuerKeyForSession(opts: SessionSeedOptions): Promise<string>;
     describeToken(input: FactoryTokenInput): Promise<FactoryToken>;
 }
 
+/** The session's issuer key on the factory. */
 export async function factoryIssuerKeyForSession(opts: SessionSeedOptions): Promise<string> {
-    const cached = issuerKeyCache.get(opts.sessionId);
-    if (cached) return cached;
     const pure = await loadTokenFactoryPureCircuits();
-    const issuerKey = await withSessionRoleSeeds(opts, (roleSeeds) => {
+    return derivedForSession(opts, 'tokenFactoryIssuerKey', (roleSeeds) => {
         const secret = deriveTokenFactoryIssuerSecret(roleSeeds.zswap);
         try {
             return issuerKeyOf(pure, Buffer.from(secret).toString('hex'));
@@ -92,8 +87,6 @@ export async function factoryIssuerKeyForSession(opts: SessionSeedOptions): Prom
             secret.fill(0);
         }
     });
-    issuerKeyCache.set(opts.sessionId, issuerKey);
-    return issuerKey;
 }
 
 /** The token type of `name` minted by `issuerKey` on the factory at `contractAddress`. */
@@ -108,7 +101,3 @@ export const tokenFactoryOps: TokenFactoryOps = {
     issuerKeyForSession: factoryIssuerKeyForSession,
     describeToken: describeFactoryToken
 };
-
-export function __resetFactoryIssuerCacheForTests(): void {
-    issuerKeyCache.clear();
-}

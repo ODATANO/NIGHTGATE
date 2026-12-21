@@ -1,32 +1,31 @@
-/**
- * Tests for srv/utils/wallet-hd.ts.
- *
- * Only `mnemonicToBip39SeedHex` is unit-tested here; it's pure bip39 (CJS),
- * loaded in unit tests (repo rule: never the real SDK). `deriveRoleSeeds`
- * dynamic-imports the ESM-only `@midnightntwrk/wallet-sdk-hd`; its
- * correctness (the per-role HD path that matches Lace) is verified against a
- * live account by scripts/probe-seed-derivation.mjs.
- */
+/** `mnemonicToBip39SeedHex` and `wipeRoleSeeds` of srv/utils/wallet-hd.ts. wallet-derivation-real-sdk.test.ts checks `deriveRoleSeeds`. */
 
-import { mnemonicToBip39SeedHex } from '../../srv/utils/wallet-hd';
+import { mnemonicToBip39SeedHex, wipeRoleSeeds } from '../../srv/utils/wallet-hd';
 import { mnemonicToSeedSync } from 'bip39';
-
-// Standard BIP39 test vector (checksum-valid 12-word phrase).
-const VALID = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+import { TEST_MNEMONIC } from '../fixtures/mnemonic';
 
 describe('mnemonicToBip39SeedHex', () => {
     test('returns the 128-hex (64-byte) BIP39 seed for a valid mnemonic', () => {
-        const hex = mnemonicToBip39SeedHex(VALID);
+        const hex = mnemonicToBip39SeedHex(TEST_MNEMONIC);
         expect(hex).toMatch(/^[0-9a-f]{128}$/);
-        expect(hex).toBe(mnemonicToSeedSync(VALID).toString('hex'));
+        expect(hex).toBe(mnemonicToSeedSync(TEST_MNEMONIC).toString('hex'));
     });
 
     test('trims surrounding whitespace before deriving', () => {
-        expect(mnemonicToBip39SeedHex(`  ${VALID}  \n`)).toBe(mnemonicToBip39SeedHex(VALID));
+        expect(mnemonicToBip39SeedHex(`  ${TEST_MNEMONIC}  \n`)).toBe(mnemonicToBip39SeedHex(TEST_MNEMONIC));
     });
 
     test('throws on an invalid (bad-checksum) mnemonic', () => {
         expect(() => mnemonicToBip39SeedHex('not a real mnemonic phrase at all here'))
             .toThrow(/Invalid BIP39 mnemonic/);
+    });
+});
+
+describe('wipeRoleSeeds', () => {
+    test('overwrites every role seed with zeros, and does nothing for seeds that were never derived', () => {
+        const seeds = { zswap: new Uint8Array(32).fill(1), dust: new Uint8Array(32).fill(2), night: new Uint8Array(32).fill(3) };
+        wipeRoleSeeds(seeds);
+        expect([...seeds.zswap, ...seeds.dust, ...seeds.night].every(b => b === 0)).toBe(true);
+        expect(() => wipeRoleSeeds(undefined)).not.toThrow();
     });
 });

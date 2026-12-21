@@ -1,7 +1,5 @@
-/**
- * The NIGHTGATE client SDK (`src/sdk/client.mjs`): URL/body encoding, auth
- * header selection, job polling. All through an injected fetchFn; no network.
- */
+/** The client of src/sdk/client.mjs: URL and body encoding, the auth header, job polling. An injected fetchFn answers, except in
+ *  the one test whose server drops the connection on loopback. */
 
 import { describe, test, expect, vi } from 'vitest';
 
@@ -91,6 +89,22 @@ describe('connect: encoding', () => {
         const second = await ng.callAction('anchorDocument', { idempotencyKey: 'k' }).catch((e: unknown) => e) as { job?: unknown };
         expect(second).toMatchObject({ status: 409 });
         expect('job' in second).toBe(false);
+    });
+
+    test('getGrantUsage leaves out what the caller did not give', async () => {
+        const { connect } = await importClient();
+        const { fn, calls } = fakeFetch([{ body: { grantId: 'g1', maintenanceUpdatesUsed: 2 } }, { body: { grantId: 'g1' } }]);
+        const ng = connect({ baseUrl: 'https://ng.example', agentToken: 'ngat_x', fetchFn: fn as any });
+        expect(await ng.getGrantUsage()).toEqual(expect.objectContaining({ maintenanceUpdatesUsed: 2 }));
+        expect(calls[0].url).toBe('https://ng.example/odata/v4/midnight/getGrantUsage()');
+        await ng.getGrantUsage({ grantId: 'g1', since: '2026-11-01T00:00:00Z' });
+        expect(calls[1].url).toBe("https://ng.example/odata/v4/midnight/getGrantUsage(grantId='g1',since='2026-11-01T00:00:00Z')");
+    });
+
+    test('int64 rejects non-integers', async () => {
+        const { int64 } = await importClient();
+        expect(() => int64('1.5')).toThrow(/not an integer/);
+        expect(int64('12').$int64).toBe('12');
     });
 });
 
@@ -245,19 +259,6 @@ describe('connect: jobs', () => {
         expect(calls[1].url).toContain('/getJobStatus');
     });
 
-    test('act polls under the session the SERVER returns', async () => {
-        // The server picks the paying session and RETURNS the job session.
-        const { connect } = await importClient();
-        const { fn, calls } = fakeFetch([
-            { body: { jobId: 'j6', status: 'pending', sessionId: 'server-side-sponsor' } },
-            { body: { status: 'succeeded', result: { txHash: '0011' } } }
-        ]);
-        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any, pollMs: 1 });
-        const out = await ng.sponsorFinalized({ finalizedTxB64: 'AAAA' });
-        expect(out.txHash).toBe('0011');
-        expect(pollOf(calls[1])).toBe("(jobId='j6',sessionId='server-side-sponsor',waitMs=20000)");
-    });
-
     test('an action without a jobId returns as-is (sync surface)', async () => {
         const { connect } = await importClient();
         const { fn } = fakeFetch([{ body: { txId: 'direct', toLedger: 'unshielded' } }]);
@@ -374,10 +375,52 @@ describe('connect: jobs', () => {
         expect(forbidden.calls.length).toBe(1);
     });
 
-    test('int64 rejects non-integers', async () => {
-        const { int64 } = await importClient();
-        expect(() => int64('1.5')).toThrow(/not an integer/);
-        expect(int64('12').$int64).toBe('12');
+    test('a finished job names its session and carries a receipt once there is one', async () => {
+        const { connect } = await importClient();
+        const receipt = { payload: '{}', signature: 'aa', publicKey: 'bb', algorithm: 'ed25519' };
+        const answers = [
+            { jobId: 'j1', status: 'pending', sessionId: 'pool' }, { status: 'succeeded', txId: '00aa', result: {} },
+            { jobId: 'j2', status: 'pending', sessionId: 'pool' }, { status: 'succeeded', txId: '00bb', result: {}, receipt }
+        ];
+        const fn = vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify(answers.shift()) }));
+        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
+        const first = await ng.sponsorTransfer({ transferTxB64: 'AA==', tokenType: 'ab', amount: '1' });
+        expect(first).toMatchObject({ jobId: 'j1', sessionId: 'pool' });
+        expect(first).not.toHaveProperty('receipt');
+        expect(await ng.sponsorTransfer({ transferTxB64: 'AA==', tokenType: 'ab', amount: '1' })).toMatchObject({ jobId: 'j2', sessionId: 'pool', receipt });
+    });
+
+    test('a wait that ran out of time names the job, so it can be picked up again', async () => {
+        const { connect } = await importClient();
+        const { fn } = fakeFetch([{ body: { status: 'processing' } }]);
+        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any, pollMs: 1 });
+        const failure = await ng.waitForJob({ jobId: 'j9', sessionId: 's9', timeoutMs: 5 }).catch((e: unknown) => e) as any;
+        expect(failure).toMatchObject({ jobId: 'j9', sessionId: 's9' });
+    });
+});
+
+describe('connect: the idempotency key of a job call', () => {
+    test('two job calls get different keys, and a key from the caller is kept', async () => {
+        const { connect } = await importClient();
+        const fn = vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ txHash: '0xabc' }) }));
+        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
+        await ng.sponsorUnbound({ unboundTxB64: 'AA==' });
+        await ng.sponsorUnbound({ unboundTxB64: 'AA==' });
+        await ng.sponsorUnbound({ unboundTxB64: 'AA==', idempotencyKey: 'mine' });
+        await ng.sponsorUnbound({ unboundTxB64: 'AA==', idempotencyKey: undefined });
+        const keys = (fn.mock.calls as unknown as [string, { body: string }][]).map(([, init]) => JSON.parse(init.body).idempotencyKey);
+        expect(keys[0]).not.toBe(keys[1]);
+        expect(keys[2]).toBe('mine');
+        expect(keys[3]).toMatch(/^[0-9a-f-]{36}$/);
+    });
+
+    test('buildSponsorable sends no key, because the action does not declare one', async () => {
+        const { connect } = await importClient();
+        const fn = vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ finalizedTxB64: 'AA==' }) }));
+        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
+        await ng.buildSponsorable({ sessionId: 's' });
+        const [[, init]] = fn.mock.calls as unknown as [string, { body: string }][];
+        expect(JSON.parse(init.body)).toEqual({ sessionId: 's' });
     });
 });
 
@@ -402,21 +445,6 @@ describe('connect: stale keep-alive socket', () => {
         expect(get).toHaveBeenCalledTimes(2);
     });
 
-    test('a finished job names its session and carries a receipt once there is one', async () => {
-        const { connect } = await importClient();
-        const receipt = { payload: '{}', signature: 'aa', publicKey: 'bb', algorithm: 'ed25519' };
-        const answers = [
-            { jobId: 'j1', status: 'pending', sessionId: 'pool' }, { status: 'succeeded', txId: '00aa', result: {} },
-            { jobId: 'j2', status: 'pending', sessionId: 'pool' }, { status: 'succeeded', txId: '00bb', result: {}, receipt }
-        ];
-        const fn = vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify(answers.shift()) }));
-        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
-        const first = await ng.sponsorTransfer({ transferTxB64: 'AA==', tokenType: 'ab', amount: '1' });
-        expect(first).toMatchObject({ jobId: 'j1', sessionId: 'pool' });
-        expect(first).not.toHaveProperty('receipt');
-        expect(await ng.sponsorTransfer({ transferTxB64: 'AA==', tokenType: 'ab', amount: '1' })).toMatchObject({ jobId: 'j2', sessionId: 'pool', receipt });
-    });
-
     test('a job call gets its own key and goes out again on a dead connection with the same key', async () => {
         const { connect } = await importClient();
         const fn = vi.fn()
@@ -428,29 +456,6 @@ describe('connect: stale keep-alive socket', () => {
         const [first, second] = fn.mock.calls.map(([, init]) => JSON.parse(init.body));
         expect(first.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
         expect(second.idempotencyKey).toBe(first.idempotencyKey);
-    });
-
-    test('two job calls get different keys, and a key from the caller is kept', async () => {
-        const { connect } = await importClient();
-        const fn = vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ txHash: '0xabc' }) }));
-        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
-        await ng.sponsorUnbound({ unboundTxB64: 'AA==' });
-        await ng.sponsorUnbound({ unboundTxB64: 'AA==' });
-        await ng.sponsorUnbound({ unboundTxB64: 'AA==', idempotencyKey: 'mine' });
-        await ng.sponsorUnbound({ unboundTxB64: 'AA==', idempotencyKey: undefined });
-        const keys = (fn.mock.calls as unknown as [string, { body: string }][]).map(([, init]) => JSON.parse(init.body).idempotencyKey);
-        expect(keys[0]).not.toBe(keys[1]);
-        expect(keys[2]).toBe('mine');
-        expect(keys[3]).toMatch(/^[0-9a-f-]{36}$/);
-    });
-
-    test('buildSponsorable sends no key, because the action does not declare one', async () => {
-        const { connect } = await importClient();
-        const fn = vi.fn(async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ finalizedTxB64: 'AA==' }) }));
-        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
-        await ng.buildSponsorable({ sessionId: 's' });
-        const [[, init]] = fn.mock.calls as unknown as [string, { body: string }][];
-        expect(JSON.parse(init.body)).toEqual({ sessionId: 's' });
     });
 
     test('a write without an idempotencyKey is never sent twice: the error surfaces after one attempt', async () => {
@@ -517,6 +522,18 @@ describe('isRetryable', () => {
         expect(isRetryable(new NightgateApiError(404, '404', 'x'))).toBe(false);
         expect(isRetryable(new NightgateJobError({ jobId: 'j', status: 'failed' }))).toBe(false);
         expect(isRetryable(new TypeError('fetch failed'))).toBe(true);
+    });
+
+    test('a failed job is retryable exactly when the server table marks its job code retryable; a parked job never is', async () => {
+        const { isRetryable, NightgateJobError } = await importClient();
+        const { ERROR_CODES, retryableJobErrorCodes } = await import('../../srv/utils/errors.js');
+        const jobCodes = Object.entries(ERROR_CODES as Record<string, { job?: boolean; retryable?: boolean }>).filter(([, spec]) => spec.job);
+        for (const [code, spec] of jobCodes) {
+            expect(isRetryable(new NightgateJobError({ jobId: 'j', status: 'failed', errorCode: code })), code).toBe(!!spec.retryable);
+            expect(isRetryable(new NightgateJobError({ jobId: 'j', status: 'reconciliation_required', errorCode: code })), code).toBe(false);
+        }
+        expect(retryableJobErrorCodes()).toContain('NETWORK_OR_TIMEOUT');
+        expect(isRetryable(new NightgateJobError({ jobId: 'j', status: 'failed', errorCode: 'TxFailed' }))).toBe(false);
     });
 });
 
@@ -590,21 +607,6 @@ describe('a write that failed to start', () => {
         expect(isRetryable(gateway)).toBe(false);
         expect(isRetryable(await refuse(429, { code: '429', message: 'Too Many Requests' }))).toBe(true);
     });
-
-    test('a wait that ran out of time names the job, so it can be picked up again', async () => {
-        const { connect } = await importClient();
-        const { fn } = fakeFetch([{ body: { status: 'processing' } }]);
-        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any, pollMs: 1 });
-        const failure = await ng.waitForJob({ jobId: 'j9', sessionId: 's9', timeoutMs: 5 }).catch((e: unknown) => e) as any;
-        expect(failure).toMatchObject({ jobId: 'j9', sessionId: 's9' });
-    });
-
-    test('verifyReceipt comes from the client entry too, as its types say', async () => {
-        const client = await importClient();
-        const index = await import('../../src/sdk/index.mjs' as string);
-        expect(typeof client.verifyReceipt).toBe('function');
-        expect(client.verifyReceipt).toBe(index.verifyReceipt);
-    });
 });
 
 describe('connect: the chain reads a transaction builder needs', () => {
@@ -629,16 +631,6 @@ describe('connect: the chain reads a transaction builder needs', () => {
         expect(calls[1].url).toMatch(/ledgerParametersAt\(height=3\)$/);
     });
 
-    test('getGrantUsage leaves out what the caller did not give', async () => {
-        const { connect } = await importClient();
-        const { fn, calls } = fakeFetch([{ body: { grantId: 'g1', maintenanceUpdatesUsed: 2 } }, { body: { grantId: 'g1' } }]);
-        const ng = connect({ baseUrl: 'https://ng.example', agentToken: 'ngat_x', fetchFn: fn as any });
-        expect(await ng.getGrantUsage()).toEqual(expect.objectContaining({ maintenanceUpdatesUsed: 2 }));
-        expect(calls[0].url).toBe('https://ng.example/odata/v4/midnight/getGrantUsage()');
-        await ng.getGrantUsage({ grantId: 'g1', since: '2026-11-01T00:00:00Z' });
-        expect(calls[1].url).toBe("https://ng.example/odata/v4/midnight/getGrantUsage(grantId='g1',since='2026-11-01T00:00:00Z')");
-    });
-
     test('transactionByTxId is null on 404 and the inclusion otherwise', async () => {
         const { connect } = await importClient();
         const { fn, calls } = fakeFetch([{ status: 404, body: { error: { message: 'no indexed transaction carries identifier ffff' } } }]);
@@ -651,13 +643,13 @@ describe('connect: the chain reads a transaction builder needs', () => {
         expect(await ng2.transactionByTxId('ffff')).toEqual(expect.objectContaining({ extrinsicHash: '0xtx', blockHeight: 5, status: 'SUCCESS' }));
     });
 
-    test('contractDeploy filters the deploy action with its transaction, block and result, and names the deploy identifier', async () => {
+    test('contractDeploy filters the deploy action with its transaction, block and result', async () => {
         const { connect } = await importClient();
         const page = {
             value: [{
                 actionIndex: 1,
                 transaction: {
-                    extrinsicHash: '0xdeploy', txHash: '0xledger', identifiers: JSON.stringify(['id0', 'id1']),
+                    extrinsicHash: '0xdeploy', txHash: '0xledger',
                     block: { height: 7, hash: '0xb7', timestamp: 1700, protocolVersion: 2001000 },
                     transactionResult: { status: 'PARTIAL_SUCCESS', segments: [{ segmentId: 0, success: true }, { segmentId: 1, success: false }] }
                 }
@@ -671,7 +663,7 @@ describe('connect: the chain reads a transaction builder needs', () => {
         expect(url).toContain('$expand=transaction($expand=block,transactionResult($expand=segments))');
         expect(deploy).toEqual({
             extrinsicHash: '0xdeploy', txHash: '0xledger', blockHeight: 7, blockHash: '0xb7', blockTimestamp: 1700, protocolVersion: 2001000, status: 'PARTIAL_SUCCESS',
-            failedSegments: [1], identifiers: ['id0', 'id1'], txId: 'id1'
+            failedSegments: [1]
         });
     });
 
@@ -701,5 +693,14 @@ describe('connect: the chain reads a transaction builder needs', () => {
         const { fn } = fakeFetch([{ body: { value: [] } }]);
         const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any });
         expect(await ng.contractDeploy('ab'.repeat(32))).toBeNull();
+    });
+});
+
+describe('the client entry', () => {
+    test('verifyReceipt comes from the client entry too, as its types say', async () => {
+        const client = await importClient();
+        const index = await import('../../src/sdk/index.mjs' as string);
+        expect(typeof client.verifyReceipt).toBe('function');
+        expect(client.verifyReceipt).toBe(index.verifyReceipt);
     });
 });

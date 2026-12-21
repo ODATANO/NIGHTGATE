@@ -1,75 +1,19 @@
-// Runs the [attest, anchorContentRoot, bindPassport] batch as bind and rebind on a populated vault, where gas grows with state.
-// Run: npm run anchor-batch:e2e against `npm run dev`; the server log shows each call's stage and the node's reject code.
+// Runs the [attest, anchorContentRoot, bindDocument] batch as bind and rebind on a populated vault, where gas grows with state.
+// Run: npm run anchor-batch:e2e against `npm run serve:sync`; the server log shows each call's stage and the node's reject code.
 // Env: NIGHTGATE_URL, LACE_VIEWING_KEY, LACE_MNEMONIC, REPRO_VAULT, REPRO_PREFILL (default 0), REPRO_VARIANT.
 
 import { randomBytes } from 'node:crypto';
-import bip39 from 'bip39';
-import { Agent, setGlobalDispatcher } from 'undici';
+import { fail, step, pretty, post, pollJob, waitForServer, walletCredentials } from './lib/e2e-client.mjs';
 
-setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0, connectTimeout: 30_000 }));
-
-const URL_BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const ENDPOINT = `${URL_BASE}/odata/v4/midnight`;
-const VK = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 const PREFILL = parseInt(process.env.REPRO_PREFILL || '0', 10);
-const PREWARM_TIMEOUT_MS = parseInt(process.env.E2E_PREWARM_TIMEOUT_MIN || '240', 10) * 60_000;
-const JOB_POLL_MS = parseInt(process.env.E2E_JOB_POLL_INTERVAL_MS || '5000', 10);
 
-function fail(msg) { console.error(`\nFAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
-function pretty(o) { return JSON.stringify(o, null, 2); }
 const hex32 = () => randomBytes(32).toString('hex');
 
-if (!VK || !/^[0-9a-fA-F]{64}$/.test(VK)) fail('LACE_VIEWING_KEY (64 hex) is required');
-if (!MNEMONIC || !bip39.validateMnemonic(MNEMONIC)) fail('LACE_MNEMONIC (valid BIP39 phrase) is required');
-
-async function post(path, body, timeoutMs = 60 * 60 * 1000) {
-    const r = await fetch(`${ENDPOINT}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
-    });
-    const text = await r.text();
-    let parsed;
-    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-/** Reads a job. Its ids go into the URL, because getJobStatus is a function. */
-async function jobStatus(jobId, sessionId, headers = {}) {
-    const r = await fetch(`${ENDPOINT}/getJobStatus(jobId='${jobId}',sessionId='${sessionId}')`, { headers, signal: AbortSignal.timeout(60_000) });
-    const text = await r.text();
-    let parsed; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
-
-async function pollJobTerminal(sessionId, jobId, label, { timeoutMs = PREWARM_TIMEOUT_MS, intervalMs = JOB_POLL_MS } = {}) {
-    const deadline = Date.now() + timeoutMs;
-    let lastStatus = null;
-    while (Date.now() < deadline) {
-        const r = await jobStatus(jobId, sessionId);
-        if (r.status !== 200) fail(`getJobStatus(${jobId}) → HTTP ${r.status}: ${pretty(r.body)}`);
-        const { status, chainStatus, result, errorCode, errorMessage } = r.body;
-        if (status !== lastStatus) {
-            process.stdout.write(`\n     [${label}] ${jobId.slice(0, 8)} status=${status}`);
-            lastStatus = status;
-        } else {
-            process.stdout.write('.');
-        }
-        if (status === 'succeeded' || status === 'failed') {
-            process.stdout.write('\n');
-            return {
-                ok: status === 'succeeded' && chainStatus !== 'failure',
-                status, chainStatus,
-                result: result ?? {},
-                errorCode, errorMessage
-            };
-        }
-        await new Promise(res => setTimeout(res, intervalMs));
-    }
-    fail(`[${label}] job ${jobId} did not finish within ${timeoutMs / 1000}s`);
+/** How a job ended. A job whose transaction failed on chain counts as not ok. */
+async function pollJobTerminal(sessionId, jobId, label) {
+    const res = await pollJob(sessionId, jobId, label, { expect: 'any' });
+    return { ...res, ok: res.ok && res.chainStatus !== 'failure' };
 }
 
 async function submitBatch(sessionId, vault, label, calls) {
@@ -103,7 +47,7 @@ async function submitSingle(sessionId, vault, label, circuit, args) {
     return res;
 }
 
-// Default order puts the costly rebind of bindPassport last, so no call behind it can be starved.
+// Default order puts the costly rebind of bindDocument last, so no call behind it can be starved.
 // REPRO_VARIANT=bind-middle moves it to the middle, which fails earlier.
 const BIND_MIDDLE = process.env.REPRO_VARIANT === 'bind-middle';
 const freshBindCalls = (pid) => {
@@ -117,16 +61,7 @@ const freshBindCalls = (pid) => {
 };
 
 (async () => {
-    step('Waiting for NIGHTGATE to be reachable');
-    const deadline = Date.now() + 30_000;
-    for (;;) {
-        try {
-            const r = await fetch(`${URL_BASE}/odata/v4/midnight-indexer/getHealth()`);
-            if (r.ok) { console.log('OK   server up'); break; }
-        } catch { /* retry */ }
-        if (Date.now() > deadline) fail(`Server at ${URL_BASE} did not respond within 30s`);
-        await new Promise(res => setTimeout(res, 1000));
-    }
+    await waitForServer();
 
     step('1. connect + prewarm');
     let r = await post('/connectWallet', { viewingKey: VK });
@@ -160,7 +95,7 @@ const freshBindCalls = (pid) => {
     }
 
     const pid = hex32();
-    step('4. batch A: fresh bind (attest+anchorContentRoot+bindPassport, new pid)');
+    step('4. batch A: fresh bind (attest+anchorContentRoot+bindDocument, new pid)');
     const a = await submitBatch(sessionId, vault, 'batch A (fresh bind)', freshBindCalls(pid));
     if (!a.ok) fail('fresh bind failed; vault or wallet unhealthy, aborting');
 

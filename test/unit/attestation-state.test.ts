@@ -1,13 +1,5 @@
-/**
- * Tests for srv/submission/attestation-state.ts (crawler-free attestation reader).
- *
- * Exercises readAttestationState against a FAKE `ledger()`-shaped object and a
- * fake queryContractState: no SDK, no chain. The maps here mirror the real
- * compiled artifact's `attestations` (record key -> record struct),
- * `content_anchors` (record key -> { root, schema }) and `document_bindings`
- * (document id -> record key); member/lookup only. Record keys are the real
- * `recordKey(attesterId, payloadHash)` recompute.
- */
+/** readAttestationState against a fake `ledger()` object and a fake queryContractState, with no SDK and no chain.
+ *  The maps match the compiled vault, and record keys come from the real `recordKey`. */
 import { readAttestationState } from '../../srv/submission/attestation-state';
 import { computeRecordKey } from '../../srv/submission/predicate-state';
 
@@ -86,7 +78,7 @@ describe('readAttestationState', () => {
         const r = await readFor(led, { attester: OWNER, payload: PAYLOAD });
         expect(r).toEqual({
             attested: true, contentRootOk: false, schemaOk: false, bindingRegistered: false, attesterId: hx(b(OWNER)),
-            payloadHash: hx(b(PAYLOAD)), recordKey: RK, documentId: '', contentRoot: '', schemaId: ''
+            payloadHash: hx(b(PAYLOAD)), recordKey: RK, documentId: null, contentRoot: null, schemaId: null
         });
     });
 
@@ -104,7 +96,7 @@ describe('readAttestationState', () => {
     test('another attester has no record of the same payload → attested false', async () => {
         const led = makeLedger({ records: { [RK]: { owner: OWNER, payload: PAYLOAD } } });
         const r = await readFor(led, { attester: 0x22, payload: PAYLOAD });
-        expect(r).toMatchObject({ attested: false, attesterId: '', payloadHash: '', documentId: '', contentRoot: '', schemaId: '' });
+        expect(r).toMatchObject({ attested: false, attesterId: null, payloadHash: null, documentId: null, contentRoot: null, schemaId: null });
         expect(r!.recordKey).toBe(await computeRecordKey(hx(b(0x22)), hx(b(PAYLOAD))));
     });
 
@@ -123,7 +115,7 @@ describe('readAttestationState', () => {
     test('contentRoot supplied but none anchored → contentRootOk false', async () => {
         const led = makeLedger({ records: { [RK]: { owner: OWNER, payload: PAYLOAD } } });
         const r = await readFor(led, { attester: OWNER, payload: PAYLOAD }, 0xdd);
-        expect(r).toMatchObject({ attested: true, contentRootOk: false, contentRoot: '' });
+        expect(r).toMatchObject({ attested: true, contentRootOk: false, contentRoot: null });
     });
 
     test('the document binding is reported', async () => {
@@ -151,13 +143,13 @@ describe('readAttestationState', () => {
     test('a document id next to an attester id must resolve to a record of that attester', async () => {
         const led = makeLedger({ records: { [RK]: { owner: OWNER, payload: PAYLOAD, document: 0x77 } }, bindings: { 0x77: RK } });
         expect(await readFor(led, { document: 0x77, attester: OWNER })).toMatchObject({ attested: true, attesterId: hx(b(OWNER)) });
-        expect(await readFor(led, { document: 0x77, attester: 0x01 })).toMatchObject({ attested: false, attesterId: '', recordKey: RK });
+        expect(await readFor(led, { document: 0x77, attester: 0x01 })).toMatchObject({ attested: false, attesterId: null, recordKey: RK });
         expect(await readFor(led, { document: 0x77, attester: 0x01, payload: PAYLOAD })).toMatchObject({ attested: false });
     });
 
     test('an unbound document id → attested false, no record key', async () => {
         const led = makeLedger({ records: { [RK]: { owner: OWNER, payload: PAYLOAD } } });
-        expect(await readFor(led, { document: 0x78 })).toMatchObject({ attested: false, recordKey: '' });
+        expect(await readFor(led, { document: 0x78 })).toMatchObject({ attested: false, recordKey: null });
     });
 
     test('without a record selector the reader throws', async () => {

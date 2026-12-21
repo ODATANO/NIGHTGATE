@@ -1,33 +1,26 @@
 // Checks a caller-built sponsored deploy under an allowDeploy grant, a follow-up call, and refusal of a second deploy.
 // Run: node --env-file=.env scripts/run-sponsored-deploy-e2e.mjs against `npm run serve`
-// SPDX-License-Identifier: Apache-2.0
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import bip39 from 'bip39';
-import { Agent, setGlobalDispatcher } from 'undici';
 import { createTxBuilder } from '../src/txbuilder/index.mjs';
 import { connect } from '../src/sdk/client.mjs';
+import { URL_BASE as BASE, fail, step, pretty, post, loginOptions, walletCredentials } from './lib/e2e-client.mjs';
 
 const require = createRequire(import.meta.url);
-setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0, connectTimeout: 30_000 }));
 
-const BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const VK = process.env.LACE_VIEWING_KEY;
-const MN = (process.env.LACE_MNEMONIC || '').trim();
+// The wallet of this lane pays as the sponsor.
+const { viewingKey: VK, mnemonic: MN } = walletCredentials();
 const IHTTP = process.env.NIGHTGATE_INDEXER_HTTP_URL;
 const NODE = process.env.NIGHTGATE_NODE_URL;
 const ARTIFACT = process.env.DEPLOY_E2E_ARTIFACT || 'counter';
 const EXTRA_CONTRACTS = (process.env.NIGHTGATE_GRANT_CONTRACTS || '').split(',').map(s => s.trim()).filter(Boolean);
 
-function fail(m) { console.error(`\nFAIL ${m}`); process.exit(1); }
-function step(n) { console.log(`\n--- ${n} ---`); }
-if (!VK || !MN || !bip39.validateMnemonic(MN)) fail('LACE_VIEWING_KEY + LACE_MNEMONIC are required (the SPONSOR wallet)');
 if (!IHTTP || !NODE) fail('NIGHTGATE_INDEXER_HTTP_URL + NIGHTGATE_NODE_URL are required');
 const { deriveIndexerWsUrl } = require('../srv/utils/nightgate-config.js');
 const IWS = process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(IHTTP);
-const auth = { username: process.env.NIGHTGATE_HTTP_USER, password: process.env.NIGHTGATE_HTTP_PASSWORD };
+const auth = loginOptions();
 const artifactModule = `@odatano/contract-${ARTIFACT}`;
 const { Contract } = await import(artifactModule);
 
@@ -40,17 +33,7 @@ if (conn.jobId) { console.log('     syncing sponsor...'); await operator.waitFor
 console.log(`OK   sponsor ready (${sponsor})`);
 
 step('1. Grant with the DEPLOY right (maxDeploys 1) for the sponsor session');
-async function post(path, body) {
-    const r = await fetch(`${BASE}/odata/v4/midnight${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Basic ' + Buffer.from(`${auth.username}:${auth.password ?? ''}`).toString('base64') },
-        body: JSON.stringify(body), signal: AbortSignal.timeout(10 * 60 * 1000)
-    });
-    const t = await r.text(); let j; try { j = t ? JSON.parse(t) : null; } catch { j = t; }
-    if (r.status >= 400) fail(`${path} -> HTTP ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
-    return j;
-}
-const grant = await post('/createAgentGrant', {
+const granted = await post('/createAgentGrant', {
     sessionId: sponsor,
     allowedActions: ['sponsorUnbound', 'sponsorFinalized'],
     sponsorSessionId: sponsor,
@@ -58,8 +41,10 @@ const grant = await post('/createAgentGrant', {
     allowDeploy: true,
     maxDeploys: 1,
     label: 'e2e-sponsored-deploy'
-});
-if (!grant?.token) fail(`createAgentGrant: ${JSON.stringify(grant)}`);
+}, { timeoutMs: 10 * 60 * 1000 });
+if (granted.status >= 400) fail(`createAgentGrant -> HTTP ${granted.status}: ${pretty(granted.body)}`);
+const grant = granted.body;
+if (!grant?.token) fail(`createAgentGrant: ${pretty(grant)}`);
 console.log(`OK   grant ${grant.grantId} allowDeploy=${grant.allowDeploy} maxDeploys=${grant.maxDeploys}`);
 const agent = connect({ baseUrl: BASE, timeoutMs: 60 * 60 * 1000, agentToken: grant.token, ...auth });
 

@@ -28,7 +28,8 @@ if (!parentPort) {
     throw new Error('dust-verify-worker must be loaded as a worker_threads worker (no parentPort)');
 }
 
-const dispatch = createDispatcher(handlers, log);
+// The client counts a check's budget from its start, so the checks run one at a time.
+const dispatch = createDispatcher(handlers, log, { oneAtATime: true });
 parentPort.on('message', (msg: unknown) => { void dispatch(msg); });
 
 parentPort.postMessage({ kind: 'ready' });

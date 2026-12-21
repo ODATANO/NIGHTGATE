@@ -22,13 +22,14 @@ export async function checkBatchGas(
     networkId: string, contractAddress: string, circuits: string[], report?: (event: BatchReport) => void
 ): Promise<void> {
     let error: string | undefined;
+    const skipped = (detail: string): void => report?.({ step: 'gas-check', outcome: 'skipped', detail });
     try {
         const L = await import('@midnightntwrk/ledger-v9');
         const snapshot = await publicDataProvider?.queryZSwapAndContractState?.(contractAddress);
-        if (!snapshot) return;
+        if (!snapshot) return skipped('the contract has no state to check against');
         const { zswapChainState, contractState, ledgerParameters } = snapshot;
         // A state written by an older ledger cannot be applied with this one.
-        if (zswapChainState.era !== 'v9' || contractState.era !== 'v9' || ledgerParameters.era !== 'v9') return;
+        if (zswapChainState.era !== 'v9' || contractState.era !== 'v9' || ledgerParameters.era !== 'v9') return skipped('the contract state is of an older ledger');
         // The provider hands over serialized states, which this ledger module decodes.
         const ledger = new L.LedgerState(networkId, L.ZswapChainState.deserialize(zswapChainState.serialize()))
             .updateIndex(contractAddress, L.ContractState.deserialize(contractState.serialize()).data, new Map());
@@ -48,8 +49,7 @@ export async function checkBatchGas(
         const [, result] = ledger.apply(verified, new L.TransactionContext(ledger, block));
         if (result.type !== 'success') error = String(result.error ?? result.type);
     } catch (e) {
-        report?.({ step: 'gas-check', outcome: 'skipped', detail: errorMessage(e) });
-        return;
+        return skipped(errorMessage(e));
     }
     if (!error) return;
     if (!GAS_FAILURE.test(error)) {

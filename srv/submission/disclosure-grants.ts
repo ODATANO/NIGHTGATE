@@ -1,14 +1,10 @@
 // Reads the vault contract's on-chain disclosure grants.
 // Decoding the state runs in wasm, so this module does not import `@sap/cds` and runs in the decode worker.
-import { hexToBytes } from '../utils/hex';
+import { bytesToHex, hexToBytes } from '../utils/hex';
 import { importArtifact } from './artifact-import';
 import { buildPublicDataProvider, queryLedger9ContractState, queryLedger9ContractStateAtTip, type IndexerEndpoints } from '../midnight/public-data-provider';
 import { computeRecordKey, refusedByRuntime, type ContractArtifact } from './predicate-state';
 import type { ContractProvidersConfig } from '../midnight/providers';
-
-function hex(b: Uint8Array): string {
-    return Buffer.from(b).toString('hex');
-}
 
 /** The grants on one record, grantee to level. */
 interface GrantMap extends Iterable<[Uint8Array, bigint]> {
@@ -39,9 +35,9 @@ export function enumerateGrants(led: DisclosureLedger): DisclosureGrantRecord[] 
         if (!led.disclosures.member(recordKey)) continue;
         for (const [granteeBytes, levelBig] of led.disclosures.lookup(recordKey)) {
             rows.push({
-                attesterId: hex(record.owner),
-                payloadHash: hex(record.payload_hash),
-                grantee: hex(granteeBytes),
+                attesterId: bytesToHex(record.owner),
+                payloadHash: bytesToHex(record.payload_hash),
+                grantee: bytesToHex(granteeBytes),
                 level: Number(levelBig)
             });
         }

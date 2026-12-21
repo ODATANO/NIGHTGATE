@@ -3,9 +3,7 @@
 // `getReadiness()` answers 503 in that case. Any status but 2xx, including 401 and 404, counts as unhealthy.
 
 const PORT = process.env.PORT || '4004';
-// 127.0.0.1, not localhost: where that name resolves to ::1 first and the
-// server listens on IPv4, the probe stalls until its own timeout and reports
-// a healthy container as sick.
+// 127.0.0.1, not localhost: a name that resolves to ::1 first stalls the probe against a server on IPv4.
 const URL = `http://127.0.0.1:${PORT}/odata/v4/midnight-indexer/getReadiness()`;
 
 async function main() {

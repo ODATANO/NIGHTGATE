@@ -1,10 +1,10 @@
-const HEX_REGEX = /^[0-9a-fA-F]+$/;
+import { HEX_ANY_CASE_RE } from './hex-patterns';
 
 export function validateViewingKey(viewingKey: string | undefined | null): string | undefined {
   if (!viewingKey || typeof viewingKey !== 'string') {
     return 'viewingKey is required';
   }
-  if (!HEX_REGEX.test(viewingKey)) {
+  if (!HEX_ANY_CASE_RE.test(viewingKey)) {
     return 'viewingKey must be hex-encoded';
   }
   if (viewingKey.length !== 64) {

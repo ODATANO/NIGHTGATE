@@ -1,13 +1,12 @@
 // Shrinks the saved dust state. Its tree holds entries for other wallets' NIGHT UTXOs, which the ledger never shrinks.
 // Only our own entries are needed to spend. Collapsed parts keep their hash, so the tree roots stay the same.
-// SPDX-License-Identifier: Apache-2.0
 
 import { errorMessage } from '../../utils/errors';
+import { bareHex } from '../../utils/hex-patterns';
 import type * as LedgerV9 from '@midnightntwrk/ledger-v9';
-import type { DustLocalState } from '@midnightntwrk/ledger-v9';
 import type { DustWalletState } from '@midnightntwrk/wallet-sdk-dust-wallet';
 
-export interface OwnGeneration {
+interface OwnGeneration {
     firstFree: bigint;
     /** The wallet's own NIGHT UTXOs (hex) and their position in the tree. */
     nightIndices: Map<string, bigint>;
@@ -40,11 +39,11 @@ export function foreignRanges(keep: Iterable<bigint>, firstFree: bigint): Array<
 }
 
 /** Collapses every entry of other wallets. Throws when one of our dust UTXOs has no entry, because collapsing it would crash the ledger wasm later. */
-export function collapseForeignGeneration(state: DustLocalState): { state: DustLocalState; ranges: number; ownLeaves: number } {
+export function collapseForeignGeneration(state: LedgerV9.DustLocalState): { state: LedgerV9.DustLocalState; ranges: number; ownLeaves: number } {
     const own = parseOwnGeneration(state.toString(true));
     if (!own) throw new Error('dust state string form has no generating_tree_first_free / night_indices');
     for (const utxo of state.utxos) {
-        const night = String(utxo.backingNight).replace(/^0x/, '').toLowerCase();
+        const night = bareHex(utxo.backingNight);
         if (!own.nightIndices.has(night)) throw new Error(`own dust UTXO backing night ${night.slice(0, 16)} missing from night_indices`);
     }
     const ranges = foreignRanges(own.nightIndices.values(), own.firstFree);
@@ -63,8 +62,8 @@ export interface CollapsedDustExpectation {
     syncTimeMs: number;
 }
 
-export interface CollapsedDust {
-    /** The SDK snapshot as saved today, with the full dust state. */
+interface CollapsedDust {
+    /** The SDK snapshot as saved without the collapse, with the full dust state. */
     fullBlob: string;
     fullBytes: number;
     /** The collapsed ledger state. */
@@ -75,7 +74,7 @@ export interface CollapsedDust {
 }
 
 /** Collapses an SDK dust wallet state, whose ledger state is `full`, and records what a restore must reproduce. On a throw the caller saves `walletState.serialize()`. */
-export function collapseDustState(walletState: Pick<DustWalletState, 'serialize'>, full: DustLocalState): CollapsedDust {
+export function collapseDustState(walletState: Pick<DustWalletState, 'serialize'>, full: LedgerV9.DustLocalState): CollapsedDust {
     const fullBlob = walletState.serialize();
     const snapshot = parseSnapshot(fullBlob);
     const fullBytes = typeof snapshot.state === 'string' ? snapshot.state.length / 2 : 0;

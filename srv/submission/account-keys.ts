@@ -7,11 +7,10 @@ import cds from '@sap/cds';
 import { encrypt, decrypt, inspectCiphertext, KeyRing, UnknownEncryptionKeyError } from '../utils/crypto';
 import { accountDekBinding, accountDekViewingKeySealBinding } from '../utils/envelope-bindings';
 import type { DbRunner } from '../utils/db-types';
-import type { AccountKey } from '#cds-models/midnight';
+import { AccountKeys, type AccountKey } from '#cds-models/midnight';
 import { NightgateError } from '../utils/errors';
 
 const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
-const ENTITY = 'midnight.AccountKeys';
 
 /** Marks rows encrypted with a password derived from the DEK. */
 export const DEK_SCHEME = 'dek1';
@@ -22,8 +21,6 @@ const VK_SEAL_INFO = 'nightgate/account-dek/vk-seal/v1';
 const VK_SEAL_SALT = 'nightgate-account-dek';
 const PRIVATE_STATE_DEK_INFO = 'nightgate/private-state/dek/v1';
 const SYNC_STATE_DEK_INFO = 'nightgate/sync-state/dek/v1';
-
-type Runner = DbRunner;
 
 export class AccountDekUnavailableError extends NightgateError {
     constructor(accountId: string, reason: string) {
@@ -144,7 +141,7 @@ function passwordHash(storagePassword: string): string {
 }
 
 export interface ResolveAccountDekArgs {
-    db: Runner;
+    db: DbRunner;
     ring: KeyRing;
     accountId: string;
     /** Storage password derived from the viewing key. Needed to open the second copy and to create a DEK. */
@@ -160,31 +157,32 @@ export interface ResolveAccountDekArgs {
  */
 export async function resolveAccountDek(args: ResolveAccountDekArgs): Promise<Buffer | null> {
     const { accountId, storagePassword } = args;
-    const cached = cache.get(accountId);
-    if (cached && cached.keyId === args.ring.activeId) {
-        // A given storage password must match, even when the key is cached.
-        if (storagePassword && cached.passwordHash && cached.passwordHash !== passwordHash(storagePassword)) {
-            throw new AccountDekUnavailableError(accountId, 'the viewing key does not match the account key');
+    for (;;) {
+        const cached = cache.get(accountId);
+        // A cached key that was opened without a password cannot vouch for one, so that caller looks it up.
+        if (cached && cached.keyId === args.ring.activeId && (!storagePassword || cached.passwordHash)) {
+            if (storagePassword && cached.passwordHash !== passwordHash(storagePassword)) {
+                throw new AccountDekUnavailableError(accountId, 'the viewing key does not match the account key');
+            }
+            return Buffer.from(cached.dek);   // a copy, since the cache wipes its own buffer on eviction
         }
-        return Buffer.from(cached.dek);   // a copy, since the cache wipes its own buffer on eviction
+        // Parallel first saves of one wallet must get the same key, so one lookup runs at a time.
+        // After it, each caller reads the cache with its own arguments, or looks up itself.
+        const pending = inflight.get(accountId);
+        if (!pending) break;
+        await pending.promise.catch(() => undefined);
     }
-    // Parallel first saves of one wallet must get the same key. Each gets its own
-    // buffer, because callers wipe their copy after use.
-    let pending = inflight.get(accountId);
-    if (!pending) {
-        const token = Symbol(accountId);
-        const promise = resolveUncached(args, token).finally(() => { if (inflight.get(accountId)?.token === token) inflight.delete(accountId); });
-        pending = { promise, token };
-        inflight.set(accountId, pending);
-    }
-    return pending.promise.then(dek => (dek ? Buffer.from(dek) : dek));
+    const token = Symbol(accountId);
+    const promise = resolveUncached(args, token).finally(() => { if (inflight.get(accountId)?.token === token) inflight.delete(accountId); });
+    inflight.set(accountId, { promise, token });
+    return promise;
 }
 
 async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Promise<Buffer | null> {
     const { db, ring, accountId, storagePassword } = args;
     const create = args.create !== false;
 
-    const row: AccountKey | null = await db.run(SELECT.one.from(ENTITY).where({ accountId }));
+    const row = await db.run(SELECT.one.from(AccountKeys).where({ accountId }));
     if (row?.wrappedDek) {
         let dek: Buffer | undefined;
         let ringError: unknown;
@@ -218,7 +216,7 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
             throw new AccountDekUnavailableError(accountId, 'the viewing key does not match the account key');
         }
         const { keyId } = inspectCiphertext(row.wrappedDek);
-        const set: Record<string, unknown> = {};
+        const set: Partial<AccountKey> = {};
         if (keyId !== ring.activeId || ringError) {
             set.wrappedDek = wrapDek(dek, ring, accountId);
         }
@@ -233,11 +231,16 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
                     ring, accountDekViewingKeySealBinding(accountId));
             }
         }
-        if (Object.keys(set).length && !args.readOnly) {
-            set.rotatedAt = new Date().toISOString();
-            await db.run(UPDATE.entity(ENTITY).set(set).where({ accountId }));
-        }
         const copy = Buffer.from(dek);
+        if (Object.keys(set).length && args.readOnly) {
+            // The stored copies still need their update, so the key is not cached as current.
+            dek.fill(0);
+            return copy;
+        }
+        if (Object.keys(set).length) {
+            set.rotatedAt = new Date().toISOString();
+            await db.run(UPDATE.entity(AccountKeys).set(set).where({ accountId }));
+        }
         storeDek(accountId, { dek, keyId: ring.activeId, passwordHash: storagePassword ? passwordHash(storagePassword) : null }, token);
         return copy;
     }
@@ -246,7 +249,7 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
     const dek = crypto.randomBytes(DEK_LENGTH);
     const now = new Date().toISOString();
     try {
-        await db.run(INSERT.into(ENTITY).entries({
+        await db.run(INSERT.into(AccountKeys).entries({
             accountId,
             wrappedDek: wrapDek(dek, ring, accountId),
             wrappedDekByViewingKey: sealDekByViewingKey(dek, storagePassword, ring, accountId),
@@ -256,7 +259,7 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
     } catch (err) {
         // Another request created the key first. Read that one.
         dek.fill(0);
-        const again: Pick<AccountKey, 'wrappedDek'> | null = await db.run(SELECT.one.from(ENTITY).where({ accountId }));
+        const again = await db.run(SELECT.one.from(AccountKeys).columns('wrappedDek').where({ accountId }));
         if (!again?.wrappedDek) throw err;
         return resolveUncached(args, token);
     }
@@ -266,7 +269,7 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
 }
 
 /** Removes an account's stored DEK. Call it only when no row of the account is left, or those rows are lost. */
-export async function dropAccountDek(db: Runner, accountId: string): Promise<void> {
-    await db.run(DELETE.from(ENTITY).where({ accountId }));
+export async function dropAccountDek(db: DbRunner, accountId: string): Promise<void> {
+    await db.run(DELETE.from(AccountKeys).where({ accountId }));
     evictAccountDek(accountId);
 }

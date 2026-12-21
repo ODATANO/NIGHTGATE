@@ -1,19 +1,18 @@
 // The checks a service runs before a request. Write actions wait with a retryable 503 until NIGHTGATE has started,
 // because accepting them earlier would leave half-written state. Reads are counted and bounded in time.
-import cds from '@sap/cds';
+import cds, { type Request } from '@sap/cds';
 import { isBackgroundFenced } from './instance-lease';
 import { readRuntimeState, type RuntimeState } from './runtime-state';
 import { checkRateClass, rejectRateLimited } from './rate-classes';
 import { principalRateKey } from './rate-limiter';
 import { configMs, configNumber } from './config';
-import type { Request } from '@sap/cds';
+import { modelDefinitions } from './model-parts';
 
 /** Actions that only compute or use the database. They need no wallet worker, node or proof server. */
 export const RUNTIME_FREE_ACTIONS: ReadonlySet<string> = new Set([
     'prepareDocumentProof',
     'prepareMembershipSet',
     'deriveWalletInfo',
-    'getJobStatus',
     'registerGranteeIdentity',
     'createAgentGrant',
     'createAgentGrants',
@@ -25,9 +24,9 @@ export const RUNTIME_FREE_ACTIONS: ReadonlySet<string> = new Set([
 
 const MUTATING_EVENTS: ReadonlySet<string> = new Set(['CREATE', 'UPDATE', 'DELETE', 'UPSERT']);
 
-export const RUNTIME_RETRY_AFTER_SECONDS = 15;
+const RUNTIME_RETRY_AFTER_SECONDS = 15;
 
-export const RUNTIME_UNAVAILABLE_CODE = 'RUNTIME_UNAVAILABLE';
+const RUNTIME_UNAVAILABLE_CODE = 'RUNTIME_UNAVAILABLE';
 
 /** Why write actions are refused, or null when they are allowed.
  *  With SKIP_AUTO_INIT the caller starts things itself, so "not started" is not an error. */
@@ -39,18 +38,18 @@ export function runtimeUnavailableReason(state: RuntimeState = readRuntimeState(
     if (state.initialized && state.mode !== 'offline') return null;
     if (state.mode === 'offline') {
         // The startup error goes to the log and the admin status, never into the response.
-        return 'Nightgate runtime is offline after a failed startup; write actions are refused until it restarts';
+        return 'NIGHTGATE runtime is offline after a failed startup; write actions are refused until it restarts';
     }
     if (process.env.SKIP_AUTO_INIT === 'true') return null;
-    return 'Nightgate runtime has not completed startup in this process; retry shortly';
+    return 'NIGHTGATE runtime has not completed startup in this process; retry shortly';
 }
 
 /** True for entity writes and for actions not listed in RUNTIME_FREE_ACTIONS. Reads and functions are never blocked. */
-export function isRuntimeWriteEvent(srv: cds.ApplicationService, event: string): boolean {
+export function isRuntimeWriteEvent(srv: Pick<cds.Service, 'name' | 'model'>, event: string): boolean {
     if (MUTATING_EVENTS.has(event)) return true;
     if (RUNTIME_FREE_ACTIONS.has(event)) return false;
-    const definitions: Record<string, { kind?: string } | undefined> = srv.model?.definitions ?? cds.model?.definitions ?? {};
-    return definitions[`${srv.name}.${event}`]?.kind === 'action';
+    const model = srv.model ?? cds.model;
+    return model ? modelDefinitions(model)[`${srv.name}.${event}`]?.kind === 'action' : false;
 }
 
 /** Registers the check. `$sanitize: false` keeps the 503 message, which CAP would otherwise hide in production. */
@@ -66,11 +65,21 @@ export function attachRuntimeGate(srv: cds.ApplicationService): void {
     });
 }
 
+/** The request contexts whose transaction runs under the time limit of a read. */
+const timeLimitedReads = new WeakSet<object>();
+
 /** On PostgreSQL the database stops a statement of the running read after the time limit. The setting ends with its transaction. */
 async function boundReadTime(): Promise<void> {
     const ms = Math.floor(configMs('NIGHTGATE_QUERY_TIMEOUT_MS'));
     if (ms <= 0 || !/postgres/i.test(String(cds.env.requires?.db?.kind ?? ''))) return;
     await cds.db.run(`SET LOCAL statement_timeout = ${ms}`);
+    const context = cds.context;
+    if (context) timeLimitedReads.add(context);
+}
+
+/** True when a statement of this request can be stopped by the time limit of a read. `context` is what an error handler gets. */
+export function hasReadTimeLimit(context: unknown): boolean {
+    return typeof context === 'object' && context !== null && timeLimitedReads.has(context);
 }
 
 const runningReads = new Map<string, number>();
@@ -81,7 +90,7 @@ function holdReadSlot(req: Request): boolean {
     const limit = configNumber('NIGHTGATE_QUERY_CONCURRENCY');
     const running = runningReads.get(key) ?? 0;
     if (running >= limit) {
-        rejectRateLimited(req, { name: 'query', limit, windowSeconds: 1, retryAfterMs: 1000, detail: `query: ${limit} reads at the same time` });
+        rejectRateLimited(req, { name: 'query-concurrency', limit, retryAfterMs: 1000, detail: `query-concurrency: ${limit} reads at the same time` });
         return false;
     }
     runningReads.set(key, running + 1);

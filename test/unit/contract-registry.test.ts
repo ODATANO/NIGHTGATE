@@ -1,13 +1,9 @@
-/**
- * Tests for srv/submission/contract-registry.
- *
- * Verifies registration/resolution semantics and config-loading behavior.
- * Module-level state is reset between tests via clearRegistry().
- */
+/** srv/submission/contract-registry: registration, resolution and loading from config. Each test starts with an empty registry. */
 
 import { resolveContractPackage } from '@odatano/contract-kit/node';
 import path from 'path';
 import fs from 'fs';
+import cds from '@sap/cds';
 import os from 'os';
 import {
     registerContract,
@@ -61,12 +57,9 @@ describe('contract registry', () => {
 
     test('resolveContract throws ContractNotRegisteredError with available list', async () => {
         registerContract('a', { artifactPath: '/x.js', privateStateId: 'p', zkConfigPath: '/z' });
-        await expect(resolveContract('missing')).rejects.toBeInstanceOf(ContractNotRegisteredError);
-        try { await resolveContract('missing'); } catch (e) {
-            const err = e as ContractNotRegisteredError;
-            expect(err.available).toEqual(['a']);
-            expect(err.message).toMatch(/Available: a/);
-        }
+        const err = await resolveContract('missing').then(() => null, (e: unknown) => e);
+        expect(err).toBeInstanceOf(ContractNotRegisteredError);
+        expect(err).toMatchObject({ available: ['a'], message: expect.stringMatching(/Available: a/) });
     });
 
     test('resolveContract error message differs when registry is empty', async () => {
@@ -98,10 +91,12 @@ describe('artifact generation digest', () => {
         }
     });
 
-    test('digest is deterministic and covers the artifact + verifier keys', () => {
+    test('the digest is 64 hex characters and the same when computed again from the files', () => {
         registerContract('gen', VAULT);
         const d1 = getArtifactGenerationDigest('gen');
         expect(d1).toMatch(HEX64_RE);
+        // A new registration drops the cached digest, so this one is computed again.
+        registerContract('gen', VAULT);
         expect(getArtifactGenerationDigest('gen')).toBe(d1);
     });
 
@@ -113,14 +108,17 @@ describe('artifact generation digest', () => {
     });
 
     test('assertArtifactGeneration passes on match, fails closed otherwise', () => {
+        const thrown = (fn: () => void): unknown => { try { fn(); } catch (e) { return e; } return undefined; };
         registerContract('gen', VAULT);
         const digest = getArtifactGenerationDigest('gen');
         expect(() => assertArtifactGeneration('gen', digest, 'Persisted command')).not.toThrow();
-        expect(() => assertArtifactGeneration('gen', undefined, 'Persisted command'))
-            .toThrow(/no artifact-generation digest.*re-issue/s);
+        expect(thrown(() => assertArtifactGeneration('gen', undefined, 'Persisted command'))).toMatchObject({
+            code: 'ARTIFACT_GENERATION_MISMATCH', status: 409, message: expect.stringMatching(/no artifact-generation digest.*re-issue/s)
+        });
         registerContract('gen', OTHER);
-        expect(() => assertArtifactGeneration('gen', digest, 'Persisted command'))
-            .toThrow(/different generation/);
+        expect(thrown(() => assertArtifactGeneration('gen', digest, 'Persisted command'))).toMatchObject({
+            code: 'ARTIFACT_GENERATION_MISMATCH', status: 409, message: expect.stringMatching(/different generation/)
+        });
     });
 
     test('unknown alias throws ContractNotRegisteredError', () => {
@@ -168,22 +166,21 @@ describe('artifact generation digest', () => {
         // ...and the returned snapshot is readonly by construction.
         const snapshot = getContractRegistration('gen')!;
         expect(Object.isFrozen(snapshot)).toBe(true);
-        expect(() => { (snapshot as any).privateStateId = 'attester-B'; }).toThrow();
+        expect(() => Object.assign(snapshot, { privateStateId: 'attester-B' })).toThrow(TypeError);
         expect(getContractRegistration('gen')!.privateStateId).toBe(VAULT.privateStateId);
     });
 
     test('resolveContract(name, expectedDigest) fails closed when the alias was re-pointed after the check (TOCTOU)', async () => {
         registerContract('gen', VAULT);
         const digestA = getArtifactGenerationDigest('gen');
-        // The alias is re-pointed BETWEEN digest check and resolve; passing
-        // the previously checked digest into the resolver must refuse.
+        // The alias points elsewhere between the digest check and the resolve, so the checked digest is refused.
         registerContract('gen', { ...VAULT, privateStateId: 'attester-B' });
-        await expect(resolveContract('gen', digestA)).rejects.toThrow(/different generation/);
+        await expect(resolveContract('gen', digestA)).rejects.toMatchObject({
+            code: 'ARTIFACT_GENERATION_MISMATCH', status: 409, message: expect.stringMatching(/different generation/)
+        });
     });
 
     test('resolveContract(name, expectedDigest) fails closed when an asset is overwritten IN PLACE', async () => {
-        const fs = await import('node:fs');
-        const os = await import('node:os');
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ng-gen-'));
         const artifact = path.join(dir, 'artifact.mjs');
         try {
@@ -211,11 +208,8 @@ describe('artifact generation digest', () => {
     });
 });
 
-// Real-artifact end-to-end resolution is exercised by
-// `npm run integration:contract-registry`: resolveContract imports the REAL
-// @midnightntwrk/compact-js to build the CompiledContract wrapper, and unit
-// tests never load the real SDK packages (repo rule; real-SDK verification
-// lives in the scripts/integration-*.mjs lane).
+// A real artifact resolves end to end in `npm run integration:contract-registry`.
+// Unit tests never load the real compact-js.
 
 describe('loadRegistryFromConfig', () => {
     test('loads entries with absolute paths verbatim', () => {
@@ -229,28 +223,29 @@ describe('loadRegistryFromConfig', () => {
             }
         });
         expect(listRegisteredContracts()).toEqual(['attestation-vault']);
+        expect(getContractRegistration('attestation-vault')).toMatchObject({
+            artifactPath: '/abs/contract.js', privateStateId: 'av', zkConfigPath: '/abs/managed/av'
+        });
     });
 });
 
 describe('getContractRegistration + loadRegistryFromConfig guards', () => {
-    it('getContractRegistration returns the stored registration or undefined', async () => {
-        const { getContractRegistration } = await import('../../srv/submission/contract-registry.js');
+    it('getContractRegistration returns the stored registration or undefined', () => {
         registerContract('reg-probe', { artifactPath: '/a.js', privateStateId: 'p', zkConfigPath: '/z' });
         expect(getContractRegistration('reg-probe')).toMatchObject({ privateStateId: 'p' });
         expect(getContractRegistration('nope')).toBeUndefined();
     });
 
-    it('loadRegistryFromConfig ignores missing/non-object contracts config', async () => {
-        const { loadRegistryFromConfig, listRegisteredContracts } = await import('../../srv/submission/contract-registry.js');
+    it('loadRegistryFromConfig ignores missing/non-object contracts config', () => {
         loadRegistryFromConfig(undefined);
         loadRegistryFromConfig({});
         loadRegistryFromConfig(JSON.parse('{"contracts":"not-an-object"}'));
         expect(listRegisteredContracts()).toEqual([]);
     });
 
-    it('loadRegistryFromConfig skips incomplete entries and resolves relative paths', async () => {
-        const { loadRegistryFromConfig, getContractRegistration, listRegisteredContracts } =
-            await import('../../srv/submission/contract-registry.js');
+    it('loadRegistryFromConfig skips incomplete entries and resolves relative paths', () => {
+        const logged = vi.spyOn(cds.log('nightgate'), 'error').mockImplementation(() => {});
+        onTestFinished(() => logged.mockRestore());
         loadRegistryFromConfig({
             contracts: {
                 incomplete: { artifactPath: 'only/this.js' },
@@ -258,6 +253,7 @@ describe('getContractRegistration + loadRegistryFromConfig guards', () => {
             }
         }, '/base');
         expect(listRegisteredContracts()).toEqual(['complete']);
+        expect(logged).toHaveBeenCalledWith("contract 'incomplete' not registered: the entry names no package and lacks privateStateId, zkConfigPath");
         const reg = getContractRegistration('complete')!;
         // Relative paths are resolved against baseDir.
         expect(reg.artifactPath.split(path.sep).join('/')).toContain('/base/rel/artifact.js');
@@ -270,7 +266,7 @@ describe('getContractRegistration + loadRegistryFromConfig guards', () => {
 
 vi.mock('@midnightntwrk/compact-js', () => ({
     CompiledContract: {
-        make: vi.fn((name: string, cls: any) => ({
+        make: vi.fn((name: string, cls: unknown) => ({
             pipe: vi.fn((...steps: unknown[]) => ({ compiled: true, name, cls, steps: steps.length }))
         })),
         withVacantWitnesses: vi.fn(),
@@ -293,10 +289,10 @@ describe('resolveContract', () => {
         expect(resolved.zkConfigPath).toBe('/zk/fixture');
         expect(resolved.compiledContract).toMatchObject({ compiled: true, name: 'fixture', steps: 2 });
         // The Contract export of the artifact must be what gets wrapped.
-        expect((resolved.compiledContract as any).cls?.name).toBe('Contract');
+        expect(resolved.compiledContract).toHaveProperty('cls.name', 'Contract');
 
-        const compactJs: any = await import('@midnightntwrk/compact-js');
-        expect(compactJs.CompiledContract.withCompiledFileAssets).toHaveBeenCalledWith('/zk/fixture');
+        const { CompiledContract } = await import('@midnightntwrk/compact-js');
+        expect(CompiledContract.withCompiledFileAssets).toHaveBeenCalledWith('/zk/fixture');
     });
 });
 
@@ -307,6 +303,7 @@ describe('artifact digest: only the current form of a CommonJS digest is accepte
     fs.writeFileSync(path.join(cjsDir, 'package.json'), '{"type":"commonjs"}');
     fs.writeFileSync(path.join(cjsDir, 'contract', 'index.js'), 'exports.Contract = class Contract {};\n');
     const CJS = { artifactPath: path.join(cjsDir, 'contract', 'index.js'), privateStateId: 'cjs', zkConfigPath: cjsDir };
+    afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
     it('assertArtifactGeneration and resolveContract refuse the form without the module-format section', async () => {
         const { computeArtifactGenerationDigest } = await import('../../srv/submission/artifact-digest.js');

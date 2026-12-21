@@ -3,8 +3,6 @@
 import cds from '@sap/cds';
 import { errorMessage } from '../utils/errors';
 import { withTimeout } from '../utils/timeout';
-const { SELECT } = cds.ql;
-
 import { SyncState, BackgroundJobs } from '#cds-models/midnight';
 import { getRuntimeTopology } from '../utils/runtime-topology';
 import { packageVersion } from '../utils/package-version';
@@ -26,7 +24,7 @@ import { getWalletWorkerStatus } from '../midnight/wallet-worker-client';
 import { getDecodeWorkerStatus } from '../midnight/decode-worker-client';
 import { dustCollapseStats } from '../midnight/dust-collapse-stats';
 import { listWalletFacades } from '../submission/wallet-facade-builder';
-import { readRuntimeState, readPrewarmState } from '../utils/runtime-state';
+import { readRuntimeState, readPrewarmState, type RuntimeState } from '../utils/runtime-state';
 import { configMs } from '../utils/config';
 import { eventLoopLagGauges } from './event-loop';
 import { rateLimitedTotals } from '../utils/rate-classes';
@@ -35,13 +33,17 @@ import { getActiveNodeProvider } from '../crawler/index';
 import { readNodeHead, type NodeHeadReading } from '../crawler/node-head-watch';
 import { readNodeInfo } from './node-info';
 import { countIn, type DbRunner } from '../utils/db-types';
-import type { getReadiness, getRuntimeInfo, getWorkerStatus } from '#cds-models/NightgateIndexerService';
+import type { getHealth, getLiveness, getReadiness, getRuntimeInfo, getWorkerStatus } from '#cds-models/NightgateIndexerService';
 
-type WorkerStatus = NonNullable<Awaited<ReturnType<typeof getWorkerStatus>>>;
+const { SELECT } = cds.ql;
 
-export const metricPrefix = 'odatano_nightgate';
+type Answer<F extends (...args: never[]) => unknown> = NonNullable<Awaited<ReturnType<F>>>;
+type WorkerStatus = Answer<typeof getWorkerStatus>;
+type Readiness = Answer<typeof getReadiness>;
 
-export const processStartTime = Date.now();
+const metricPrefix = 'odatano_nightgate';
+
+const processStartTime = Date.now();
 
 const OPEN_JOB_STATUSES = ['pending', 'running', 'external_execution', 'submitted', 'reconciliation_required'];
 
@@ -56,8 +58,7 @@ function crawlerEnabledFor(config: ReturnType<typeof getNightgateConfig>): boole
     return resolveNightgateRuntimeConfig(config).crawlerConfig?.enabled !== false;
 }
 
-
-export function buildLiveness(): Record<string, unknown> {
+export function buildLiveness(): Answer<typeof getLiveness> {
     const topology = getRuntimeTopology(getNightgateConfig());
     return {
         status: 'alive',
@@ -67,7 +68,7 @@ export function buildLiveness(): Record<string, unknown> {
     };
 }
 
-export async function buildHealth(db: DbRunner): Promise<Record<string, unknown>> {
+export async function buildHealth(db: DbRunner): Promise<Answer<typeof getHealth>> {
     const config = getNightgateConfig();
     const topology = getRuntimeTopology(config);
     const syncState = await db.run(SELECT.one.from(SyncState).where({ ID: 'SINGLETON' }));
@@ -121,8 +122,6 @@ export async function buildHealth(db: DbRunner): Promise<Record<string, unknown>
     };
 }
 
-export type ReadinessPhase = 'starting' | 'warming' | 'catching_up' | 'ready' | 'degraded' | 'failed';
-
 interface IndexHead {
     height: number;
     at: number;  // epoch ms; 0 = nothing indexed yet; when the last block was stored
@@ -157,15 +156,15 @@ function crawlerFault(syncStatus: string | undefined, head: NodeHeadReading | nu
 /** Answers in bounded time. The database read has its own timeout, all other checks read memory.
  *  While the sponsor pool warms, memory checks alone make it `ready`, so a slow start is not restarted.
  *  `node` judges the node by its own finalized head, `crawler` whether the index follows that head. */
-export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<ReturnType<typeof getReadiness>>>> {
+export async function buildReadiness(db: DbRunner): Promise<Readiness> {
     const config = getNightgateConfig();
     const topology = getRuntimeTopology(config);
     // A disabled crawler does not make the server unready. Its checks simply pass.
     const crawlerEnabled = crawlerEnabledFor(config);
 
     // Both conditions are needed. `initialized` is also set when startup ended offline.
-    const runtime = readRuntimeStatus();
-    const initialisationOk = runtime?.initialized === true && runtime.mode !== 'offline';
+    const runtime = readRuntimeState();
+    const initialisationOk = runtime.initialized && runtime.mode !== 'offline';
     const warming = initialisationOk && readPrewarmState().running;
 
     const checks = {
@@ -207,7 +206,7 @@ export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<
     const ready = checks.runtime && checks.initialization
         && (warming || (checks.database && checks.crawler && checks.node));
     // `degraded`: started fine, but a check fails now (database, crawler or node).
-    const phase: ReadinessPhase = !runtime?.initialized ? 'starting'
+    const phase: Readiness['phase'] = !runtime.initialized ? 'starting'
         : !initialisationOk ? 'failed'
         : warming ? 'warming'
         : !ready ? 'degraded'
@@ -219,7 +218,7 @@ export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<
         phase,
         crawlerEnabled,
         checks,
-        initializationMode: runtime?.mode ?? 'unknown',
+        initializationMode: runtime.mode,
         instanceId: topology.instanceId,
         runtimeMode: topology.runtimeMode,
         replicaCount: topology.replicaCount,
@@ -234,8 +233,8 @@ export async function buildReadiness(db: DbRunner): Promise<NonNullable<Awaited<
 }
 
 /** Turns the startup error into a short public reason. The raw error can contain the database path and SQL, and anyone can call getReadiness. */
-function summariseInitFailure(runtime: { mode?: string; lastError?: string } | null): string {
-    if (!runtime || runtime.mode === 'idle') {
+function summariseInitFailure(runtime: RuntimeState): string {
+    if (runtime.mode === 'idle') {
         return 'not initialized: Nightgate has not completed startup in this process';
     }
     const raw = runtime.lastError ?? '';
@@ -245,14 +244,10 @@ function summariseInitFailure(runtime: { mode?: string; lastError?: string } | n
     if (/submission pipeline/i.test(raw)) {
         return 'not initialized: the submission pipeline did not start';
     }
-    if (/crawler/i.test(raw)) {
+    if (runtime.crawlerOnly) {
         return 'not initialized: the crawler failed to start';
     }
     return 'not initialized: startup failed, see the server log';
-}
-
-function readRuntimeStatus(): { mode?: string; lastError?: string; initialized?: boolean } | null {
-    return readRuntimeState();
 }
 
 export function dbPoolGauges(db: unknown): { size: number; available: number; borrowed: number; pending: number } | null {
@@ -297,13 +292,13 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     } catch {
         // Metrics must keep working while the schema is being updated or the database has problems.
     }
-    const countOf = (...statuses: string[]) =>
+    const jobsIn = (...statuses: string[]) =>
         statuses.reduce((sum, status) => sum + (jobCounts.get(status) ?? 0), 0);
-    const queuedCount = countOf('pending');
-    const runningCount = countOf('running', 'external_execution', 'submitted');
-    const reconciliationCount = countOf('reconciliation_required');
+    const queuedCount = jobsIn('pending');
+    const runningCount = jobsIn('running', 'external_execution', 'submitted');
+    const reconciliationCount = jobsIn('reconciliation_required');
 
-    lines.push(`# HELP ${metricPrefix}_chain_height Current chain height`);
+    lines.push(`# HELP ${metricPrefix}_chain_height Finalized head the crawler last saw`);
     lines.push(`# TYPE ${metricPrefix}_chain_height gauge`);
     lines.push(`${metricPrefix}_chain_height ${chainHeight}`);
 
@@ -311,7 +306,7 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     lines.push(`# TYPE ${metricPrefix}_indexed_height gauge`);
     lines.push(`${metricPrefix}_indexed_height ${indexedHeight}`);
 
-    lines.push(`# HELP ${metricPrefix}_sync_lag Blocks behind chain tip`);
+    lines.push(`# HELP ${metricPrefix}_sync_lag Blocks between the finalized head the crawler last saw and the index`);
     lines.push(`# TYPE ${metricPrefix}_sync_lag gauge`);
     lines.push(`${metricPrefix}_sync_lag ${lag}`);
 
@@ -323,9 +318,9 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     lines.push(`# TYPE ${metricPrefix}_consecutive_errors gauge`);
     lines.push(`${metricPrefix}_consecutive_errors ${errors}`);
 
-    lines.push(`# HELP ${metricPrefix}_absorbed_transport_faults Node transport faults that did not shut the server down`);
-    lines.push(`# TYPE ${metricPrefix}_absorbed_transport_faults counter`);
-    lines.push(`${metricPrefix}_absorbed_transport_faults ${absorbedCrawlerFaults()}`);
+    lines.push(`# HELP ${metricPrefix}_absorbed_transport_faults_total Node transport faults that did not shut the server down`);
+    lines.push(`# TYPE ${metricPrefix}_absorbed_transport_faults_total counter`);
+    lines.push(`${metricPrefix}_absorbed_transport_faults_total ${absorbedCrawlerFaults()}`);
 
     lines.push(`# HELP ${metricPrefix}_uptime_seconds Process uptime in seconds`);
     lines.push(`# TYPE ${metricPrefix}_uptime_seconds gauge`);
@@ -333,7 +328,7 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
 
     lines.push(`# HELP ${metricPrefix}_sync_status Sync status (0=stopped, 1=syncing, 2=synced, 3=error)`);
     lines.push(`# TYPE ${metricPrefix}_sync_status gauge`);
-    const statusMap: Record<string, number> = { stopped: 0, syncing: 1, synced: 2, error: 3 };
+    const statusMap: Record<NonNullable<SyncState['syncStatus']>, number> = { stopped: 0, syncing: 1, synced: 2, error: 3 };
     lines.push(`${metricPrefix}_sync_status ${statusMap[syncStatus] ?? 0}`);
 
     lines.push(`# HELP ${metricPrefix}_runtime_topology_valid Runtime topology support (1=supported, 0=unsupported)`);
@@ -343,6 +338,8 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     lines.push(`# HELP ${metricPrefix}_runtime_replicas Declared Nightgate process/replica count`);
     lines.push(`# TYPE ${metricPrefix}_runtime_replicas gauge`);
     lines.push(`${metricPrefix}_runtime_replicas ${topology.replicaCount}`);
+    lines.push(`# HELP ${metricPrefix}_runtime_database_info Database kind in the label, the value is always 1`);
+    lines.push(`# TYPE ${metricPrefix}_runtime_database_info gauge`);
     lines.push(`${metricPrefix}_runtime_database_info{kind="${topology.databaseKind}"} 1`);
     lines.push(`# HELP ${metricPrefix}_jobs_queued Background jobs waiting to execute`);
     lines.push(`# TYPE ${metricPrefix}_jobs_queued gauge`);
@@ -364,12 +361,12 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     lines.push(`# HELP ${metricPrefix}_wallet_worker_inflight_rpcs Wallet worker calls awaiting an answer`);
     lines.push(`# TYPE ${metricPrefix}_wallet_worker_inflight_rpcs gauge`);
     lines.push(`${metricPrefix}_wallet_worker_inflight_rpcs ${worker.inFlightRpcs}`);
-    lines.push(`# HELP ${metricPrefix}_wallet_worker_exits Wallet worker thread exits since process start`);
-    lines.push(`# TYPE ${metricPrefix}_wallet_worker_exits counter`);
-    lines.push(`${metricPrefix}_wallet_worker_exits ${worker.exitCount}`);
-    lines.push(`# HELP ${metricPrefix}_wallet_worker_rotations Controlled wallet worker rotations (artifact generation budget) since process start`);
-    lines.push(`# TYPE ${metricPrefix}_wallet_worker_rotations counter`);
-    lines.push(`${metricPrefix}_wallet_worker_rotations ${worker.rotationCount ?? 0}`);
+    lines.push(`# HELP ${metricPrefix}_wallet_worker_exits_total Wallet worker thread exits since process start`);
+    lines.push(`# TYPE ${metricPrefix}_wallet_worker_exits_total counter`);
+    lines.push(`${metricPrefix}_wallet_worker_exits_total ${worker.exitCount}`);
+    lines.push(`# HELP ${metricPrefix}_wallet_worker_rotations_total Controlled wallet worker rotations (artifact generation budget) since process start`);
+    lines.push(`# TYPE ${metricPrefix}_wallet_worker_rotations_total counter`);
+    lines.push(`${metricPrefix}_wallet_worker_rotations_total ${worker.rotationCount ?? 0}`);
 
     lines.push(`# HELP ${metricPrefix}_rate_limited_total Requests answered 429 since process start, by limit`);
     lines.push(`# TYPE ${metricPrefix}_rate_limited_total counter`);
@@ -382,9 +379,9 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     lines.push(`# HELP ${metricPrefix}_decode_worker_inflight_rpcs Decode worker calls awaiting an answer`);
     lines.push(`# TYPE ${metricPrefix}_decode_worker_inflight_rpcs gauge`);
     lines.push(`${metricPrefix}_decode_worker_inflight_rpcs ${decode.inFlightRpcs}`);
-    lines.push(`# HELP ${metricPrefix}_decode_worker_exits Decode worker thread exits since process start`);
-    lines.push(`# TYPE ${metricPrefix}_decode_worker_exits counter`);
-    lines.push(`${metricPrefix}_decode_worker_exits ${decode.exitCount}`);
+    lines.push(`# HELP ${metricPrefix}_decode_worker_exits_total Decode worker thread exits since process start`);
+    lines.push(`# TYPE ${metricPrefix}_decode_worker_exits_total counter`);
+    lines.push(`${metricPrefix}_decode_worker_exits_total ${decode.exitCount}`);
 
     const collapses = dustCollapseStats();
     if (collapses.size > 0) {

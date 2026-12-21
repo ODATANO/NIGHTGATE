@@ -1,6 +1,5 @@
 // Startup check that every stored encryption key id is in the key ring, plus the tool `scripts/rewrap-encryption-keys.mjs`.
 // The tool re-encrypts every ring-encrypted value with the active key. It needs no wallet secret.
-// SPDX-License-Identifier: Apache-2.0
 
 import cds from '@sap/cds';
 import {

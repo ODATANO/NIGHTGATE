@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Loads wallet states from presync-wallets.mjs into WalletSyncStates. Stop the server first; exits 1 if a file is refused.
 // Run: node scripts/import-wallet-state.mjs [--dry-run] <export.json>...
-// Env: the server's database, ENCRYPTION_KEY or ENCRYPTION_KEYS, and NIGHTGATE_FEE_SPONSOR_SESSIONS.
+// Env: the server's database, NIGHTGATE_NETWORK, ENCRYPTION_KEY or ENCRYPTION_KEYS, and NIGHTGATE_FEE_SPONSOR_SESSIONS.
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,6 +11,7 @@ const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 // The server's package (its node_modules and compiled srv/) is the current directory, or the directory this script sits in.
 const packageRoot = fs.existsSync(path.join(process.cwd(), 'srv/submission/wallet-sync-state-store.js')) ? process.cwd() : scriptRoot;
 const hostRequire = createRequire(path.join(packageRoot, 'package.json'));
+const fromServer = (file) => hostRequire(path.join(packageRoot, file));
 
 const DRY = process.argv.includes('--dry-run');
 const files = process.argv.slice(2).filter(a => !a.startsWith('--'));
@@ -20,21 +21,23 @@ if (files.length === 0) {
 }
 
 const cds = hostRequire('@sap/cds');
-const { postgresCredentials, postgresKind } = await import(pathToFileURL(path.join(packageRoot, 'docker/cds-config.mjs')).href);
-const { resolveFeeSponsor, getConfiguredFeeSponsorSessions } = hostRequire(path.join(packageRoot, 'srv/submission/fee-sponsor.js'));
-const { saveSyncState, getWalletSdkVersion } = hostRequire(path.join(packageRoot, 'srv/submission/wallet-sync-state-store.js'));
-const { seedFingerprintOf } = hostRequire(path.join(packageRoot, 'srv/submission/wallet-facade-builder.js'));
+const { bindDatabase } = await import(pathToFileURL(path.join(packageRoot, 'docker/cds-config.mjs')).href);
+const { holdDatabase, walletExportRefusals } = await import(pathToFileURL(path.join(packageRoot, 'scripts/lib/operator-tool.mjs')).href);
+const { resolveFeeSponsor } = fromServer('srv/submission/fee-sponsor.js');
+const { getConfiguredFeeSponsorSessions } = fromServer('srv/utils/session-expiry.js');
+const { saveSyncState } = fromServer('srv/submission/wallet-sync-state-store.js');
+const { getWalletSdkVersion } = fromServer('srv/utils/package-version.js');
+const { seedFingerprintOf } = fromServer('srv/submission/wallet-facade-builder.js');
+const { getNightgateConfig, getConfiguredNightgateNetwork } = fromServer('srv/utils/nightgate-config.js');
 
-const dbUrl = String(process.env.NIGHTGATE_DB_URL ?? '').trim();
-if (dbUrl) {
-    hostRequire('@cap-js/postgres/package.json');
-    cds.env.requires.kinds = { ...(cds.env.requires.kinds ?? {}), postgres: postgresKind() };
-    cds.env.requires.db = { kind: 'postgres', credentials: postgresCredentials(dbUrl) };
-} else {
-    const dbPath = process.env.NIGHTGATE_DB_PATH ?? path.join(packageRoot, 'db/midnight.db');
-    cds.env.requires.db = { kind: 'sqlite', credentials: { url: dbPath } };
-}
+try { bindDatabase(cds); } catch (err) { console.error(`[import] ${err.message}`); process.exit(2); }
 cds.root = packageRoot;
+// The server drops a stored state of another network, so such a file must not replace the stored one.
+const network = getConfiguredNightgateNetwork(getNightgateConfig());
+if (!network) {
+    console.error('[import] no network: set NIGHTGATE_NETWORK as the server has it');
+    process.exit(2);
+}
 cds.model = cds.compile.for.nodejs(await cds.load('*'));
 const db = await cds.connect.to('db');
 const { WalletSyncStates } = cds.entities('midnight');
@@ -42,20 +45,17 @@ const { WalletSyncStates } = cds.entities('midnight');
 const sponsors = getConfiguredFeeSponsorSessions();
 const expectedSdk = getWalletSdkVersion();
 const log = (m) => console.log(`[import] ${m}`);
-log(`server SDK ${expectedSdk}, ${sponsors.length} platform sponsor(s)${DRY ? ', dry run' : ''}`);
+log(`server SDK ${expectedSdk} on ${network}, ${sponsors.length} platform sponsor(s)${DRY ? ', dry run' : ''}`);
 
 let refused = 0;
+let release;
 try {
+    if (!DRY) release = await holdDatabase(db, 'import', fromServer);
     for (const file of files) {
         const name = path.basename(file);
         let exp;
         try { exp = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { log(`! ${name}: unreadable (${err?.message ?? err})`); refused++; continue; }
-        const reasons = [];
-        if (exp.version !== 1) reasons.push(`file version ${exp.version}`);
-        if (!exp.sessionId) reasons.push('no sessionId in the file');
-        else if (!sponsors.includes(exp.sessionId)) reasons.push(`sessionId ${exp.sessionId.slice(0, 8)} is not a platform sponsor here`);
-        if (exp.sdkVersion !== expectedSdk) reasons.push(`SDK ${exp.sdkVersion} != server ${expectedSdk} (the server would refuse the restore)`);
-        if (!exp.states || !exp.states.shielded || !exp.states.unshielded || !exp.states.dust) reasons.push('states incomplete');
+        const reasons = walletExportRefusals(exp, { sponsors, sdkVersion: expectedSdk, network });
         if (reasons.length) { log(`! ${name}: refused: ${reasons.join('; ')}`); refused++; continue; }
 
         let sponsor;
@@ -79,7 +79,11 @@ try {
         });
         log(`${name}: written`);
     }
+} catch (err) {
+    log(`! ${err?.message ?? err}`);
+    refused++;
 } finally {
+    await release?.();
     await cds.disconnect?.();
 }
 process.exit(refused ? 1 : 0);

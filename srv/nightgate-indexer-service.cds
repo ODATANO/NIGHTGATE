@@ -1,5 +1,5 @@
 using {midnight} from '../db/schema';
-using { Network, ProvingMode, ReadinessPhase, SponsorWorkers } from '../db/types';
+using { HexEncoded, Network, ProvingMode, ReadinessPhase, SponsorWorkers, SyncStatus } from '../db/types';
 
 /** Sync state, health checks and reorg history of the block indexer. Each element sets its own access rule.
  * getLiveness, getReadiness, getSyncStatus, getHealth, getBoardStatus and getReceiptKey are public, so health checks need no credentials.
@@ -14,6 +14,7 @@ service NightgateIndexerService {
     entity SyncState as
         projection on midnight.SyncState
         excluding {
+            nodeUrl,
             identifiersBackfilledAt,
             authorBackfillHeight,
             authorsBackfilledAt
@@ -23,21 +24,31 @@ service NightgateIndexerService {
     @requires: 'authenticated-user'
     entity ReorgLog  as projection on midnight.ReorgLog;
 
+    /** The crawler's state for anonymous callers. The text of the last error needs the SyncState entity. */
+    type PublicSyncStatus : projection on SyncState excluding {
+        lastError
+    };
+
     // Public probe. Holds no secrets and no per-user data.
     @requires: 'any'
-    function getSyncStatus()                      returns SyncState;
+    function getSyncStatus()                      returns PublicSyncStatus;
 
     // Public probe. Holds no secrets and no per-user data.
     @requires: 'any'
     function getHealth()                          returns {
-        status          : String;
+        status          : String enum {
+            healthy;
+            degraded;
+            unhealthy;
+            unknown; // the crawler has not stored its state yet
+        };
         chainHeight     : Integer64;
         indexedHeight   : Integer64;
         finalizedHeight : Integer64;
         lag             : Integer64;
         finalizedLag    : Integer64;
         blocksPerSecond : Decimal(10, 2);
-        syncStatus      : String;
+        syncStatus      : SyncStatus;
         instanceId      : String;
         runtimeMode     : String;
         replicaCount    : Integer;
@@ -87,23 +98,22 @@ service NightgateIndexerService {
     // The figures are recomputed at most every 10 seconds.
     @requires: 'any'
     function getBoardStatus()                     returns {
-        openOffers         : Integer;
-        offersFilledToday  : Integer; // per UTC day
-        swapsToday         : Integer; // per UTC day; sponsored swaps that succeeded on chain
-        sponsorsConfigured : Integer;
-        sponsorsReady      : Integer; // synced and holding DUST to pay a fee
-        factoryContract    : String; // hex; the token factory mintFactoryToken uses without a contractAddress; null = none set
-        version            : String; // the running NIGHTGATE version
-        asOf               : Timestamp;
+        openOffers         : Integer not null;
+        offersFilledToday  : Integer not null; // per UTC day
+        swapsToday         : Integer not null; // per UTC day; sponsored swaps that succeeded on chain
+        sponsorsConfigured : Integer not null;
+        sponsorsReady      : Integer not null; // synced and holding DUST to pay a fee
+        factoryContract    : HexEncoded; // null = none set; the token factory mintFactoryToken uses without a contractAddress
+        version            : String not null; // the running NIGHTGATE version
+        asOf               : Timestamp not null;
     };
 
     // Public. The key that signs job receipts, so a third party can check a receipt without reading the board.
     @requires: 'any'
     function getReceiptKey()                      returns {
-        publicKey : String; // hex; Ed25519
-        algorithm : String; // ed25519
+        publicKey : HexEncoded not null; // Ed25519
+        algorithm : String not null; // ed25519
     };
-
 
     @requires: 'authenticated-user'
     function getRuntimeInfo()                     returns {
@@ -127,8 +137,8 @@ service NightgateIndexerService {
         };
         contracts    : array of {
             name           : String;
-            artifactDigest : String;
-            currentDigest  : String;
+            artifactDigest : HexEncoded;
+            currentDigest  : HexEncoded;
             digestStale    : Boolean;
             digestError    : String;
             package        : String;
@@ -166,16 +176,23 @@ service NightgateIndexerService {
         };
     };
 
+    /** `partial`: the rollback is done, the crawler did not start again. */
+    type CrawlerActionStatus : String enum {
+        ok;
+        running; // the reindex goes on in the background
+        partial;
+    }
+
     @requires: 'admin'
     action   pauseCrawler()                       returns {
-        status  : String;
+        status  : CrawlerActionStatus;
         running : Boolean;
         message : String;
     };
 
     @requires: 'admin'
     action   resumeCrawler()                      returns {
-        status  : String;
+        status  : CrawlerActionStatus;
         running : Boolean;
         message : String;
     };
@@ -183,7 +200,7 @@ service NightgateIndexerService {
     // Deletes indexed data from `height` up. Resumes the indexer if it was running, so it indexes those blocks again.
     @requires: 'admin'
     action   reindexFromHeight(height: Integer64) returns {
-        status                 : String;
+        status                 : CrawlerActionStatus;
         message                : String;
         requestedHeight        : Integer64;
         effectiveStartHeight   : Integer64;

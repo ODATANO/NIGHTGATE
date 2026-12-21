@@ -1,8 +1,5 @@
-/**
- * Secondary indexes (srv/utils/db-indexes.ts): every statement applies to the
- * real in-memory CAP SQLite schema, twice (idempotent), and the columns it
- * names exist. A renamed column or association would fail here, not at boot.
- */
+/** The secondary indexes of srv/utils/db-indexes.ts apply twice to the in-memory CAP schema, and every column they name exists.
+ *  A renamed column fails here, not at the start. */
 
 import cds from '@sap/cds';
 import { NIGHTGATE_INDEXES, ensureIndexes, indexStatement } from '../../srv/utils/db-indexes';
@@ -10,8 +7,8 @@ import { NIGHTGATE_INDEXES, ensureIndexes, indexStatement } from '../../srv/util
 cds.test(__dirname + '/../..');
 
 describe('db-indexes', () => {
-    let db: any;
-    beforeAll(async () => { db = await cds.connect.to('db'); });
+    let db: cds.DatabaseService;
+    beforeAll(async () => { await cds.connect.to('db'); db = cds.db; });
 
     it('creates every index on the deployed schema and is idempotent', async () => {
         const warnings: string[] = [];
@@ -52,14 +49,23 @@ describe('db-indexes', () => {
         }
     });
 
-    it('keeps the plain index and warns when duplicates refuse the unique one', async () => {
+    it('warns when duplicate values refuse a unique index and creates the others', async () => {
         const warnings: string[] = [];
         const run = vi.fn(async (q: unknown): Promise<any> => {
             if (String(q).includes('ng_blocks_height_unique')) throw new Error('UNIQUE constraint failed');
         });
-        await ensureIndexes({ run }, 'sqlite', m => warnings.push(m));
-        expect(run.mock.calls.map((c: any[]) => String(c[0]))).not.toContain('DROP INDEX IF EXISTS ng_blocks_height');
-        expect(warnings.join('; ')).toContain('duplicate height values in midnight_Blocks');
+        expect(await ensureIndexes({ run }, 'sqlite', m => warnings.push(m))).toBe(NIGHTGATE_INDEXES.length - 1);
+        expect(warnings).toEqual(['index ng_blocks_height_unique on midnight_Blocks not created: UNIQUE constraint failed (duplicate height values in midnight_Blocks?)']);
+    });
+
+    it('drops the indexes a new one replaces only once the new one exists', async () => {
+        const run = vi.fn(async (q: unknown): Promise<any> => {
+            if (String(q).includes('ng_transactions_position ')) throw new Error('disk full');
+        });
+        await ensureIndexes({ run }, 'sqlite');
+        const statements = run.mock.calls.map((c: any[]) => String(c[0]));
+        expect(statements).not.toContain('DROP INDEX IF EXISTS ng_transactions_createdat_desc');
+        expect(statements).toContain('DROP INDEX IF EXISTS ng_transactions_type_createdat');
     });
 
     it('is a no-op on HANA (its deployer owns indexes)', async () => {

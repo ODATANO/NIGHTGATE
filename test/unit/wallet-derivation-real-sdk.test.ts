@@ -1,22 +1,9 @@
-/**
- * REAL-SDK regression tests for srv/utils/wallet-hd.ts + srv/utils/wallet-info.ts.
- *
- * The per-role HD derivation is what makes the account match Lace; a raw-seed
- * derivation lands on a different (unfunded) account. These tests import the
- * ACTUAL ESM SDKs (wallet-sdk-hd, ledger-v9, address-format,
- * unshielded-wallet; all offline, no chain) and pin the derivation of the
- * standard BIP39 test mnemonic, so any drift in our role/account/index path
- * or an SDK upgrade that changes key material fails loudly instead of
- * silently switching accounts.
- *
- * wallet-info's pre-SDK validation lives in wallet-info.test.ts; this file is
- * the SDK path.
- */
+/** srv/utils/wallet-hd.ts and wallet-info.ts on the real SDK packages, offline. The derivation per role gives the account wallets
+ *  derive from the same mnemonic. The standard BIP39 test mnemonic is fixed, so a change of path or key material fails here.
+ *  wallet-info.test.ts covers the checks before the SDK. */
 import { deriveRoleSeeds, mnemonicToBip39SeedHex } from '../../srv/utils/wallet-hd';
 import { deriveWalletInfo, deriveViewingKeyForAccount } from '../../srv/utils/wallet-info';
-
-// The BIP39 spec test vector phrase: publicly known, never funded on purpose.
-const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+import { TEST_MNEMONIC } from '../fixtures/mnemonic';
 
 // Pinned outputs of the derivation path
 // (m / role / account / index via wallet-sdk-hd, roles Zswap/Dust/NightExternal).
@@ -41,7 +28,7 @@ const PIN = {
 const hex = (u8: Uint8Array) => Buffer.from(u8).toString('hex');
 
 describe('deriveRoleSeeds (real wallet-sdk-hd)', () => {
-    const bip39Seed = () => new Uint8Array(Buffer.from(mnemonicToBip39SeedHex(MNEMONIC), 'hex'));
+    const bip39Seed = () => new Uint8Array(Buffer.from(mnemonicToBip39SeedHex(TEST_MNEMONIC), 'hex'));
 
     it('derives the pinned per-role seeds for account 0', async () => {
         const seeds = await deriveRoleSeeds(bip39Seed());
@@ -75,7 +62,7 @@ describe('deriveRoleSeeds (real wallet-sdk-hd)', () => {
 
 describe('deriveWalletInfo (real ledger + address-format + unshielded SDKs)', () => {
     it('derives the pinned preview wallet info for account 0', async () => {
-        const info = await deriveWalletInfo({ mnemonic: MNEMONIC, network: 'preview' });
+        const info = await deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: 'preview' });
         expect(info).toEqual({
             viewingKey: PIN.viewingKey,
             shieldedAddress: PIN.shieldedAddressPreview,
@@ -88,7 +75,7 @@ describe('deriveWalletInfo (real ledger + address-format + unshielded SDKs)', ()
     });
 
     it('encodes the network into the Bech32m HRP (preprod)', async () => {
-        const info = await deriveWalletInfo({ mnemonic: MNEMONIC, network: 'preprod' });
+        const info = await deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: 'preprod' });
         expect(info.nightAddress).toBe(PIN.nightAddressPreprod);
         expect(info.nightAddress.startsWith('mn_addr_preprod1')).toBe(true);
         expect(info.dustAddress).toBe(PIN.dustAddressPreprod);
@@ -98,7 +85,7 @@ describe('deriveWalletInfo (real ledger + address-format + unshielded SDKs)', ()
     });
 
     it('accountIndex 1 lands on the pinned second account', async () => {
-        const info = await deriveWalletInfo({ mnemonic: MNEMONIC, network: 'preview', accountIndex: 1 });
+        const info = await deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: 'preview', accountIndex: 1 });
         expect(info.nightAddress).toBe(PIN.nightAddressPreviewAccount1);
         expect(info.accountIndex).toBe(1);
         expect(info.dustAddress).toBe(PIN.dustAddressPreviewAccount1);
@@ -107,22 +94,22 @@ describe('deriveWalletInfo (real ledger + address-format + unshielded SDKs)', ()
     });
 
     it('accepts a raw 128-hex BIP39 seed and matches the mnemonic-derived result', async () => {
-        const seedHex = mnemonicToBip39SeedHex(MNEMONIC);
+        const seedHex = mnemonicToBip39SeedHex(TEST_MNEMONIC);
         const viaSeed = await deriveWalletInfo({ seedHex, network: 'preview' });
-        const viaMnemonic = await deriveWalletInfo({ mnemonic: MNEMONIC, network: 'preview' });
+        const viaMnemonic = await deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: 'preview' });
         expect(viaSeed).toEqual(viaMnemonic);
     });
 
     it('derivation is deterministic across calls (reconnect safety)', async () => {
-        const a = await deriveWalletInfo({ mnemonic: MNEMONIC, network: 'preview' });
-        const b = await deriveWalletInfo({ mnemonic: MNEMONIC, network: 'preview' });
+        const a = await deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: 'preview' });
+        const b = await deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: 'preview' });
         expect(a).toEqual(b);
     });
 });
 
 describe('deriveViewingKeyForAccount (connectWalletForSigning consistency check)', () => {
     it('matches deriveWalletInfo for account 0 (pinned) and differs for account 1', async () => {
-        const seedHex = mnemonicToBip39SeedHex(MNEMONIC);
+        const seedHex = mnemonicToBip39SeedHex(TEST_MNEMONIC);
         expect(await deriveViewingKeyForAccount(seedHex, 0)).toBe(PIN.viewingKey);
         const account1 = await deriveViewingKeyForAccount(seedHex, 1);
         expect(account1).not.toBe(PIN.viewingKey);

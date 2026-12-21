@@ -1,27 +1,17 @@
-/**
- * NightgateAdminService Tests
- *
- * Verify session invalidation actions work correctly.
- */
+/** The handlers of NightgateAdminService against a mocked database. */
 
 const mockDbRun = vi.hoisted(() => (vi.fn()));
 const mockDbConnect = vi.hoisted(() => (vi.fn().mockResolvedValue({ run: mockDbRun })));
 const selectWhereSpy = vi.hoisted(() => (vi.fn()));
-const selectFromSpy = vi.hoisted(() => (vi.fn()));
 const updateWhereSpy = vi.fn();
 const updateSetSpy = vi.hoisted(() => (vi.fn().mockReturnValue({ where: (...a: any[]) => updateWhereSpy(...a) })));
-const insertEntriesSpy = vi.hoisted(() => (vi.fn()));
 
 const registeredHandlers: Record<string, Function> = vi.hoisted(() => ({}));
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog, mockedApplicationService } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
-        log: (() => {
-            const _c: Record<string, any> = {};
-            return (name: string) => (_c[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })(),
+        log: mockedCdsLog(),
         connect: { to: mockDbConnect },
         ql: {
             SELECT: {
@@ -29,15 +19,14 @@ vi.mock('@sap/cds', () => {
                     from: vi.fn().mockReturnValue({
                         where: selectWhereSpy,
                         // getJobStats reads the oldest pending job: .columns().where().orderBy()
-                        columns: () => ({ where: (...args: any[]) => { selectWhereSpy(...args); return { orderBy: vi.fn() }; } })
+                        columns: () => ({ where: (...args: any[]) => { selectWhereSpy(...args); return { orderBy: (column: string) => ({ orderedBy: column }) }; } })
                     })
                 },
-                from: (entity: string) => {
-                    selectFromSpy(entity);
+                from: () => {
                     // getJobStats aggregates in SQL: .columns().where().groupBy()
                     const withGroupBy = (...args: any[]) => {
                         selectWhereSpy(...args);
-                        return { groupBy: vi.fn() };
+                        return { groupBy: (column: string) => ({ groupedBy: column }) };
                     };
                     return {
                         where: selectWhereSpy,
@@ -49,21 +38,9 @@ vi.mock('@sap/cds', () => {
                 entity: vi.fn().mockReturnValue({
                     set: (...a: any[]) => updateSetSpy(...a)
                 })
-            },
-            INSERT: {
-                into: vi.fn().mockReturnValue({
-                    entries: insertEntriesSpy
-                })
             }
         },
-        ApplicationService: class {
-            before() { /* the hex input hook; its own tests boot the services */ }
-            after() { /* the 64-bit result form; its own tests boot the services */ }
-            on(event: string, handler: Function) {
-                registeredHandlers[event] = handler;
-            }
-            async init() { }
-        }
+        ApplicationService: mockedApplicationService(registeredHandlers)
     };
     cds.default = cds;
     return cds;
@@ -74,6 +51,7 @@ const mockUnregisterAtRuntime = vi.hoisted(() => vi.fn());
 const mockListContracts = vi.hoisted(() => vi.fn(() => []));
 vi.mock('../../srv/submission/contract-registrations', () => {
     class ContractRegistrationError extends Error {
+        readonly code = 'CONTRACT_REGISTRATION_REJECTED';
         constructor(public readonly status: number, message: string) { super(message); this.name = 'ContractRegistrationError'; }
     }
     return {
@@ -104,25 +82,19 @@ vi.mock('../../srv/utils/crypto', async (importOriginal) => ({
     decrypt: vi.fn(() => 'vk-plain'),
     getEncryptionKey: vi.fn(() => Buffer.alloc(32))
 }));
+const mockForgetSessionDerivations = vi.hoisted(() => vi.fn());
 vi.mock('../../srv/submission/wallet-material-factory', async (importOriginal) => ({
     ...(await importOriginal<any>()),
-    deriveAccountId: vi.fn(() => 'acct-1')
+    deriveAccountId: vi.fn(() => 'acct-1'),
+    forgetSessionDerivations: mockForgetSessionDerivations
 }));
 
 import NightgateAdminService from '../../srv/admin-service';
 import { ContractRegistrationError } from '../../srv/submission/contract-registrations';
-import { RedecodeError } from '../../srv/crawler/redecode';
+import { fakeRequest } from '../fixtures/fake-request';
 
-function createMockRequest(data: Record<string, unknown>, userId?: string) {
-    const req: any = {
-        data,
-        reject: vi.fn().mockImplementation((code: number, msg: string) => {
-            return { __rejected: true, code, message: msg };
-        })
-    };
-    if (userId) req.user = { id: userId };
-    return req;
-}
+const ADMIN = { user: { id: 'admin-1' } };
+const NO_USER = { user: undefined };
 
 describe('NightgateAdminService', () => {
     let service: NightgateAdminService;
@@ -139,37 +111,44 @@ describe('NightgateAdminService', () => {
         const INPUT = { name: 'customer-vault', artifactPath: 'customer/contract/index.cjs', zkConfigPath: 'customer', privateStateId: 'ps' };
 
         it('rejects 400 when a required field is missing, before touching the registry', async () => {
-            const req = createMockRequest({ ...INPUT, zkConfigPath: '' }, 'admin-1');
+            const req = fakeRequest({ ...INPUT, zkConfigPath: '' }, ADMIN);
             await registeredHandlers['registerContract'](req);
             expect(req.reject).toHaveBeenCalledWith(400, expect.stringContaining('zkConfigPath'));
             expect(mockRegisterAtRuntime).not.toHaveBeenCalled();
         });
 
         it('delegates with the admin principal and network, returning the listing', async () => {
-            process.env.NIGHTGATE_NETWORK = 'preprod';
-            try {
-                mockRegisterAtRuntime.mockResolvedValueOnce({ name: 'customer-vault', source: 'runtime', slotWidth: 16, artifactDigest: 'd'.repeat(64), hasProverKeys: true });
-                const req = createMockRequest({ ...INPUT, slotWidth: 16 }, 'admin-1');
-                const out = await registeredHandlers['registerContract'](req);
-                expect(mockRegisterAtRuntime).toHaveBeenCalledWith(expect.anything(),
-                    expect.objectContaining({ name: 'customer-vault', slotWidth: 16 }),
-                    { registeredBy: 'admin-1', network: 'preprod' });
-                expect(out).toMatchObject({ name: 'customer-vault', source: 'runtime' });
-            } finally {
-                delete process.env.NIGHTGATE_NETWORK;
-            }
+            vi.stubEnv('NIGHTGATE_NETWORK', 'preprod');
+            mockRegisterAtRuntime.mockResolvedValueOnce({ name: 'customer-vault', source: 'runtime', slotWidth: 16, artifactDigest: 'd'.repeat(64), hasProverKeys: true });
+            const req = fakeRequest({ ...INPUT, slotWidth: 16 }, ADMIN);
+            const out = await registeredHandlers['registerContract'](req);
+            expect(mockRegisterAtRuntime).toHaveBeenCalledWith(expect.anything(),
+                expect.objectContaining({ name: 'customer-vault', slotWidth: 16 }),
+                { registeredBy: 'admin-1', network: 'preprod' });
+            expect(out).toMatchObject({ name: 'customer-vault', source: 'runtime' });
         });
 
-        it('maps ContractRegistrationError to its status (409 for a config name, 400 for a bad path)', async () => {
+        it('passes a ContractRegistrationError on with its code and status', async () => {
             mockRegisterAtRuntime.mockRejectedValueOnce(new ContractRegistrationError(409, 'the config is the immutable floor'));
-            const req = createMockRequest(INPUT, 'admin-1');
+            const req = fakeRequest(INPUT, ADMIN);
             await registeredHandlers['registerContract'](req);
-            expect(req.reject).toHaveBeenCalledWith(409, expect.stringContaining('floor'));
+            expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'CONTRACT_REGISTRATION_REJECTED', status: 409, message: expect.stringContaining('floor') }));
 
             mockUnregisterAtRuntime.mockRejectedValueOnce(new ContractRegistrationError(409, 'cannot be removed at runtime'));
-            const req2 = createMockRequest({ name: 'floor' }, 'admin-1');
+            const req2 = fakeRequest({ name: 'floor' }, ADMIN);
             await registeredHandlers['unregisterContract'](req2);
-            expect(req2.reject).toHaveBeenCalledWith(409, expect.stringContaining('removed'));
+            expect(req2.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'CONTRACT_REGISTRATION_REJECTED', status: 409, message: expect.stringContaining('removed') }));
+
+            mockRegisterAtRuntime.mockRejectedValueOnce(new ContractRegistrationError(400, 'artifactPath is outside the contract roots'));
+            const req3 = fakeRequest({ ...INPUT, artifactPath: '../elsewhere/index.cjs' }, ADMIN);
+            await registeredHandlers['registerContract'](req3);
+            expect(req3.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'CONTRACT_REGISTRATION_REJECTED', status: 400, message: expect.stringContaining('outside') }));
+        });
+
+        it('lists the registered contracts', async () => {
+            const listing = [{ name: 'customer-vault', source: 'runtime', slotWidth: 16, artifactDigest: 'd'.repeat(64), hasProverKeys: true }];
+            mockListContracts.mockReturnValueOnce(listing as any);
+            await expect(registeredHandlers['listContracts'](fakeRequest({}, ADMIN))).resolves.toBe(listing);
         });
     });
 
@@ -187,14 +166,15 @@ describe('NightgateAdminService', () => {
             // UPDATE succeeds
             mockDbRun.mockResolvedValueOnce(1);
 
-            const req = createMockRequest({ sessionId: 'session-123' });
+            const req = fakeRequest({ sessionId: 'session-123' }, NO_USER);
             const result = await handler(req);
 
             expect(req.reject).not.toHaveBeenCalled();
             expect(result).toEqual({ sessionId: 'session-123', isActive: false });
             expect(mockDbRun).toHaveBeenCalledTimes(2);
             expect(selectWhereSpy).toHaveBeenCalledWith({ sessionId: 'session-123' });
-            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 'session-123' });
+            expect(updateWhereSpy).toHaveBeenCalledWith({ sessionId: 'session-123', isActive: true });
+            expect(mockForgetSessionDerivations).toHaveBeenCalledWith(['session-123']);
             // Forced invalidation clears BOTH encrypted secrets.
             expect(updateSetSpy).toHaveBeenCalledWith(expect.objectContaining({
                 isActive: false,
@@ -209,7 +189,7 @@ describe('NightgateAdminService', () => {
             mockDbRun.mockResolvedValueOnce({ sessionId: 'session-9', isActive: true, encryptedViewingKey: 'enc' });
             mockDbRun.mockImplementationOnce(async () => { evictOrder.push('update'); return 1; });
 
-            const req = createMockRequest({ sessionId: 'session-9' });
+            const req = fakeRequest({ sessionId: 'session-9' }, NO_USER);
             await handler(req);
 
             expect(req.reject).not.toHaveBeenCalled();
@@ -219,7 +199,7 @@ describe('NightgateAdminService', () => {
         it('should reject when sessionId is missing', async () => {
             const handler = registeredHandlers['invalidateSession'];
 
-            const req = createMockRequest({});
+            const req = fakeRequest({}, NO_USER);
             await handler(req);
 
             expect(req.reject).toHaveBeenCalledWith(400, 'sessionId is required');
@@ -230,7 +210,7 @@ describe('NightgateAdminService', () => {
 
             mockDbRun.mockResolvedValueOnce(null);
 
-            const req = createMockRequest({ sessionId: 'nonexistent' });
+            const req = fakeRequest({ sessionId: 'nonexistent' }, NO_USER);
             await handler(req);
 
             expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ status: 404, code: 'SESSION_NOT_FOUND' }));
@@ -244,10 +224,24 @@ describe('NightgateAdminService', () => {
                 isActive: false
             });
 
-            const req = createMockRequest({ sessionId: 'session-123' });
+            const req = fakeRequest({ sessionId: 'session-123' }, NO_USER);
             await handler(req);
 
             expect(req.reject).toHaveBeenCalledWith(409, expect.stringContaining('already inactive'));
+        });
+
+        it('a session another call closed after the read keeps its closing time and is not evicted twice', async () => {
+            const handler = registeredHandlers['invalidateSession'];
+            evictOrder.length = 0;
+            mockDbRun.mockResolvedValueOnce({ sessionId: 'session-7', isActive: true, encryptedViewingKey: 'enc' });
+            mockDbRun.mockResolvedValueOnce(0);
+
+            const req = fakeRequest({ sessionId: 'session-7' }, NO_USER);
+            await handler(req);
+
+            expect(req.reject).toHaveBeenCalledWith(409, expect.stringContaining('already inactive'));
+            expect(mockForgetSessionDerivations).not.toHaveBeenCalled();
+            expect(evictOrder).toEqual([]);
         });
     });
 
@@ -256,9 +250,9 @@ describe('NightgateAdminService', () => {
             const handler = registeredHandlers['invalidateAllSessions'];
             expect(handler).toBeDefined();
 
-            // Now SELECTs the active rows (to evict cached facades) then UPDATEs.
-            mockDbRun.mockResolvedValueOnce([]); // SELECT expiring rows (none to evict)
-            mockDbRun.mockResolvedValueOnce(5);  // UPDATE: 5 sessions invalidated
+            // The handler reads the active sessions first, to evict their facades, then closes them.
+            mockDbRun.mockResolvedValueOnce([]); // no active session holds a facade
+            mockDbRun.mockResolvedValueOnce(5);  // UPDATE: 5 sessions closed
 
             const result = await handler();
             expect(result).toEqual({ invalidated: 5 });
@@ -273,6 +267,7 @@ describe('NightgateAdminService', () => {
             expect(await handler()).toEqual({ invalidated: 2 });
             expect(evictOrder[0]).toBe('update');
             expect(evictOrder.filter(e => e.startsWith('evict:'))).toHaveLength(2);
+            expect(mockForgetSessionDerivations).toHaveBeenCalledWith(['s1', 's2']);
         });
 
         it('should return 0 when no active sessions exist', async () => {
@@ -297,16 +292,16 @@ describe('NightgateAdminService', () => {
             deployedContracts: JSON.stringify(['D']), allowDeploy: true, maxDeploys: 2, deploysUsed: 1, ...over
         });
         beforeEach(() => {
-            for (const k of ENV) delete process.env[k];
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS = 'A,B';
-            process.env.NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES = T;
-            process.env.NIGHTGATE_SPONSOR_ALLOW_DEPLOY = 'true';
-            process.env.NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS = 'true';
+            for (const k of ENV) vi.stubEnv(k, undefined);
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_CONTRACTS', 'A,B');
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOWED_TOKEN_TYPES', T);
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_DEPLOY', 'true');
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_CONTRACT_MINTS', 'true');
         });
-        afterEach(() => { for (const k of ENV) delete process.env[k]; });
+        afterEach(() => { for (const k of ENV) vi.stubEnv(k, undefined); });
 
         it('without a grant: the platform policy and its source', async () => {
-            const req = createMockRequest({}, 'admin-1');
+            const req = fakeRequest({}, ADMIN);
             const result = await registeredHandlers['getSponsorPolicy'](req);
             expect(req.reject).not.toHaveBeenCalled();
             expect(mockDbRun).not.toHaveBeenCalled();
@@ -320,7 +315,7 @@ describe('NightgateAdminService', () => {
 
         it('with a grant: its lists and what the platform policy leaves of them', async () => {
             mockDbRun.mockResolvedValueOnce(grant());
-            const result = await registeredHandlers['getSponsorPolicy'](createMockRequest({ grantId: 'grant-1' }, 'admin-1'));
+            const result = await registeredHandlers['getSponsorPolicy'](fakeRequest({ grantId: 'grant-1' }, ADMIN));
             expect(selectWhereSpy).toHaveBeenCalledWith({ ID: 'grant-1' });
             expect(result).toMatchObject({
                 grant: { grantId: 'grant-1', isActive: true, allowedContracts: ['A'], allowedTokenTypes: [T], deployedContracts: ['D'], allowDeploy: true, maxDeploys: 2, deploysUsed: 1 },
@@ -331,23 +326,23 @@ describe('NightgateAdminService', () => {
 
         it('a used-up deploy budget closes allowDeploy in the effective policy', async () => {
             mockDbRun.mockResolvedValueOnce(grant({ deploysUsed: 2 }));
-            const result = await registeredHandlers['getSponsorPolicy'](createMockRequest({ grantId: 'grant-1' }, 'admin-1'));
+            const result = await registeredHandlers['getSponsorPolicy'](fakeRequest({ grantId: 'grant-1' }, ADMIN));
             expect(result.effective.allowDeploy).toBe(false);
         });
 
         it('says why nothing is left: lists that share nothing, a revoked grant', async () => {
             mockDbRun.mockResolvedValueOnce(grant({ allowedContracts: JSON.stringify(['C']) }));
-            const empty = await registeredHandlers['getSponsorPolicy'](createMockRequest({ grantId: 'grant-1' }, 'admin-1'));
+            const empty = await registeredHandlers['getSponsorPolicy'](fakeRequest({ grantId: 'grant-1' }, ADMIN));
             expect(empty).toMatchObject({ effective: null, effectiveError: expect.stringMatching(/allowedContracts \(C\) share nothing/) });
 
             mockDbRun.mockResolvedValueOnce(grant({ isActive: false }));
-            const revoked = await registeredHandlers['getSponsorPolicy'](createMockRequest({ grantId: 'grant-1' }, 'admin-1'));
+            const revoked = await registeredHandlers['getSponsorPolicy'](fakeRequest({ grantId: 'grant-1' }, ADMIN));
             expect(revoked).toMatchObject({ grant: { isActive: false }, effective: null, effectiveError: 'the grant is revoked or expired' });
         });
 
         it('an unknown grant is 404', async () => {
             mockDbRun.mockResolvedValueOnce(null);
-            const req = createMockRequest({ grantId: 'grant-x' }, 'admin-1');
+            const req = fakeRequest({ grantId: 'grant-x' }, ADMIN);
             await registeredHandlers['getSponsorPolicy'](req);
             expect(req.reject).toHaveBeenCalledWith(404, 'Grant not found');
         });
@@ -356,35 +351,25 @@ describe('NightgateAdminService', () => {
     describe('redecodeFromHeight', () => {
         it('hands the height to the cursor reset and returns its result', async () => {
             mockRedecode.mockResolvedValueOnce({ fromHeight: 100, previousDecodedHeight: 250, blocks: 151, changed: true });
-            const req = createMockRequest({ height: 100 }, 'admin-1');
+            const req = fakeRequest({ height: 100 }, ADMIN);
             const result = await registeredHandlers['redecodeFromHeight'](req);
             expect(mockRedecode).toHaveBeenCalledWith(expect.anything(), 100);
             expect(result).toEqual({ fromHeight: 100, previousDecodedHeight: 250, blocks: 151, changed: true });
             expect(req.reject).not.toHaveBeenCalled();
         });
 
-        it('a refused height is a 400 with the reason', async () => {
-            mockRedecode.mockRejectedValueOnce(new RedecodeError('height must be a non-negative integer'));
-            const req = createMockRequest({ height: -1 }, 'admin-1');
-            await registeredHandlers['redecodeFromHeight'](req);
-            expect(req.reject).toHaveBeenCalledWith(400, 'height must be a non-negative integer');
-        });
-
-        it('anything else stays an error', async () => {
-            mockRedecode.mockRejectedValueOnce(new Error('database gone'));
-            const req = createMockRequest({ height: 1 }, 'admin-1');
-            await expect(registeredHandlers['redecodeFromHeight'](req)).rejects.toThrow('database gone');
+        it('a refusal of the cursor reset reaches the caller as it is', async () => {
+            const refused = new Error('the index has no sync state yet');
+            mockRedecode.mockRejectedValueOnce(refused);
+            const req = fakeRequest({ height: 1 }, ADMIN);
+            await expect(registeredHandlers['redecodeFromHeight'](req)).rejects.toBe(refused);
             expect(req.reject).not.toHaveBeenCalled();
         });
     });
 
     describe('getJobStats', () => {
-        /**
-         * The three aggregates the handler issues, in order: counts per status,
-         * counts per error code, the oldest pending job. They are computed in
-         * SQL rather than by pulling the window's rows into the process, which
-         * at a high job rate would be millions of records per poll.
-         */
+        /** The handler's three aggregates in order: counts per status, counts per error code, the oldest pending job.
+         *  They are computed in SQL, so no window of rows is pulled into the process. */
         function aggregates(oldestPendingAgeMs: number | null = 300_000) {
             mockDbRun
                 .mockResolvedValueOnce([
@@ -393,7 +378,7 @@ describe('NightgateAdminService', () => {
                     { status: 'pending', count: 2 }
                 ])
                 .mockResolvedValueOnce([
-                    { errorCode: 'SubmissionError', count: 1 },
+                    { errorCode: 'UNKNOWN_ERROR', count: 1 },
                     { errorCode: '1010/188', count: 2 }
                 ])
                 .mockResolvedValueOnce(oldestPendingAgeMs === null ? null : { createdAt: new Date(Date.now() - oldestPendingAgeMs).toISOString() });
@@ -401,7 +386,7 @@ describe('NightgateAdminService', () => {
 
         it('counts by status and ranks the error codes that are piling up', async () => {
             aggregates();
-            const result: any = await registeredHandlers['getJobStats'](createMockRequest({}, 'admin-1'));
+            const result: any = await registeredHandlers['getJobStats'](fakeRequest({}, ADMIN));
 
             expect(result.total).toBe(7);
             expect(result.byStatus).toEqual([
@@ -416,14 +401,15 @@ describe('NightgateAdminService', () => {
 
         it('aggregates in the database instead of loading the window', async () => {
             aggregates();
-            await registeredHandlers['getJobStats'](createMockRequest({}, 'admin-1'));
-            // Three grouped queries, not one row-by-row read.
-            expect(mockDbRun).toHaveBeenCalledTimes(3);
+            await registeredHandlers['getJobStats'](fakeRequest({}, ADMIN));
+            expect(mockDbRun.mock.calls.map(([query]) => query)).toEqual([
+                { groupedBy: 'status' }, { groupedBy: 'errorCode' }, { orderedBy: 'createdAt' }
+            ]);
         });
 
         it('ages the OLDEST queued job', async () => {
             aggregates(300_000);
-            const result: any = await registeredHandlers['getJobStats'](createMockRequest({}, 'admin-1'));
+            const result: any = await registeredHandlers['getJobStats'](fakeRequest({}, ADMIN));
             expect(result.oldestQueuedSeconds).toBeGreaterThanOrEqual(290);
             expect(result.oldestQueuedSeconds).toBeLessThan(320);
             // A job queued before the window is the one that matters, so this read has no window.
@@ -432,14 +418,14 @@ describe('NightgateAdminService', () => {
 
         it('reports zero queue age when nothing is pending', async () => {
             aggregates(null);
-            const result: any = await registeredHandlers['getJobStats'](createMockRequest({}, 'admin-1'));
+            const result: any = await registeredHandlers['getJobStats'](fakeRequest({}, ADMIN));
             expect(result.oldestQueuedSeconds).toBe(0);
         });
 
         it('defaults to 24 hours and clamps the window at both ends', async () => {
             mockDbRun.mockResolvedValue([]);
             const call = async (windowHours?: number) =>
-                (await registeredHandlers['getJobStats'](createMockRequest({ windowHours }, 'admin-1'))) as any;
+                (await registeredHandlers['getJobStats'](fakeRequest({ windowHours }, ADMIN))) as any;
 
             expect((await call()).windowHours).toBe(24);
             expect((await call(0)).windowHours).toBe(24);   // 0 is falsy → default
@@ -449,7 +435,7 @@ describe('NightgateAdminService', () => {
 
         it('survives an empty queue', async () => {
             mockDbRun.mockResolvedValue([]);
-            const result: any = await registeredHandlers['getJobStats'](createMockRequest({}, 'admin-1'));
+            const result: any = await registeredHandlers['getJobStats'](fakeRequest({}, ADMIN));
             expect(result).toMatchObject({ total: 0, byStatus: [], topErrors: [] });
         });
     });

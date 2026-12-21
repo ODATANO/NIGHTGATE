@@ -1,66 +1,40 @@
-/**
- * The worker pool of srv/midnight/wallet-worker-client.ts: a wallet always lands in the same
- * worker, a pool sponsor can get a worker of its own, a call that needs two wallets in two
- * workers is refused before any work, and one worker's crash takes only its own wallets with it.
- */
-
-import { EventEmitter } from 'node:events';
-
-class FakeWorker extends EventEmitter {
-    sent: any[] = [];
-    terminated = false;
-    constructor(public readonly entry: string, public readonly opts?: any) {
-        super();
-        setImmediate(() => this.emit('message', { kind: 'ready' }));
-    }
-    postMessage(msg: any): void {
-        this.sent.push(msg);
-        if (msg?.kind === 'rpc' && msg.port) {
-            // answers every call with the worker id it ran in, unless a test holds the port
-            if (!held.has(msg.method)) setImmediate(() => msg.port.postMessage({ ok: true, result: { ranIn: this.opts?.workerData?.workerId, method: msg.method } }));
-        }
-    }
-    async terminate(): Promise<void> { this.terminated = true; this.emit('exit', 0); }
-    off(event: string, listener: (...args: any[]) => void): this { return this.removeListener(event, listener); }
-}
-const held = new Set<string>();
-const workers: FakeWorker[] = [];
+/** The worker pool of srv/midnight/wallet-worker-client.ts: a wallet always lands in the same worker, a pool sponsor can get its own,
+ *  a call that needs wallets in two workers is refused before any work, and a crash takes only that worker's wallets. */
 
 vi.mock('node:worker_threads', async () => {
-    const actual = await vi.importActual('node:worker_threads');
-    return {
-        ...actual,
-        Worker: class {
-            constructor(entry: string, opts?: unknown) {
-                const w = new FakeWorker(entry, opts);
-                workers.push(w);
-                return w as any;
-            }
-        }
-    };
+    const { workerThreadsWithFakeWorker } = await vi.importActual<typeof import('../fixtures/fake-worker')>('../fixtures/fake-worker');
+    return workerThreadsWithFakeWorker(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
 
 import {
     __resetWalletWorkerForTests, assignDedicatedWorker, getWalletWorkerStatus, onWorkerGone, setStateSaveSink,
     startWalletWorker, stopWalletWorker, walletGetBalance, walletGetSyncProgress, walletInit, walletSponsorUnboundTx, walletSubmitContractCall,
-    walletWorkerPoolConfig, workerIdFor
+    walletWaitForSyncedState, walletWorkerPoolConfig, workerIdFor, type WalletInitArgs
 } from '../../srv/midnight/wallet-worker-client';
 import { isNightgateError } from '../../srv/utils/errors';
+import { fakeWorkers } from '../fixtures/fake-worker';
+
+const workers = fakeWorkers.all;
+/** Methods whose calls stay unanswered. Every other call answers with the worker it ran in. */
+const held = new Set<string>();
 
 const byId = (id: string) => workers.find(w => w.opts?.workerData?.workerId === id);
 const flush = () => new Promise(r => setImmediate(r));
+const initArgs = (sessionId: string): WalletInitArgs => ({
+    sessionId, seedHex: 'ab'.repeat(64), networkId: 'preprod',
+    indexerHttpUrl: 'http://indexer', indexerWsUrl: 'ws://indexer', proofServerUrl: 'http://prover', relayUrl: 'ws://relay'
+});
 
 describe('wallet worker pool', () => {
     beforeEach(() => {
         __resetWalletWorkerForTests();
-        workers.length = 0;
+        fakeWorkers.reset();
+        fakeWorkers.respond = (message, worker) => held.has(message.method)
+            ? undefined
+            : { ok: true, result: { ranIn: worker.opts.workerData?.workerId, method: message.method } };
         held.clear();
-        delete process.env.NIGHTGATE_WALLET_WORKERS;
-        delete process.env.NIGHTGATE_SPONSOR_WORKERS;
-    });
-    afterEach(() => {
-        delete process.env.NIGHTGATE_WALLET_WORKERS;
-        delete process.env.NIGHTGATE_SPONSOR_WORKERS;
+        vi.stubEnv('NIGHTGATE_WALLET_WORKERS', undefined);
+        vi.stubEnv('NIGHTGATE_SPONSOR_WORKERS', undefined);
     });
 
     it('defaults to one shared worker: every wallet routes to user-0', () => {
@@ -73,7 +47,7 @@ describe('wallet worker pool', () => {
     });
 
     it('with several user workers a wallet always lands in the same one, and calls without a wallet in the first', () => {
-        process.env.NIGHTGATE_WALLET_WORKERS = '3';
+        vi.stubEnv('NIGHTGATE_WALLET_WORKERS', '3');
         const keys = Array.from({ length: 40 }, (_, i) => `acct-${i}`);
         const first = keys.map(workerIdFor);
         expect(keys.map(workerIdFor)).toEqual(first);
@@ -83,7 +57,7 @@ describe('wallet worker pool', () => {
     });
 
     it('a dedicated sponsor gets a worker of its own; a wallet that already lives somewhere keeps its worker', async () => {
-        process.env.NIGHTGATE_SPONSOR_WORKERS = 'dedicated';
+        vi.stubEnv('NIGHTGATE_SPONSOR_WORKERS', 'dedicated');
         await startWalletWorker();
         // the first user worker reports a wallet; it is not moved afterwards
         byId('user-0')!.emit('message', { kind: 'sync-progress', sessionId: 'acct-resident', snapshot: { sessionId: 'acct-resident', caughtUp: true, label: 'r', updatedAt: 'now' } });
@@ -102,22 +76,45 @@ describe('wallet worker pool', () => {
         expect(status.running).toBe(true);
     });
 
+    it('a wallet whose build was sent keeps that worker, also before it reports progress', async () => {
+        vi.stubEnv('NIGHTGATE_SPONSOR_WORKERS', 'dedicated');
+        await startWalletWorker();
+        const key = 'sponsor-cccccccccccccccccccc';
+        held.add('init');
+        const building = walletInit(initArgs(key)).catch(e => e);
+        await flush();
+        expect(byId('user-0')!.sent.filter(m => m.kind === 'rpc').map(m => m.method)).toEqual(['init']);
+
+        assignDedicatedWorker(key);
+        expect(workerIdFor(key)).toBe('user-0');
+        const r: any = await walletGetBalance({ sessionId: key });
+        expect(r.ranIn).toBe('user-0');
+        expect(workers).toHaveLength(1);
+        expect(getWalletWorkerStatus().workers).toEqual([{ id: 'user-0', running: true, inFlightRpcs: 1, facades: [key] }]);
+
+        // The wallet goes with its worker. Only then it can get a worker of its own.
+        byId('user-0')!.emit('exit', 1);
+        expect(await building).toBeInstanceOf(Error);
+        assignDedicatedWorker(key);
+        expect(workerIdFor(key)).toBe('sponsor-sponsor-cccccccc');
+    });
+
     it('a bound call whose sponsor lives in another worker is refused with 412 before anything runs', async () => {
-        process.env.NIGHTGATE_SPONSOR_WORKERS = 'dedicated';
+        vi.stubEnv('NIGHTGATE_SPONSOR_WORKERS', 'dedicated');
         await startWalletWorker();
         assignDedicatedWorker('sponsor-b');
         const call = walletSubmitContractCall({
-            sessionId: 'acct-user', proxyId: 'p', contractName: 'c', registration: { artifactPath: 'a', privateStateId: 'ps', zkConfigPath: 'z' },
+            sessionId: 'acct-user', proxyId: 'p', contractName: 'c', registration: { artifactPath: 'a', artifactDigest: 'ab'.repeat(32), privateStateId: 'ps', zkConfigPath: 'z' },
             contractAddress: 'addr', circuit: 'x', args: [], indexerHttpUrl: 'h', indexerWsUrl: 'w', proofServerUrl: 'p', networkId: 'preprod',
             sponsorSessionId: 'sponsor-b'
-        } as any);
+        });
         await expect(call).rejects.toSatisfy((e: unknown) => isNightgateError(e) && e.code === 'PRECONDITION_FAILED' && /NIGHTGATE_SPONSOR_WORKERS=shared/.test(e.message));
         expect(workers).toHaveLength(1);
         expect(byId('user-0')!.sent.filter(m => m.kind === 'rpc')).toHaveLength(0);
     });
 
     it('with two user workers, two wallets in different workers run side by side', async () => {
-        process.env.NIGHTGATE_WALLET_WORKERS = '2';
+        vi.stubEnv('NIGHTGATE_WALLET_WORKERS', '2');
         await startWalletWorker();
         const keys = ['acct-1', 'acct-2', 'acct-3', 'acct-4', 'acct-5'];
         const other = keys.find(k => workerIdFor(k) === 'user-1')!;
@@ -132,7 +129,7 @@ describe('wallet worker pool', () => {
     });
 
     it("one worker's crash clears only its wallets and rejects only its calls", async () => {
-        process.env.NIGHTGATE_WALLET_WORKERS = '2';
+        vi.stubEnv('NIGHTGATE_WALLET_WORKERS', '2');
         await startWalletWorker();
         const keys = ['acct-1', 'acct-2', 'acct-3', 'acct-4', 'acct-5'];
         const inZero = keys.find(k => workerIdFor(k) === 'user-0')!;
@@ -144,7 +141,7 @@ describe('wallet worker pool', () => {
         byId('user-1')!.emit('message', { kind: 'sync-progress', sessionId: inOne, snapshot: { sessionId: inOne, caughtUp: true, label: 'o', updatedAt: 'now' } });
 
         held.add('waitForSyncedState');
-        const stuckInOne = walletInit({ sessionId: inOne } as any).catch(e => e);
+        const stuckInOne = walletWaitForSyncedState(inOne).catch(e => e);
         const stuckInZero = walletGetBalance({ sessionId: inZero }).then(() => 'answered');
         await flush();
         byId('user-1')!.emit('exit', 1);
@@ -167,7 +164,7 @@ describe('wallet worker pool', () => {
     });
 
     it('a full stop sends one stop notice per worker, also for a worker that crashed before', async () => {
-        process.env.NIGHTGATE_WALLET_WORKERS = '2';
+        vi.stubEnv('NIGHTGATE_WALLET_WORKERS', '2');
         await startWalletWorker();
         const inOne = ['acct-1', 'acct-2', 'acct-3', 'acct-4', 'acct-5'].find(k => workerIdFor(k) === 'user-1')!;
         await walletGetBalance({ sessionId: inOne }); // starts user-1

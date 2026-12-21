@@ -1,14 +1,12 @@
 // Disclosure grants, reindexing and grantee identities.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
-import { getNightgateConfig } from '../../utils/nightgate-config';
+import { getNightgateConfig, getConfiguredGranteeBinding, isSelfServiceGranteeRegistrationAllowed } from '../../utils/nightgate-config';
 import { startJob } from '../background-jobs';
 import { vaultRef, liveProviderConfigured } from '../verify-state';
 import { deriveGranteeId } from '../grantee-identity';
-import { getConfiguredGranteeBinding, isSelfServiceGranteeRegistrationAllowed } from '../../utils/nightgate-config';
 import { DisclosureGrants, GranteeIdentities, type DisclosureGrant, type GranteeIdentity } from '#cds-models/midnight';
 import { grantDisclosure, revokeDisclosure, reindexDisclosures, registerGranteeIdentity } from '#cds-models/NightgateService';
-import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission } from './common';
+import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import { errorMessage } from '../../utils/errors';
 import { checkRateClass } from '../../utils/rate-classes';
@@ -111,13 +109,13 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
                         op: 'grantDisclosure', disclosureGrantId, payloadHash: payloadHashLc, attesterId,
                         grantee: granteeLc, level: levelNum, contractAddress: contractAddressLc,
                         contractName: compiledRef, sponsorSessionId: sponsor?.sponsorSessionId
-                    }
+                    } satisfies ContractCommandV1
                 });
             } catch (err) {
-                // No job was started, so remove the row written above.
+                // No job was started. Undo the write above: a row that existed gets the pending level it had.
                 if (existingGrant) {
                     await db.run(UPDATE.entity(DisclosureGrants)
-                        .set({ pendingLevel: null, modifiedAt: new Date().toISOString() })
+                        .set({ pendingLevel: existingGrant.pendingLevel ?? null, modifiedAt: new Date().toISOString() })
                         .where({ ID: disclosureGrantId, pendingLevel: levelNum }));
                 } else {
                     await db.run(DELETE.from(DisclosureGrants).where({ ID: disclosureGrantId }));
@@ -179,7 +177,7 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
                     op: 'revokeDisclosure', payloadHash: payloadHashLc, attesterId, grantee: granteeLc,
                     contractAddress: contractAddressLc, contractName: compiledRef,
                     sponsorSessionId: sponsor?.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             });
 
             return { jobId: job.jobId, status: job.status };

@@ -1,61 +1,44 @@
 /**
- * Tests for srv/submission/background-jobs.ts.
- *
- * Uses the same hand-rolled in-memory `cds` mock pattern as
- * `wallet-sync-state-store.test.ts`: queries are tagged with `kind` and the
- * mock dispatches against a Map. Tests wait for the detached worker's
- * `setImmediate` dispatch by flushing the event loop.
+ * background-jobs.ts with its scheduler, store and reconciliation, against an in-memory `cds` mock that runs tagged queries on a Map.
  */
 
 import { AsyncLocalStorage } from 'async_hooks';
+import { randomUUID } from 'node:crypto';
+import type { BackgroundJob } from '#cds-models/midnight';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
+import { jobRow } from '../fixtures/job-rows';
 
 // ---- In-memory store -------------------------------------------------------
 
-type Row = {
-    ID: string;
-    kind: string;
-    sessionId: string | null;
-    status: 'pending' | 'running' | 'external_execution' | 'submitted' | 'reconciliation_required' | 'succeeded' | 'failed';
-    idempotencyKey: string | null;
-    request: string | null;
-    payloadFingerprint?: string | null;
-    commandVersion?: number | null;
-    command?: string | null;
-    commandEncoding?: string | null;
-    requestedBy?: string | null;
-    grantId?: string | null;
-    parentJobId?: string | null;
-    workflowStep?: string | null;
-    result: string | null;
-    errorCode: string | null;
-    errorMessage: string | null;
-    startedAt: string | null;
-    queuedAt?: string | null;
-    externalExecutionAt?: string | null;
-    submittedAt?: string | null;
-    finishedAt: string | null;
-    attempt?: number;
-    maxAttempts?: number;
-    leaseOwner?: string | null;
-    leaseExpiresAt?: string | null;
-    heartbeatAt?: string | null;
-    submissionId?: string | null;
-    txId?: string | null;
-    txHash?: string | null;
-    chainStatus?: 'pending' | 'success' | 'failure' | 'dropped' | null;
-    chainFinalizedAt?: string | null;
-    createdAt: string;
-    modifiedAt: string;
-};
+type Row = BackgroundJob;
 
 const rows = new Map<string, Row>();
 const evidenceTables = new Map<string, any[]>([
     ['midnight.PendingSubmissions', []],
-    ['midnight.AgentGrants', []],
-    ['midnight.Transactions', []],
-    ['midnight.TransactionResults', []]
+    ['midnight.AgentGrants', []]
 ]);
+
+function putJob(ID: string, patch: Partial<Row> = {}): Row {
+    const row = jobRow(ID, patch);
+    rows.set(ID, row);
+    return row;
+}
+
+/** The columns of a finished job of a kind that submits a transaction. */
+// A finalizer that names what the evidence carries, so a test sees what the store hands it.
+function registerEvidenceFinalizer(kind: string): void {
+    registerBackgroundJobReconciliationFinalizer(kind, 1, async (_command, _job, evidence) => ({
+        txId: evidence.txId, txHash: evidence.txHash, contractAddress: evidence.contractAddress, circuits: evidence.circuits
+    }));
+}
+
+function settledJob(patch: Partial<Row> = {}): Partial<Row> {
+    const now = new Date().toISOString();
+    return { kind: 'submitContractCall', status: 'succeeded', request: '{}', result: '{}', startedAt: now, finishedAt: now, ...patch };
+}
+
+// The columns the table declares not null without a default. The database refuses an insert without them.
+const REQUIRED_JOB_COLUMNS = ['kind', 'sessionId', 'commandVersion', 'command', 'commandEncoding', 'requestedBy'] as const;
 
 function matchesWhere(row: any, where: Record<string, unknown>): boolean {
     for (const [k, v] of Object.entries(where || {})) {
@@ -140,41 +123,12 @@ const runMock = vi.hoisted(() => (vi.fn(async (q: any) => {
                 }
             }
         }
+        for (const column of REQUIRED_JOB_COLUMNS) {
+            if (entry[column] == null) throw new Error(`NOT NULL constraint failed: midnight_BackgroundJobs.${column}`);
+        }
+        const given = Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
         const now = new Date().toISOString();
-        const row: Row = {
-            ID:             entry.ID,
-            kind:           entry.kind,
-            sessionId:      entry.sessionId ?? null,
-            status:         entry.status ?? 'pending',
-            idempotencyKey: entry.idempotencyKey ?? null,
-            request:        entry.request ?? null,
-            payloadFingerprint: entry.payloadFingerprint ?? null,
-            commandVersion: entry.commandVersion ?? null,
-            command: entry.command ?? null,
-            commandEncoding: entry.commandEncoding ?? null,
-            requestedBy: entry.requestedBy ?? null,
-            grantId: entry.grantId ?? null,
-            parentJobId: entry.parentJobId ?? null,
-            workflowStep: entry.workflowStep ?? null,
-            result:         entry.result ?? null,
-            errorCode:      entry.errorCode ?? null,
-            errorMessage:   entry.errorMessage ?? null,
-            startedAt:      entry.startedAt ?? null,
-            queuedAt:       entry.queuedAt ?? null,
-            externalExecutionAt: entry.externalExecutionAt ?? null,
-            submittedAt:    entry.submittedAt ?? null,
-            finishedAt:     entry.finishedAt ?? null,
-            attempt:        entry.attempt ?? 0,
-            maxAttempts:    entry.maxAttempts ?? 1,
-            leaseOwner:     entry.leaseOwner ?? null,
-            leaseExpiresAt: entry.leaseExpiresAt ?? null,
-            heartbeatAt:    entry.heartbeatAt ?? null,
-            submissionId:   entry.submissionId ?? null,
-            txId:           entry.txId ?? null,
-            txHash:         entry.txHash ?? null,
-            createdAt:      now,
-            modifiedAt:     now
-        };
+        const row: Row = { ...jobRow(entry.ID), attempt: 0, ...given, createdAt: now, modifiedAt: now };
         rows.set(row.ID, row);
         return undefined;
     }
@@ -212,44 +166,11 @@ const runMock = vi.hoisted(() => (vi.fn(async (q: any) => {
 
 // ---- cds mock --------------------------------------------------------------
 
-vi.mock('@sap/cds', () => {
-    const SELECT: any = {
-        from: vi.fn((entity: any) => {
-            const obj: any = { kind: 'select', entity, columns: undefined, where: {}, also: [], orderBy: undefined, limitValue: undefined };
-            obj.columns  = vi.fn((...cols: string[]) => { obj.columns = cols.flat(); return obj; });
-            obj.where    = vi.fn((where: Record<string, unknown>) => { obj.where = where; return obj; });
-            obj.and      = vi.fn((condition: unknown) => { obj.also.push(condition); return obj; });
-            obj.orderBy  = vi.fn((ob: string) => { obj.orderBy = ob; return obj; });
-            obj.limit    = vi.fn((value: number) => { obj.limitValue = value; return obj; });
-            return obj;
-        }),
-        one: {
-            from: vi.fn((entity: any) => {
-                const obj: any = { kind: 'selectOne', entity, where: {}, orderBy: undefined };
-                obj.columns = vi.fn((...cols: string[]) => { obj.columns = cols.flat(); return obj; });
-                obj.where   = vi.fn((where: Record<string, unknown>) => { obj.where = where; return obj; });
-                obj.orderBy = vi.fn((ob: string) => { obj.orderBy = ob; return obj; });
-                return obj;
-            })
-        }
-    };
-    const INSERT = {
-        into: vi.fn((entity: any) => ({
-            entries: vi.fn((entry: Record<string, unknown>) => ({ kind: 'insert', entity, entry }))
-        }))
-    };
-    const UPDATE = {
-        entity: vi.fn((entity: any) => ({
-            set: vi.fn((set: Record<string, unknown>) => ({
-                where: vi.fn((where: Record<string, unknown>) => ({ kind: 'update', entity, set, where }))
-            }))
-        }))
-    };
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog, taggedQl } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
+    const { SELECT, INSERT, UPDATE } = taggedQl();
 
-    // db.tx(fn) → just call fn with db (fresh "transaction" semantics; for the
-    // helper, the tx wrapper is purely a context-isolation device, so the mock
-    // can collapse it to a passthrough). db.tx(context) → the pinned runner
-    // handle CAP returns for an ambient request tx.
+    // db.tx(fn) calls fn with the same handle. db.tx(context) returns that handle, like CAP's runner of a request transaction.
     const dbHandle: any = {
         run: runMock,
         tx: (arg: any) => {
@@ -258,17 +179,11 @@ vi.mock('@sap/cds', () => {
         }
     };
 
-    const logHandle = { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() };
     const cds: any = {
         ql: { SELECT, INSERT, UPDATE },
         connect: { to: vi.fn(async () => dbHandle) },
-        log: vi.fn(() => logHandle),
-        env: { requires: {} },
-        spawn: vi.fn((_opts: any, fn: any) => {
-            const cb = typeof _opts === 'function' ? _opts : fn;
-            setImmediate(() => { cb().catch(() => undefined); });
-            return { on: vi.fn() };
-        })
+        log: mockedCdsLog(),
+        env: { requires: {} }
     };
     cds.default = cds;
     return cds;
@@ -303,13 +218,26 @@ import {
     declareJobKind
 } from '../../srv/submission/background-jobs';
 import { JOB_KIND_TRAITS, LIGHT_KIND } from '../../srv/submission/job-kinds';
+import { classifySubmissionError } from '../../srv/submission/TransactionSubmitter';
 import { __setLockContentionBackoffForTests } from '../../srv/submission/db-write-retry';
 import { encrypt as encryptAtRest, getEncryptionKey } from '../../srv/utils/crypto';
 import { jobCommandBinding } from '../../srv/utils/envelope-bindings';
-import { reportExternalExecution, reportExternalSubmission } from '../../srv/submission/job-execution-context';
+import { reportExternalExecution, reportSubmitted } from '../../srv/submission/job-execution-context';
 
-async function flushSpawn(): Promise<void> {
-    // Two ticks: setImmediate (spawn dispatch) → microtasks (the async body).
+// The function each test job runs, found by the token in its stored command.
+const workOf = new Map<string, () => unknown>();
+
+/** Starts a job whose processor runs `work`. The job carries a stored command like every job of the server. */
+function startWorkJob(args: Omit<Parameters<typeof startJob>[0], 'command' | 'commandVersion' | 'requestedBy'> & { requestedBy?: string; work: () => unknown }) {
+    const { work, requestedBy, ...rest } = args;
+    const token = randomUUID();
+    workOf.set(token, work);
+    registerBackgroundJobProcessor(rest.kind, 1, JOB_KIND_TRAITS[rest.kind] ?? LIGHT_KIND, async (command) => workOf.get((command as { work: string }).work)!());
+    return startJob({ ...rest, requestedBy: requestedBy ?? 'alice', commandVersion: 1, command: { op: 'testWork', work: token } });
+}
+
+/** Lets a started job run: its dispatch waits for setImmediate, and its body takes a few more turns. */
+async function flushJobs(): Promise<void> {
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
@@ -317,6 +245,7 @@ async function flushSpawn(): Promise<void> {
 
 beforeEach(() => {
     rows.clear();
+    workOf.clear();
     for (const table of evidenceTables.values()) table.length = 0;
     runMock.mockClear();
     lockInjector.failUpdates = 0;
@@ -326,9 +255,9 @@ beforeEach(() => {
     for (const [kind, traits] of Object.entries(JOB_KIND_TRAITS)) declareJobKind(kind, traits);
 });
 
-// ---- startJob: insert + spawn + transitions --------------------------------
+// ---- startJob: admission, dispatch and status transitions -----------------
 
-describe('startJob: insert row + return jobId', () => {
+describe('startJob: admission, dispatch and status transitions', () => {
     test('refuses an idempotency key longer than the column before writing anything', async () => {
         registerBackgroundJobProcessor('keyedKind', 1, LIGHT_KIND, async () => ({ ok: true }));
         const before = rows.size;
@@ -353,7 +282,7 @@ describe('startJob: insert row + return jobId', () => {
             kind: 'grantedKind', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { op: 'y' }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(granted.jobId)?.grantId).toBe('grant-7');
         expect(rows.get(plain.jobId)?.grantId).toBeNull();
 
@@ -364,7 +293,7 @@ describe('startJob: insert row + return jobId', () => {
         const childPromise = runChildCommand({
             parent, kind: 'childOfGrant', step: 'one', commandVersion: 1, request: {}, command: { op: 'submit' }
         });
-        await flushSpawn();
+        await flushJobs();
         await childPromise;
         const child = [...rows.values()].find(r => r.parentJobId === 'parent-granted');
         expect(child?.grantId).toBe('grant-7');
@@ -378,7 +307,7 @@ describe('startJob: insert row + return jobId', () => {
             kind: 'partialWorkflow', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { op: 'workflow' }
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(rows.get(ret.jobId)).toMatchObject({
             status: 'reconciliation_required',
@@ -401,9 +330,10 @@ describe('startJob: insert row + return jobId', () => {
             parent, kind: 'childStep', step: 'one', commandVersion: 1,
             request: { step: 'one' }, command: { op: 'submit' }
         });
-        await flushSpawn();
+        await flushJobs();
         await firstPromise;
 
+        __setLockContentionBackoffForTests([0, 0, 0, 0, 0]);
         lockInjector.failInserts = 99;
         try {
             await expect(runChildCommand({
@@ -422,6 +352,7 @@ describe('startJob: insert row + return jobId', () => {
         const parent = {
             ID: 'parent-clean', kind: 'workflow', sessionId: 'sess-1', requestedBy: 'alice', commandVersion: 1
         } as any;
+        __setLockContentionBackoffForTests([0, 0, 0, 0, 0]);
         lockInjector.failInserts = 99;
         try {
             await expect(runChildCommand({
@@ -445,7 +376,7 @@ describe('startJob: insert row + return jobId', () => {
             request: { step: 'submit-one' }, command: { op: 'submit' }
         };
         const firstPromise = runChildCommand(args);
-        await flushSpawn();
+        await flushJobs();
         const first = await firstPromise;
         const second = await runChildCommand(args);
 
@@ -463,7 +394,7 @@ describe('startJob: insert row + return jobId', () => {
             kind: 'durableTest', sessionId: 'sess-1', requestedBy: 'alice',
             request: { value: 7 }, commandVersion: 1, command: { value: 7 }
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(processor).toHaveBeenCalledWith({ value: 7 }, expect.objectContaining({
             ID: ret.jobId, commandVersion: 1, requestedBy: 'alice'
@@ -482,13 +413,13 @@ describe('startJob: insert row + return jobId', () => {
         const persisted = rows.get(ret.jobId)!;
         expect(persisted.commandEncoding).toBe('aes-gcm-v1');
         expect(persisted.command).not.toContain('top-secret-value');
-        await flushSpawn();
+        await flushJobs();
         expect(processor).toHaveBeenCalledWith({ privateState: 'top-secret-value' }, expect.anything());
     });
-    test('returns { jobId, status: "pending" } and inserts a row before spawn runs', async () => {
+    test('returns { jobId, status: "pending" } and inserts a row before the job runs', async () => {
         const work = vi.fn(async () => ({ txId: 'tx-123' }));
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   { receiverAddress: 'addr', amount: '100' },
@@ -504,21 +435,21 @@ describe('startJob: insert row + return jobId', () => {
         expect(row.sessionId).toBe('sess-1');
         expect(row.request).toBe(JSON.stringify({ receiverAddress: 'addr', amount: '100' }));
         expect(row.payloadFingerprint).toMatch(HEX64_RE);
-        // Work has NOT started yet; spawn dispatches via setImmediate.
+        // The job starts on setImmediate, after this call returned.
         expect(work).not.toHaveBeenCalled();
     });
 
-    test('transitions pending → running → succeeded after spawn completes', async () => {
+    test('transitions pending → running → succeeded once the job ran', async () => {
         const work = vi.fn(async () => ({ ok: true, value: 42 }));
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   { receiverAddress: 'addr', amount: '100' },
             work
         });
 
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('succeeded');
@@ -532,14 +463,14 @@ describe('startJob: insert row + return jobId', () => {
         const err: any = new Error('Transaction pool full: 1016 Immediately Dropped');
         const work = vi.fn(async () => { throw err; });
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
             work
         });
 
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('failed');
@@ -548,17 +479,17 @@ describe('startJob: insert row + return jobId', () => {
         expect(row.finishedAt).toBeTruthy();
     });
 
-    test('unknown errors get a non-retryable default classification', async () => {
+    test('an unknown error fails the job as UNKNOWN_ERROR', async () => {
         const work = vi.fn(async () => { throw new Error('something exotic'); });
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
             work
         });
 
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('failed');
@@ -569,48 +500,91 @@ describe('startJob: insert row + return jobId', () => {
     test('BigInt return values serialize cleanly into result', async () => {
         const work = vi.fn(async () => ({ amount: 12345678901234567890n }));
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
             work
         });
 
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('succeeded');
         expect(JSON.parse(row.result!)).toEqual({ amount: '12345678901234567890' });
     });
 
+    test('runs work outside the caller async context', async () => {
+        const requestContext = new AsyncLocalStorage<string>();
+        let contextSeenByWork: string | undefined;
+
+        const ret = await requestContext.run('request-transaction', () => startWorkJob({
+            kind: 'sendToken',
+            sessionId: 'sess-1',
+            request: {},
+            work: async () => {
+                contextSeenByWork = requestContext.getStore();
+                await Promise.resolve();
+                expect(requestContext.getStore()).toBeUndefined();
+                return { ok: true };
+            }
+        }));
+
+        await flushJobs();
+
+        expect(contextSeenByWork).toBeUndefined();
+        expect(rows.get(ret.jobId)?.status).toBe('succeeded');
+    });
+
+    test('does not execute work when the guarded pending claim affects zero rows', async () => {
+        const work = vi.fn(async () => ({ ok: true }));
+        const ret = await startWorkJob({ kind: 'sendToken', sessionId: 'sess-1', request: {}, work });
+        Object.assign(rows.get(ret.jobId)!, { status: 'running', leaseOwner: 'another-worker' });
+
+        await flushJobs();
+
+        expect(work).not.toHaveBeenCalled();
+        expect(rows.get(ret.jobId)).toMatchObject({ status: 'running', leaseOwner: 'another-worker' });
+    });
+
+    test('throws when kind or sessionId is missing', async () => {
+        const base = { request: {}, requestedBy: 'alice', commandVersion: 1, command: { op: 'x' } };
+        await expect(startJob({ ...base, kind: '', sessionId: 'x' })).rejects.toThrow(/kind/);
+        await expect(startJob({ ...base, kind: 'k', sessionId: '' })).rejects.toThrow(/sessionId/);
+    });
+});
+
+// ---- the external-effect boundary -------------------------------------------
+
+describe('the external-effect boundary and live failures', () => {
     test('persists an external submission handle before the work completes', async () => {
         let release!: () => void;
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'deployContract',
             sessionId: 'sess-1',
             request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-1' });
-                await reportExternalSubmission({ submissionId: 'sub-1', txId: '00abc' });
+                await reportSubmitted({ submissionId: 'sub-1', txId: '00abc' });
                 // A later report with the hash alone keeps the identifier announced before.
-                await reportExternalSubmission({ submissionId: 'sub-1', txHash: '0xabc' });
+                await reportSubmitted({ submissionId: 'sub-1', txHash: '0xabc' });
                 await new Promise<void>(resolve => { release = resolve; });
                 return { ok: true };
             }
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(rows.get(ret.jobId)).toMatchObject({
             status: 'submitted', submissionId: 'sub-1', txId: '00abc', txHash: '0xabc'
         });
         release();
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)?.status).toBe('succeeded');
     });
 
     test('a SECOND reportExternalExecution in one job hits the one-external-submission invariant, not "Lease lost"', async () => {
         let secondCallError: unknown;
-        await startJob({
+        await startWorkJob({
             kind: 'deployContract', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-first' });
@@ -623,14 +597,14 @@ describe('startJob: insert row + return jobId', () => {
                 return { ok: true };
             }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(String((secondCallError as Error)?.message)).toMatch(/at most one external submission/);
         expect(String((secondCallError as Error)?.message)).not.toMatch(/Lease lost/);
     });
 
     test('a genuinely lost lease at the external-effect boundary reports "Lease lost"', async () => {
         let boundaryError: unknown;
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'deployContract', sessionId: 'sess-1', request: {},
             work: async () => {
                 // Simulate another worker taking over before the boundary.
@@ -644,32 +618,32 @@ describe('startJob: insert row + return jobId', () => {
                 return { ok: true };
             }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(String((boundaryError as Error)?.message)).toMatch(/Lease lost before markJobExternalExecution/);
     });
 
     test('routes a pre-broadcast live failure (no txId) to failed, not reconciliation', async () => {
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'deployContract', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-nobroadcast' });
                 throw new Error('proof generation failed'); // no txId recorded -> no chain effect
             }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)?.status).toBe('failed');
     });
 
     test('routes a live failure after an announced txId to reconciliation', async () => {
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'deployContract', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-ambiguous' });
-                await reportExternalSubmission({ submissionId: 'sub-ambiguous', txId: '0xmaybe' });
+                await reportSubmitted({ submissionId: 'sub-ambiguous', txId: '0xmaybe' });
                 throw new Error('connection closed after broadcast');
             }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)).toMatchObject({
             status: 'reconciliation_required',
             errorCode: 'EXTERNAL_EXECUTION_FAILED',
@@ -678,43 +652,76 @@ describe('startJob: insert row + return jobId', () => {
     });
 
     test('parks an ambiguous submit (no node status, not on the indexer) under BROADCAST_UNCONFIRMED, not the failure code', async () => {
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'sponsorUnbound', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-unconfirmed' });
-                await reportExternalSubmission({ submissionId: 'sub-unconfirmed', txId: '00unconfirmed' });
-                // what the worker RPC delivers: the classified ambiguous outcome (worker code `ambiguous` -> SubmitAmbiguous)
-                const message = 'submit watch timed out after 75000ms without a Finalized status';
-                throw Object.assign(new Error(message), { classification: { code: 'SUBMIT_AMBIGUOUS', retryable: false, message } });
+                await reportSubmitted({ submissionId: 'sub-unconfirmed', txId: '00unconfirmed' });
+                // The worker RPC delivers its submit failure code on the error.
+                throw Object.assign(new Error('submit watch timed out after 75000ms without a Finalized status'), { code: 'ambiguous' });
             }
         });
-        await flushSpawn();
+        await flushJobs();
         const row = rows.get(ret.jobId)!;
         expect(row).toMatchObject({ status: 'reconciliation_required', errorCode: 'BROADCAST_UNCONFIRMED', txId: '00unconfirmed' });
         expect(String(row.errorMessage)).toMatch(/BROADCAST_NOT_INCLUDED/);
     });
 
+    test('reads a timeout by the announcement: retryable before it, unconfirmed after it', async () => {
+        const before = await startWorkJob({
+            kind: 'deployContract', sessionId: 'sess-1', request: {},
+            work: async () => { throw new Error('request timeout'); }
+        });
+        const after = await startWorkJob({
+            kind: 'sponsorUnbound', sessionId: 'sess-1', request: {},
+            work: async () => {
+                await reportExternalExecution({ submissionId: 'sub-timeout' });
+                await reportSubmitted({ submissionId: 'sub-timeout', txId: '00timedout' });
+                throw new Error('request timeout');
+            }
+        });
+        await flushJobs();
+        expect(rows.get(before.jobId)).toMatchObject({ status: 'failed', errorCode: 'NETWORK_OR_TIMEOUT' });
+        expect(rows.get(after.jobId)).toMatchObject({ status: 'reconciliation_required', errorCode: 'BROADCAST_UNCONFIRMED', txId: '00timedout' });
+    });
+});
+
+// ---- reconciliation of parked jobs ------------------------------------------
+
+describe('reconciliation of parked jobs', () => {
+    test('every workflow parent kind is reconciled as a parent (none falls through to the leaf path)', () => {
+        // A parent row carries no transaction; the leaf sweep would skip it forever.
+        // Every handler kind whose executor drives runChild must be listed.
+        const parents = __workflowParentKindsForTests();
+        for (const kind of [
+            'proveFieldPredicate', 'proveClaims',
+            'proveFieldEquality', 'proveFieldMembership',
+            'proveDocumentIntegrity', 'proveDocumentDiff'
+        ]) {
+            expect(parents.has(kind), kind).toBe(true);
+        }
+    });
+
     test('resolves a reconciliation job from the indexer confirmer and records the inclusion coordinates', async () => {
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'deployContract', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-final' });
-                await reportExternalSubmission({ submissionId: 'sub-final', txId: '00final' });
+                await reportSubmitted({ submissionId: 'sub-final', txId: '00final' });
                 throw new Error('reply lost');
             }
         });
-        await flushSpawn();
+        await flushJobs();
         evidenceTables.get('midnight.PendingSubmissions')!.push({
             ID: 'sub-final', txId: '00final', contractAddress: '0xcontract', status: 'included'
         });
+        registerEvidenceFinalizer('deployContract');
         // The crawler cannot correlate the job (it indexes extrinsic hashes);
         // the confirmer answers by the ledger identifier the job stores.
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711, blockHash: '0xb4711', txHash: '0xi1' }));
         try {
             expect(await reconcileBackgroundJobs()).toBe(0);
-            let n = await confirmChainOutcomesViaIndexer();
-            if (n === 0) n = await confirmChainOutcomesViaIndexer();
-            expect(n).toBe(1);
+            expect(await confirmChainOutcomesViaIndexer()).toBe(1);
         } finally {
             registerChainOutcomeConfirmer(null);
         }
@@ -727,18 +734,18 @@ describe('startJob: insert row + return jobId', () => {
         registerChainOutcomeConfirmer(async () => ({ status: 'failure', blockHeight: 42, blockHash: '0xb42' }));
         registerBackgroundJobProcessor('sponsorUnbound', 1, JOB_KIND_TRAITS.sponsorUnbound, async () => {
             await reportExternalExecution({ submissionId: 'sub-partial' });
-            await reportExternalSubmission({ submissionId: 'sub-partial', txId: '00partial' });
+            await reportSubmitted({ submissionId: 'sub-partial', txId: '00partial' });
             // What the worker RPC hands the main thread: the code and the height ride as data.
             const err: any = new Error('sponsored transaction 00partial is in block 42 but its contract call did NOT apply (ledger result PARTIAL_SUCCESS)');
             err.name = 'TxFailedError';
-            err.code = 'landed-not-applied'; err.retryable = false; err.blockHeight = 42;
+            err.code = 'landed-not-applied'; err.blockHeight = 42;
             throw err;
         });
         const ret = await startJob({
             kind: 'sponsorUnbound', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { unboundTxB64: 'x' }
         });
-        await flushSpawn();
+        await flushJobs();
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('failed');
         expect(row.errorCode).toBe('CHAIN_EXECUTION_FAILED');
@@ -753,17 +760,17 @@ describe('startJob: insert row + return jobId', () => {
         registerChainOutcomeConfirmer(null);
         registerBackgroundJobProcessor('sponsorUnbound', 1, JOB_KIND_TRAITS.sponsorUnbound, async () => {
             await reportExternalExecution({ submissionId: 'sub-noheight' });
-            await reportExternalSubmission({ submissionId: 'sub-noheight', txId: '00noheight' });
+            await reportSubmitted({ submissionId: 'sub-noheight', txId: '00noheight' });
             const err: any = new Error('sponsored transaction 00noheight is in block ? but its contract call did NOT apply');
             err.name = 'TxFailedError';
-            err.code = 'landed-not-applied'; err.retryable = false;
+            err.code = 'landed-not-applied';
             throw err;
         });
         const ret = await startJob({
             kind: 'sponsorUnbound', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { unboundTxB64: 'x' }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)).toMatchObject({ status: 'reconciliation_required', errorCode: 'CHAIN_EXECUTION_FAILED_UNCONFIRMED', txId: '00noheight' });
         expect((rows.get(ret.jobId) as any).blockHeight ?? null).toBeNull();
     });
@@ -773,14 +780,14 @@ describe('startJob: insert row + return jobId', () => {
     test('a rejected attempt whose bookkeeping failed parks under REJECTED_ATTEMPT_BOOKKEEPING_PENDING, and the settle pass closes row, refunds the grant and fails the job', async () => {
         registerBackgroundJobProcessor('sponsorUnbound', 1, JOB_KIND_TRAITS.sponsorUnbound, async () => {
             await reportExternalExecution({ submissionId: 'sub-unbooked' });
-            await reportExternalSubmission({ submissionId: 'sub-unbooked', txId: '00rejected' });
+            await reportSubmitted({ submissionId: 'sub-unbooked', txId: '00rejected' });
             throw new SponsorAttemptBookkeepingPendingError('close/refund/hash could not be committed', { submissionId: 'sub-unbooked', txId: '00rejected', grantId: 'grant-1', refund: 1 });
         });
         const ret = await startJob({
             kind: 'sponsorUnbound', sessionId: 'sponsor-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { unboundTxB64: 'x', grantId: 'grant-1' }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)).toMatchObject({ status: 'reconciliation_required', errorCode: 'REJECTED_ATTEMPT_BOOKKEEPING_PENDING', txId: '00rejected' });
 
         // the durable state the settle pass works from: the open attempt row with its reservation, and the grant
@@ -790,9 +797,7 @@ describe('startJob: insert row + return jobId', () => {
         });
         evidenceTables.get('midnight.AgentGrants')!.push({ ID: 'grant-1', deploysUsed: 1, maxDeploys: 1 });
 
-        let n = await settleRejectedSponsorAttempts();
-        if (n === 0) n = await settleRejectedSponsorAttempts(); // process-local scan cursor may need one wrap
-        expect(n).toBe(1);
+        expect(await settleRejectedSponsorAttempts()).toBe(1);
         const job = rows.get(ret.jobId)!;
         expect(job).toMatchObject({ status: 'failed', errorCode: 'SPONSOR_ATTEMPT_REJECTED', txId: null });
         expect(job.errorMessage).toMatch(/rejected before inclusion/);
@@ -805,28 +810,25 @@ describe('startJob: insert row + return jobId', () => {
     });
 
     test('the settle pass refunds NOTHING for an attempt row that was already closed, and still fails the parked job', async () => {
-        const now = new Date().toISOString();
-        rows.set('job-unbooked-closed', {
-            ID: 'job-unbooked-closed', kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required',
-            idempotencyKey: null, request: '{}', result: null, errorCode: 'REJECTED_ATTEMPT_BOOKKEEPING_PENDING', errorMessage: 'x',
-            startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now, submissionId: 'sub-closed', txId: '00closed', commandVersion: 1
-        } as any);
+        putJob('job-unbooked-closed', {
+            kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required', request: '{}',
+            errorCode: 'REJECTED_ATTEMPT_BOOKKEEPING_PENDING', errorMessage: 'x', startedAt: new Date().toISOString(),
+            submissionId: 'sub-closed', txId: '00closed'
+        });
         evidenceTables.get('midnight.PendingSubmissions')!.push({
             ID: 'sub-closed', txId: '00closed', status: 'failed', errorCode: 'REJECTED',
             submitIntentData: JSON.stringify({ deployReservation: { grantId: 'grant-2', count: 1 } })
         });
-        evidenceTables.get('midnight.AgentGrants')!.push({ ID: 'grant-2', deploysUsed: 0, maxDeploys: 1 });
-        let n = await settleRejectedSponsorAttempts();
-        if (n === 0) n = await settleRejectedSponsorAttempts();
-        expect(n).toBe(1);
+        evidenceTables.get('midnight.AgentGrants')!.push({ ID: 'grant-2', deploysUsed: 1, maxDeploys: 1 });
+        expect(await settleRejectedSponsorAttempts()).toBe(1);
         expect(rows.get('job-unbooked-closed')).toMatchObject({ status: 'failed', errorCode: 'SPONSOR_ATTEMPT_REJECTED', txId: null });
-        expect(evidenceTables.get('midnight.AgentGrants')!.find(r => r.ID === 'grant-2')?.deploysUsed).toBe(0);
+        expect(evidenceTables.get('midnight.AgentGrants')!.find(r => r.ID === 'grant-2')?.deploysUsed).toBe(1);
     });
 
     test('keeps the job in reconciliation when its projection finalizer fails', async () => {
         registerBackgroundJobProcessor('projectionLeaf', 1, LIGHT_KIND, async () => {
             await reportExternalExecution({ submissionId: 'sub-projection' });
-            await reportExternalSubmission({ submissionId: 'sub-projection', txId: '00projection' });
+            await reportSubmitted({ submissionId: 'sub-projection', txId: '00projection' });
             throw new Error('reply lost');
         });
         registerBackgroundJobReconciliationFinalizer('projectionLeaf', 1, async () => {
@@ -836,7 +838,7 @@ describe('startJob: insert row + return jobId', () => {
             kind: 'projectionLeaf', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { resourceId: 'r1' }
         });
-        await flushSpawn();
+        await flushJobs();
         evidenceTables.get('midnight.PendingSubmissions')!.push({ ID: 'sub-projection', txId: '00projection', status: 'included' });
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 1 }));
         try {
@@ -849,18 +851,16 @@ describe('startJob: insert row + return jobId', () => {
     });
 
     test('keeps a job open while the indexer has not confirmed its identifier', async () => {
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'submitContractCall', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-open' });
-                await reportExternalSubmission({ submissionId: 'sub-open', txId: '00open' });
+                await reportSubmitted({ submissionId: 'sub-open', txId: '00open' });
                 throw new Error('reply lost');
             }
         });
-        await flushSpawn();
+        await flushJobs();
         evidenceTables.get('midnight.PendingSubmissions')!.push({ ID: 'sub-open', txId: '00open', status: 'included' });
-        // A crawler row whose extrinsic hash happens to look related proves nothing.
-        evidenceTables.get('midnight.Transactions')!.push({ ID: 'indexed-open', extrinsicHash: '0x00open' });
         expect(await reconcileBackgroundJobs()).toBe(0);
         registerChainOutcomeConfirmer(async () => null);
         try {
@@ -874,15 +874,15 @@ describe('startJob: insert row + return jobId', () => {
     });
 
     test('keeps workflow success separate from a later canonical chain failure', async () => {
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind: 'submitContractCall', sessionId: 'sess-1', request: {},
             work: async () => {
                 await reportExternalExecution({ submissionId: 'sub-chain-fail' });
-                await reportExternalSubmission({ submissionId: 'sub-chain-fail', txId: '00chainfail' });
+                await reportSubmitted({ submissionId: 'sub-chain-fail', txId: '00chainfail' });
                 return { txId: '00chainfail', status: 'included' };
             }
         });
-        await flushSpawn();
+        await flushJobs();
         evidenceTables.get('midnight.PendingSubmissions')!.push({ ID: 'sub-chain-fail', txId: '00chainfail', status: 'included' });
         registerChainOutcomeConfirmer(async () => ({ status: 'failure', blockHeight: 77, blockHash: '0xb77', txHash: '0xi77' }));
         try {
@@ -896,74 +896,22 @@ describe('startJob: insert row + return jobId', () => {
     });
 
     test('requeues a reconciliation parent only after every durable child succeeded', async () => {
-        const now = new Date().toISOString();
-        const base = { sessionId: 'sess-1', idempotencyKey: null, request: '{}', result: null,
-            errorCode: null, errorMessage: null, startedAt: now, finishedAt: null,
-            createdAt: now, modifiedAt: now };
-        rows.set('parent-ready', { ...base, ID: 'parent-ready', kind: 'proveFieldPredicate',
-            status: 'reconciliation_required', parentJobId: null, workflowStep: null,
-            commandVersion: 1, command: '{}', requestedBy: 'alice' } as Row);
-        rows.set('child-a', { ...base, ID: 'child-a', kind: 'fieldAnchorRoot', status: 'succeeded',
-            parentJobId: 'parent-ready', workflowStep: 'commitValue' } as Row);
-        rows.set('child-b', { ...base, ID: 'child-b', kind: 'fieldPredicateProof', status: 'succeeded',
-            parentJobId: 'parent-ready', workflowStep: 'provePredicate' } as Row);
+        putJob('parent-ready', { kind: 'proveFieldPredicate', status: 'reconciliation_required' });
+        putJob('child-a', { kind: 'fieldAnchorRoot', status: 'succeeded', parentJobId: 'parent-ready', workflowStep: 'commitValue' });
+        putJob('child-b', { kind: 'fieldPredicateProof', status: 'succeeded', parentJobId: 'parent-ready', workflowStep: 'provePredicate' });
+
+        putJob('parent-waiting', { kind: 'proveFieldPredicate', status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED' });
+        putJob('child-c', { kind: 'fieldAnchorRoot', status: 'succeeded', parentJobId: 'parent-waiting', workflowStep: 'commitValue' });
+        putJob('child-d', { kind: 'fieldPredicateProof', status: 'reconciliation_required', parentJobId: 'parent-waiting', workflowStep: 'provePredicate' });
 
         expect(await reconcileBackgroundJobs()).toBe(1);
         expect(rows.get('parent-ready')).toMatchObject({ status: 'pending', errorCode: null, errorMessage: null });
-    });
-
-    test('runs work outside the caller async context', async () => {
-        const requestContext = new AsyncLocalStorage<string>();
-        let contextSeenByWork: string | undefined;
-
-        const ret = await requestContext.run('request-transaction', () => startJob({
-            kind: 'sendToken',
-            sessionId: 'sess-1',
-            request: {},
-            work: async () => {
-                contextSeenByWork = requestContext.getStore();
-                await Promise.resolve();
-                expect(requestContext.getStore()).toBeUndefined();
-                return { ok: true };
-            }
-        }));
-
-        await flushSpawn();
-
-        expect(contextSeenByWork).toBeUndefined();
-        expect(rows.get(ret.jobId)?.status).toBe('succeeded');
-    });
-
-    test('does not execute work when the guarded pending claim affects zero rows', async () => {
-        const work = vi.fn(async () => ({ ok: true }));
-        const ret = await startJob({ kind: 'sendToken', sessionId: 'sess-1', request: {}, work });
-        Object.assign(rows.get(ret.jobId)!, { status: 'running', leaseOwner: 'another-worker' });
-
-        await flushSpawn();
-
-        expect(work).not.toHaveBeenCalled();
-        expect(rows.get(ret.jobId)).toMatchObject({ status: 'running', leaseOwner: 'another-worker' });
-    });
-
-    test('throws when kind / sessionId / work are missing', async () => {
-        await expect(startJob({ kind: '',   sessionId: 'x', request: {}, work: async () => 1 } as any)).rejects.toThrow(/kind/);
-        await expect(startJob({ kind: 'k',  sessionId: '',  request: {}, work: async () => 1 } as any)).rejects.toThrow(/sessionId/);
-        await expect(startJob({ kind: 'k',  sessionId: 'x', request: {}, work: undefined } as any)).rejects.toThrow(/work/);
+        expect(rows.get('parent-waiting')).toMatchObject({ status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED' });
     });
 });
 
 describe('bounded background scans remain fair beyond one page', () => {
-    const putRow = (ID: string, patch: Partial<Row>): Row => {
-        const now = new Date().toISOString();
-        const row = {
-            ID, kind: 'submitContractCall', sessionId: 'sess-1', status: 'succeeded',
-            idempotencyKey: null, request: '{}', result: '{}', errorCode: null,
-            errorMessage: null, startedAt: now, finishedAt: now, createdAt: now,
-            modifiedAt: now, chainStatus: null, ...patch
-        } as Row;
-        rows.set(ID, row);
-        return row;
-    };
+    const putRow = (ID: string, patch: Partial<Row>): Row => putJob(ID, settledJob(patch));
 
     // The next pass a minute later, when the shared lookup budget has refilled.
     const laterPass = (): void => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(Date.now() + 60_000); };
@@ -978,6 +926,7 @@ describe('bounded background scans remain fair beyond one page', () => {
             });
         }
         evidenceTables.get('midnight.PendingSubmissions')!.push({ ID: 'sub-late', txId: '00late', status: 'included' });
+        registerEvidenceFinalizer('submitContractCall');
         registerChainOutcomeConfirmer(async (ref) => ref.txId === '00late' ? { status: 'success', blockHeight: 5 } : null);
         try {
             expect(await confirmChainOutcomesViaIndexer()).toBe(0);
@@ -1035,17 +984,7 @@ describe('bounded background scans remain fair beyond one page', () => {
 // ---- Crawler-free chain-outcome confirmation -------------------------------
 
 describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () => {
-    const putSucceeded = (ID: string, patch: Partial<Row>): Row => {
-        const now = new Date().toISOString();
-        const row = {
-            ID, kind: 'submitContractCall', sessionId: 'sess-1', status: 'succeeded',
-            idempotencyKey: null, request: '{}', result: '{}', errorCode: null,
-            errorMessage: null, startedAt: now, finishedAt: now, createdAt: now,
-            modifiedAt: now, chainStatus: 'pending', ...patch
-        } as Row;
-        rows.set(ID, row);
-        return row;
-    };
+    const putSucceeded = (ID: string, patch: Partial<Row>): Row => putJob(ID, settledJob({ chainStatus: 'pending', ...patch }));
 
     afterEach(() => registerChainOutcomeConfirmer(null));
 
@@ -1155,7 +1094,8 @@ describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () 
     });
 
     test('spends at most the shared lookup budget per pass over all jobs', async () => {
-        process.env.NIGHTGATE_CHAIN_CONFIRM_LOOKUPS_PER_MINUTE = '60';
+        vi.stubEnv('NIGHTGATE_CHAIN_CONFIRM_LOOKUPS_PER_MINUTE', '60');
+        vi.useFakeTimers({ toFake: ['Date'] });
         try {
             const confirmer = vi.fn(async () => null);
             registerChainOutcomeConfirmer(confirmer);
@@ -1165,46 +1105,45 @@ describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () 
             await confirmChainOutcomesViaIndexer();
             expect(confirmer).toHaveBeenCalledTimes(10);
         } finally {
-            delete process.env.NIGHTGATE_CHAIN_CONFIRM_LOOKUPS_PER_MINUTE;
+            vi.useRealTimers();
         }
     });
 
     test('resolves a BOUND kind parked in reconciliation_required with an identifier (crawler off: no other evidence exists)', async () => {
+        registerEvidenceFinalizer('submitContractCall');
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711 }));
-        const now = new Date().toISOString();
-        rows.set('job-recon-bound', {
-            ID: 'job-recon-bound', kind: 'submitContractCall', sessionId: 'sess-1', status: 'reconciliation_required',
-            idempotencyKey: null, request: '{}', result: null, errorCode: 'EXTERNAL_EXECUTION_FAILED', errorMessage: 'watch timed out',
-            startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now, chainStatus: 'pending',
-            txId: '00bound'.padEnd(64, '0'), commandVersion: 1, commandEncoding: null, command: JSON.stringify({ op: 'call' })
-        } as any);
-        let n = await confirmChainOutcomesViaIndexer();
-        if (n === 0) n = await confirmChainOutcomesViaIndexer();
-        expect(n).toBe(1);
+        putJob('job-recon-bound', {
+            kind: 'submitContractCall', status: 'reconciliation_required', request: '{}', chainStatus: 'pending',
+            errorCode: 'EXTERNAL_EXECUTION_FAILED', errorMessage: 'watch timed out',
+            txId: '00bound'.padEnd(64, '0'), command: JSON.stringify({ op: 'call' })
+        });
+        expect(await confirmChainOutcomesViaIndexer()).toBe(1);
         expect(rows.get('job-recon-bound')).toMatchObject({ status: 'succeeded', chainStatus: 'success', errorCode: null });
-        const result = JSON.parse(rows.get('job-recon-bound')!.result as string);
-        expect(result).toMatchObject({ txId: '00bound'.padEnd(64, '0'), reconciled: true });
-        // The job paid for itself, so its result names no sponsor. Only a sponsor job falls back to its own session.
-        expect(result).not.toHaveProperty('feeSponsor');
+        expect(JSON.parse(rows.get('job-recon-bound')!.result as string)).toEqual({ txId: '00bound'.padEnd(64, '0'), txHash: null, contractAddress: null, circuits: [], reconciled: true });
+    });
+
+    test('a landed job whose kind has no finalizer stays parked, so its table writes are not skipped', async () => {
+        registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711 }));
+        putJob('job-recon-none', {
+            kind: 'submitContractCall', status: 'reconciliation_required', request: '{}', chainStatus: 'pending',
+            errorCode: 'EXTERNAL_EXECUTION_FAILED', errorMessage: 'watch timed out',
+            txId: '00none'.padEnd(64, '0'), command: JSON.stringify({ op: 'call' })
+        });
+        expect(await confirmChainOutcomesViaIndexer()).toBe(0);
+        expect(rows.get('job-recon-none')).toMatchObject({ status: 'reconciliation_required', result: null });
     });
 
     // The crawler-free path resolves identifier-keyed sponsor jobs from reconciliation_required too;
     // a reconciled success runs the kind's registered finalizer and reports its result.
     test('runs the registered finalizer for a reconciled identifier-keyed job and persists its result', async () => {
-        const finalizer = vi.fn(async (_cmd: unknown, _job: unknown, evidence: any) => ({ reconciled: true, txId: evidence.txId, txHash: evidence.txHash, deployed: ['cc'.repeat(32)], status: 'finalized' }));
+        const finalizer = vi.fn(async (_cmd: unknown, _job: unknown, evidence: any) => ({ txId: evidence.txId, txHash: evidence.txHash, deployed: ['cc'.repeat(32)] }));
         registerBackgroundJobReconciliationFinalizer('sponsorUnbound', 1, finalizer);
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711, txHash: 'ee'.repeat(32) }));
-        const now = new Date().toISOString();
-        rows.set('job-recon-deploy', {
-            ID: 'job-recon-deploy', kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required',
-            idempotencyKey: null, request: '{}', result: null, errorCode: 'PROCESS_RESTART_RECONCILE', errorMessage: 'x',
-            startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now, chainStatus: 'pending',
-            txId: '00recon'.padEnd(64, '0'), commandVersion: 1, commandEncoding: null, command: JSON.stringify({ op: 'sponsorUnbound', grantId: 'grant-1' })
-        } as any);
-        // The reconcile cursor is process-local and may sit past this ID; a pass that finds nothing wraps it to the start.
-        let n = await confirmChainOutcomesViaIndexer();
-        if (n === 0) n = await confirmChainOutcomesViaIndexer();
-        expect(n).toBe(1);
+        putJob('job-recon-deploy', {
+            kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required', request: '{}', chainStatus: 'pending', errorCode: 'PROCESS_RESTART_RECONCILE', errorMessage: 'x',
+            txId: '00recon'.padEnd(64, '0'), command: JSON.stringify({ op: 'sponsorUnbound', grantId: 'grant-1' })
+        });
+        expect(await confirmChainOutcomesViaIndexer()).toBe(1);
         expect(finalizer).toHaveBeenCalledTimes(1);
         expect(finalizer.mock.calls[0][0]).toEqual({ op: 'sponsorUnbound', grantId: 'grant-1' });
         // The evidence names the job's identifier and the hash the indexer reported.
@@ -1215,20 +1154,15 @@ describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () 
     });
 
     test('decrypts a bound aes-gcm command for the reconciliation finalizer', async () => {
-        const finalizer = vi.fn(async (_cmd: unknown, _job: unknown, _evidence: unknown) => ({ reconciled: true, status: 'finalized' }));
+        const finalizer = vi.fn(async (_cmd: unknown, _job: unknown, _evidence: unknown) => ({}));
         registerBackgroundJobReconciliationFinalizer('sponsorUnbound', 1, finalizer);
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711 }));
-        const now = new Date().toISOString();
         const command = encryptAtRest(JSON.stringify({ op: 'sponsorUnbound', grantId: 'grant-enc' }), getEncryptionKey(), jobCommandBinding('job-recon-enc'));
-        rows.set('job-recon-enc', {
-            ID: 'job-recon-enc', kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required',
-            idempotencyKey: null, request: '{}', result: null, errorCode: 'BROADCAST_UNCONFIRMED', errorMessage: 'x',
-            startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now, chainStatus: 'pending',
-            txId: '00encr'.padEnd(64, '0'), commandVersion: 1, commandEncoding: 'aes-gcm-v1', command
-        } as any);
-        let n = await confirmChainOutcomesViaIndexer();
-        if (n === 0) n = await confirmChainOutcomesViaIndexer();
-        expect(n).toBe(1);
+        putJob('job-recon-enc', {
+            kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required', request: '{}', chainStatus: 'pending', errorCode: 'BROADCAST_UNCONFIRMED', errorMessage: 'x',
+            txId: '00encr'.padEnd(64, '0'), commandEncoding: 'aes-gcm-v1', command
+        });
+        expect(await confirmChainOutcomesViaIndexer()).toBe(1);
         expect(finalizer.mock.calls[0][0]).toEqual({ op: 'sponsorUnbound', grantId: 'grant-enc' });
         expect(rows.get('job-recon-enc')).toMatchObject({ status: 'succeeded', chainStatus: 'success' });
     });
@@ -1236,13 +1170,7 @@ describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () 
     test('a throwing finalizer keeps a reconciled identifier-keyed job in reconciliation_required', async () => {
         registerBackgroundJobReconciliationFinalizer('sponsorUnbound', 1, async () => { throw new Error('grant write failed'); });
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711 }));
-        const now = new Date().toISOString();
-        rows.set('job-recon-throw', {
-            ID: 'job-recon-throw', kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required',
-            idempotencyKey: null, request: '{}', result: null, errorCode: null, errorMessage: null,
-            startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now, chainStatus: 'pending',
-            txId: '00throw'.padEnd(64, '0'), commandVersion: 1, commandEncoding: null, command: JSON.stringify({ op: 'sponsorUnbound' })
-        } as any);
+        putJob('job-recon-throw', { kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required', request: '{}', chainStatus: 'pending', txId: '00throw'.padEnd(64, '0'), command: JSON.stringify({ op: 'sponsorUnbound' }) });
         expect(await confirmChainOutcomesViaIndexer()).toBe(0);
         expect(await confirmChainOutcomesViaIndexer()).toBe(0);
         expect(rows.get('job-recon-throw')?.status).toBe('reconciliation_required');
@@ -1256,23 +1184,31 @@ describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () 
             seenTx = tx;
             afterCommit(cmd.op === 'throw' ? afterThrown : afterCommitted);
             if (cmd.op === 'throw') throw new Error('grant write failed');
-            return { reconciled: true };
+            return {};
         });
         registerChainOutcomeConfirmer(async () => ({ status: 'success', blockHeight: 4711 }));
-        const now = new Date().toISOString();
-        const base = {
-            kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required',
-            idempotencyKey: null, request: '{}', result: null, errorCode: null, errorMessage: null,
-            startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now, chainStatus: 'pending', commandVersion: 1, commandEncoding: null
+        putJob('job-recon-tx', { kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required', request: '{}', chainStatus: 'pending', txId: '00txok'.padEnd(64, '0'), command: JSON.stringify({ op: 'ok' }) });
+        // Each transaction gets its own handle, so the test sees which one carried a write.
+        const db: any = await ((await import('@sap/cds')) as any).default.connect.to('db');
+        const txs: Array<{ run: ReturnType<typeof vi.fn> }> = [];
+        const passThrough = db.tx;
+        db.tx = (arg: any) => {
+            if (typeof arg !== 'function') return passThrough(arg);
+            const tx = { run: vi.fn((q: any) => db.run(q)), tx: db.tx };
+            txs.push(tx);
+            return Promise.resolve(arg(tx));
         };
-        rows.set('job-recon-tx', { ...base, ID: 'job-recon-tx', txId: '00txok'.padEnd(64, '0'), command: JSON.stringify({ op: 'ok' }) } as any);
-        let n = await confirmChainOutcomesViaIndexer();
-        if (n === 0) n = await confirmChainOutcomesViaIndexer();
-        expect(n).toBe(1);
-        expect(seenTx).toBeDefined();
+        try {
+            expect(await confirmChainOutcomesViaIndexer()).toBe(1);
+        } finally {
+            db.tx = passThrough;
+        }
+        const jobTx = txs.find(tx => tx.run.mock.calls.some(([q]) => q?.kind === 'update' && (q.entity?.name ?? String(q.entity)) === 'midnight.BackgroundJobs' && q.where?.ID === 'job-recon-tx'));
+        expect(jobTx).toBeDefined();
+        expect(seenTx).toBe(jobTx);
         expect(afterCommitted).toHaveBeenCalledTimes(1);
 
-        rows.set('job-recon-tx-throw', { ...base, ID: 'job-recon-tx-throw', txId: '00txno'.padEnd(64, '0'), command: JSON.stringify({ op: 'throw' }) } as any);
+        putJob('job-recon-tx-throw', { kind: 'sponsorUnbound', sessionId: 'sponsor-1', status: 'reconciliation_required', request: '{}', chainStatus: 'pending', txId: '00txno'.padEnd(64, '0'), command: JSON.stringify({ op: 'throw' }) });
         await confirmChainOutcomesViaIndexer();
         await confirmChainOutcomesViaIndexer();
         expect(rows.get('job-recon-tx-throw')?.status).toBe('reconciliation_required');
@@ -1306,24 +1242,24 @@ describe('confirmChainOutcomesViaIndexer: crawler-free chainStatus advance', () 
 describe('startJob: idempotency', () => {
     test('reusing an idempotencyKey on a succeeded job returns the same jobId + result', async () => {
         const work1 = vi.fn(async () => ({ txId: 'tx-AAA' }));
-        const first = await startJob({
+        const first = await startWorkJob({
             kind:           'sendToken',
             sessionId:      'sess-1',
             idempotencyKey: 'idem-1',
             request:        {},
             work:           work1
         });
-        await flushSpawn();
+        await flushJobs();
 
         const work2 = vi.fn(async () => ({ txId: 'tx-BBB-should-not-be-called' }));
-        const second = await startJob({
+        const second = await startWorkJob({
             kind:           'sendToken',
             sessionId:      'sess-1',
             idempotencyKey: 'idem-1',
             request:        {},
             work:           work2
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(second.jobId).toBe(first.jobId);
         expect(second.status).toBe('succeeded');
@@ -1331,22 +1267,22 @@ describe('startJob: idempotency', () => {
         expect(work2).not.toHaveBeenCalled();
     });
 
-    test('reusing an idempotencyKey on a pending/running job returns the same jobId without spawning again', async () => {
+    test('reusing an idempotencyKey on a pending/running job returns the same jobId without starting it again', async () => {
         let resolveWork!: (v: any) => void;
         const work1 = vi.fn(() => new Promise<any>(r => { resolveWork = r; }));
-        const first = await startJob({
+        const first = await startWorkJob({
             kind:           'sendToken',
             sessionId:      'sess-1',
             idempotencyKey: 'idem-2',
             request:        {},
             work:           work1
         });
-        await flushSpawn();
+        await flushJobs();
         // work1 has started but not resolved, so the row should be 'running'
         expect(rows.get(first.jobId)?.status).toBe('running');
 
         const work2 = vi.fn(async () => ({ should: 'not be called' }));
-        const second = await startJob({
+        const second = await startWorkJob({
             kind:           'sendToken',
             sessionId:      'sess-1',
             idempotencyKey: 'idem-2',
@@ -1357,18 +1293,18 @@ describe('startJob: idempotency', () => {
         expect(second.jobId).toBe(first.jobId);
         expect(work2).not.toHaveBeenCalled();
 
-        // Cleanup: let work1 resolve so the spawn finishes cleanly.
+        // Cleanup: let work1 resolve so the job finishes.
         resolveWork({});
-        await flushSpawn();
+        await flushJobs();
     });
 
     test('rejects reuse of an idempotency key with a different payload', async () => {
-        await startJob({
+        await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-drift',
             request: { amount: '1' }, work: async () => ({ ok: true })
         });
 
-        await expect(startJob({
+        await expect(startWorkJob({
             kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-drift',
             request: { amount: '2' }, work: async () => ({ ok: true })
         })).rejects.toMatchObject({
@@ -1378,14 +1314,14 @@ describe('startJob: idempotency', () => {
     });
 
     test('the conflict names the job to the caller that started it, and to nobody else', async () => {
-        const first = await startJob({
+        const first = await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-named', requestedBy: 'operator', grantId: 'grant-a',
             request: { amount: '1' }, work: async () => ({ ok: true })
         });
-        await flushSpawn();
+        await flushJobs();
         const again = async (caller: { requestedBy?: string; grantId?: string | null }): Promise<Record<string, unknown>> => {
             try {
-                await startJob({
+                await startWorkJob({
                     kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-named', ...caller,
                     request: { amount: '2' }, work: async () => ({ ok: true })
                 });
@@ -1406,13 +1342,13 @@ describe('startJob: idempotency', () => {
     });
 
     test('deduplicates generated resource IDs using a stable semantic payload', async () => {
-        const first = await startJob({
+        const first = await startWorkJob({
             kind: 'anchorDocument', sessionId: 'sess-1', idempotencyKey: 'anchor-1',
             request: { payloadHash: 'abc', documentId: 'doc-1' },
             idempotencyPayload: { payloadHash: 'abc' },
             work: async () => ({ ok: true })
         });
-        const second = await startJob({
+        const second = await startWorkJob({
             kind: 'anchorDocument', sessionId: 'sess-1', idempotencyKey: 'anchor-1',
             request: { payloadHash: 'abc', documentId: 'doc-2' },
             idempotencyPayload: { payloadHash: 'abc' },
@@ -1429,25 +1365,25 @@ describe('startJob: idempotency', () => {
     test('a failed job releases its idempotency key: the retry is a new job, with the same or another payload', async () => {
         // Idempotency stops a double submit. A retry after an error must not be stopped, even when it is rebuilt differently.
         const work1 = vi.fn(async () => { throw new Error('boom'); });
-        const first = await startJob({
+        const first = await startWorkJob({
             kind:           'sendToken',
             sessionId:      'sess-1',
             idempotencyKey: 'idem-3',
             request:        { amount: '1' },
             work:           work1
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(first.jobId)?.status).toBe('failed');
 
         const work2 = vi.fn(async () => ({ ok: true }));
-        const second = await startJob({
+        const second = await startWorkJob({
             kind:           'sendToken',
             sessionId:      'sess-1',
             idempotencyKey: 'idem-3',
             request:        { amount: '2' },
             work:           work2
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(second.jobId).not.toBe(first.jobId);
         expect(work2).toHaveBeenCalledTimes(1);
@@ -1455,26 +1391,26 @@ describe('startJob: idempotency', () => {
         expect(rows.get(first.jobId)).toMatchObject({ status: 'failed', idempotencyKey: null });
 
         // The key now belongs to the succeeded job again: a repeat returns it, a different payload conflicts.
-        const third = await startJob({ kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-3', request: { amount: '2' }, work: async () => ({ ok: true }) });
+        const third = await startWorkJob({ kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-3', request: { amount: '2' }, work: async () => ({ ok: true }) });
         expect(third.jobId).toBe(second.jobId);
-        await expect(startJob({ kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-3', request: { amount: '3' }, work: async () => ({ ok: true }) }))
+        await expect(startWorkJob({ kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-3', request: { amount: '3' }, work: async () => ({ ok: true }) }))
             .rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_CONFLICT' });
     });
 
     test('a parked job keeps its idempotency key: a transaction may be on chain', async () => {
-        const first = await startJob({
+        const first = await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-parked',
             request: { amount: '1' }, work: async () => ({ ok: true })
         });
-        await flushSpawn();
+        await flushJobs();
         Object.assign(rows.get(first.jobId)!, { status: 'reconciliation_required', errorCode: 'BROADCAST_UNCONFIRMED' });
 
-        const again = await startJob({
+        const again = await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-parked',
             request: { amount: '1' }, work: async () => ({ ok: true })
         });
         expect(again).toMatchObject({ jobId: first.jobId, status: 'reconciliation_required' });
-        await expect(startJob({
+        await expect(startWorkJob({
             kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: 'idem-parked',
             request: { amount: '2' }, work: async () => ({ ok: true })
         })).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_CONFLICT' });
@@ -1483,34 +1419,34 @@ describe('startJob: idempotency', () => {
 
     test('a failed workflow step keeps its key: a replayed parent finds the failure instead of paying again', async () => {
         const failing = vi.fn(async () => { throw new Error('chain execution failed'); });
-        const first = await startJob({
+        const first = await startWorkJob({
             kind: 'callContract', sessionId: 'sess-1', idempotencyKey: 'workflow:parent-1:call',
             request: { step: 'call' }, work: failing, parentJobId: 'parent-1', workflowStep: 'call'
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(first.jobId)?.status).toBe('failed');
 
         const rerun = vi.fn(async () => ({ ok: true }));
-        const again = await startJob({
+        const again = await startWorkJob({
             kind: 'callContract', sessionId: 'sess-1', idempotencyKey: 'workflow:parent-1:call',
             request: { step: 'call' }, work: rerun, parentJobId: 'parent-1', workflowStep: 'call'
         });
-        await flushSpawn();
+        await flushJobs();
         expect(again).toMatchObject({ jobId: first.jobId, status: 'failed', deduplicated: true });
         expect(rerun).not.toHaveBeenCalled();
         expect(rows.get(first.jobId)?.idempotencyKey).toBe('workflow:parent-1:call');
     });
 
     test('different sessionIds with the same key do not collide', async () => {
-        const a = await startJob({
+        const a = await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-A', idempotencyKey: 'shared',
             request: {}, work: async () => ({ from: 'A' })
         });
-        const b = await startJob({
+        const b = await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-B', idempotencyKey: 'shared',
             request: {}, work: async () => ({ from: 'B' })
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(a.jobId).not.toBe(b.jobId);
         expect(JSON.parse(rows.get(a.jobId)!.result!)).toEqual({ from: 'A' });
@@ -1523,8 +1459,8 @@ describe('startJob: idempotency', () => {
             ID: 'winner-job', kind: 'sendToken', sessionId: 'sess-1', status: 'pending',
             idempotencyKey: key, request: JSON.stringify({ a: 1 }), payloadFingerprint: null,
             result: null, errorCode: null, errorMessage: null, startedAt: null, queuedAt: null,
-            externalExecutionAt: null, submittedAt: null, finishedAt: null, attempt: 0, maxAttempts: 1,
-            leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null, submissionId: null, txId: null, txHash: null,
+            externalExecutionAt: null, submittedAt: null, finishedAt: null, attempt: 0,
+            leaseOwner: null, heartbeatAt: null, submissionId: null, txId: null, txHash: null,
             createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString()
         };
 
@@ -1545,12 +1481,12 @@ describe('startJob: idempotency', () => {
 
         try {
             const work = vi.fn(async () => ({ ok: true }));
-            const ret = await startJob({
+            const ret = await startWorkJob({
                 kind: 'sendToken', sessionId: 'sess-1', idempotencyKey: key,
                 request: { a: 1 }, work
             });
             expect(ret).toMatchObject({ jobId: 'winner-job', deduplicated: true });
-            await flushSpawn();
+            await flushJobs();
             expect(work).not.toHaveBeenCalled(); // the loser must never run the work
         } finally {
             runMock.mockImplementation(base);
@@ -1558,29 +1494,47 @@ describe('startJob: idempotency', () => {
     });
 });
 
-// ---- Concurrency / semaphore ----------------------------------------------
+// ---- Concurrency caps ----------------------------------------------------------
 
-describe('startJob: concurrency classes', () => {
-    test('heavy kinds share one cap of 4 across kinds', async () => {
-        const releaseGates: Array<() => void> = [];
-        const inFlight = { count: 0, peak: 0 };
-        const makeWork = () => vi.fn(async () => {
+/** Job work that counts how many jobs run at once and holds each one at a gate until a release. */
+function gatedWork() {
+    const gates: Array<() => void> = [];
+    const inFlight = { count: 0, peak: 0 };
+    return {
+        inFlight,
+        gates,
+        work: () => vi.fn(async () => {
             inFlight.count++;
             inFlight.peak = Math.max(inFlight.peak, inFlight.count);
-            await new Promise<void>(r => releaseGates.push(r));
+            await new Promise<void>(release => gates.push(release));
             inFlight.count--;
-        });
-        for (const kind of ['deployContract', 'submitContractCall', 'anchorDocument', 'sendToken', 'grantDisclosure', 'fieldEqualityProof']) {
-            await startJob({ kind, sessionId: `sess-${kind}`, request: {}, work: makeWork() });
+            return { done: true };
+        }),
+        releaseOne(): void { gates.shift()!(); },
+        releaseHeld(): void { gates.splice(0).forEach(release => release()); },
+        /** Releases until no job is held, also the queued ones a release lets start. */
+        async releaseAll(): Promise<void> {
+            for (let idle = 0; idle < 2;) {
+                if (gates.length === 0) idle++;
+                else { idle = 0; gates.splice(0).forEach(release => release()); }
+                await flushJobs();
+            }
         }
-        await flushSpawn();
-        expect(inFlight.count).toBe(4);
-        expect(inFlight.peak).toBe(4);
-        releaseGates.splice(0).forEach(r => r());
-        await flushSpawn();
-        expect(inFlight.count).toBe(2);
-        releaseGates.splice(0).forEach(r => r());
-        await flushSpawn();
+    };
+}
+
+describe('startJob: concurrency caps', () => {
+    test('heavy kinds share one cap of 4 across kinds', async () => {
+        const probe = gatedWork();
+        for (const kind of ['deployContract', 'submitContractCall', 'anchorDocument', 'sendToken', 'grantDisclosure', 'fieldEqualityProof']) {
+            await startWorkJob({ kind, sessionId: `sess-${kind}`, request: {}, work: probe.work() });
+        }
+        await flushJobs();
+        expect(probe.inFlight).toEqual({ count: 4, peak: 4 });
+        probe.releaseHeld();
+        await flushJobs();
+        expect(probe.inFlight.count).toBe(2);
+        await probe.releaseAll();
     });
 
     test('workflow parents holding every parent slot leave the heavy cap free for their children', async () => {
@@ -1589,170 +1543,88 @@ describe('startJob: concurrency classes', () => {
         let parentsRunning = 0;
         let childrenRunning = 0;
         for (let i = 0; i < 4; i++) {
-            await startJob({
+            await startWorkJob({
                 kind: 'proveFieldEquality', sessionId: `p-${i}`, request: {},
                 work: vi.fn(async () => { parentsRunning++; await new Promise<void>(r => parentGates.push(r)); })
             });
         }
         for (let i = 0; i < 4; i++) {
-            await startJob({
+            await startWorkJob({
                 kind: 'fieldEqualityProof', sessionId: `c-${i}`, request: {},
                 work: vi.fn(async () => { childrenRunning++; await new Promise<void>(r => childGates.push(r)); })
             });
         }
-        await flushSpawn();
+        await flushJobs();
         expect(parentsRunning).toBe(4);
         expect(childrenRunning).toBe(4);
         [...parentGates, ...childGates].forEach(r => r());
-        await flushSpawn();
+        await flushJobs();
+        expect(parentGates.length + childGates.length).toBe(8);
     });
-});
 
-describe('startJob: per-kind semaphore', () => {
     test('heavy kind: jobs beyond the cap of 4 are queued, not run in parallel', async () => {
-        const releaseGates: Array<() => void> = [];
-        const inFlight = { count: 0, peak: 0 };
-
-        const makeWork = () => vi.fn(async () => {
-            inFlight.count++;
-            inFlight.peak = Math.max(inFlight.peak, inFlight.count);
-            await new Promise<void>(r => releaseGates.push(r));
-            inFlight.count--;
-            return { done: true };
-        });
-
-        // Fire 7 deployContract (heavy=4) jobs.
+        const probe = gatedWork();
         const jobIds: string[] = [];
         for (let i = 0; i < 7; i++) {
-            const r = await startJob({
-                kind:      'deployContract',
-                sessionId: `sess-${i}`,
-                request:   {},
-                work:      makeWork()
-            });
-            jobIds.push(r.jobId);
+            jobIds.push((await startWorkJob({ kind: 'deployContract', sessionId: `sess-${i}`, request: {}, work: probe.work() })).jobId);
         }
+        await flushJobs();
+        expect(probe.inFlight).toEqual({ count: 4, peak: 4 });
 
-        // Let all spawns dispatch.
-        await flushSpawn();
-        // Peak should be 4 with 3 queued.
-        expect(inFlight.peak).toBeLessThanOrEqual(4);
-        expect(inFlight.count).toBe(4);
-        expect(releaseGates.length).toBe(4);
-
-        // Drain the queue iteratively: each release lets one queued job pick up
-        // a slot and push its own gate. Loop until all 7 jobIds are succeeded.
-        const drainStart = Date.now();
-        while (jobIds.some(id => rows.get(id)?.status !== 'succeeded') && Date.now() - drainStart < 2000) {
-            const next = releaseGates.shift();
-            if (next) next();
-            await flushSpawn();
+        // Each finished job lets exactly one queued job take its slot.
+        for (let finished = 1; finished <= 7; finished++) {
+            probe.releaseOne();
+            await flushJobs();
+            expect(probe.inFlight.count, `after ${finished} finished`).toBe(Math.min(4, 7 - finished));
         }
-
         for (const id of jobIds) {
             expect(rows.get(id)?.status).toBe('succeeded');
         }
-        expect(inFlight.peak).toBeLessThanOrEqual(4);
-    });
-
-    test('every workflow parent kind is reconciled as a parent (none falls through to the leaf path)', () => {
-        // A parent row carries no transaction; the leaf sweep would skip it forever.
-        // Every handler kind whose executor drives runChild must be listed.
-        const parents = __workflowParentKindsForTests();
-        for (const kind of [
-            'proveFieldPredicate', 'proveClaims',
-            'proveFieldEquality', 'proveFieldMembership',
-            'proveDocumentIntegrity', 'proveDocumentDiff'
-        ]) {
-            expect(parents.has(kind), kind).toBe(true);
-        }
+        expect(probe.inFlight.peak).toBe(4);
     });
 
     test('proof-generating child kinds and caller-side builds run under the heavy cap of 4', async () => {
         for (const kind of ['fieldEqualityProof', 'fieldMembershipProof', 'documentIntegrityProof', 'documentDiffProof', 'buildSponsorable']) {
             __resetForTests();
-            const releaseGates: Array<() => void> = [];
-            const inFlight = { count: 0, peak: 0 };
-            const makeWork = () => vi.fn(async () => {
-                inFlight.count++;
-                inFlight.peak = Math.max(inFlight.peak, inFlight.count);
-                await new Promise<void>(r => releaseGates.push(r));
-                inFlight.count--;
-            });
+            const probe = gatedWork();
             for (let i = 0; i < 6; i++) {
-                await startJob({ kind, sessionId: `sess-${i}`, request: {}, work: makeWork() });
+                await startWorkJob({ kind, sessionId: `sess-${i}`, request: {}, work: probe.work() });
             }
-            await flushSpawn();
-            expect(inFlight.peak, kind).toBeLessThanOrEqual(4);
-            expect(inFlight.count, kind).toBe(4);
-            releaseGates.forEach(r => r());
-            await flushSpawn();
-            await flushSpawn();
+            await flushJobs();
+            expect(probe.inFlight, kind).toEqual({ count: 4, peak: 4 });
+            await probe.releaseAll();
+            expect(probe.inFlight, kind).toEqual({ count: 0, peak: 4 });
         }
     });
 
     test('light kind defaults to cap of 16', async () => {
-        const releaseGates: Array<() => void> = [];
-        const inFlight = { count: 0, peak: 0 };
-        const makeWork = () => vi.fn(async () => {
-            inFlight.count++;
-            inFlight.peak = Math.max(inFlight.peak, inFlight.count);
-            await new Promise<void>(r => releaseGates.push(r));
-            inFlight.count--;
-        });
-
+        const probe = gatedWork();
         for (let i = 0; i < 20; i++) {
-            await startJob({
-                kind:      'lightKindTest',   // undeclared: light by default
-                sessionId: `sess-${i}`,
-                request:   {},
-                work:      makeWork()
-            });
+            // An undeclared kind is light.
+            await startWorkJob({ kind: 'lightKindTest', sessionId: `sess-${i}`, request: {}, work: probe.work() });
         }
-        await flushSpawn();
-
-        expect(inFlight.peak).toBeLessThanOrEqual(16);
-        expect(inFlight.count).toBe(16);
-        releaseGates.forEach(r => r());
-        await flushSpawn();
-        await flushSpawn();
+        await flushJobs();
+        expect(probe.inFlight).toEqual({ count: 16, peak: 16 });
+        await probe.releaseAll();
+        expect(probe.inFlight).toEqual({ count: 0, peak: 16 });
     });
 
-    // Every wallet facade lives in the ONE worker thread and catch-up is
-    // CPU-bound single-threaded work, so concurrent prewarms do not finish
-    // sooner, they each finish N times later. Serialized, the caller's first
-    // wallet becomes usable after its own catch-up instead of all of them.
+    // All wallets sync on one worker thread, so parallel prewarms only delay each other.
     test('prewarm is capped at ONE concurrent job', async () => {
-        const releaseGates: Array<() => void> = [];
-        const inFlight = { count: 0, peak: 0 };
-        const makeWork = () => vi.fn(async () => {
-            inFlight.count++;
-            inFlight.peak = Math.max(inFlight.peak, inFlight.count);
-            await new Promise<void>(r => releaseGates.push(r));
-            inFlight.count--;
-        });
-
+        const probe = gatedWork();
         for (let i = 0; i < 4; i++) {
-            await startJob({
-                kind:      'connectWalletForSigning',
-                sessionId: `prewarm-sess-${i}`,
-                request:   {},
-                work:      makeWork()
-            });
+            await startWorkJob({ kind: 'connectWalletForSigning', sessionId: `prewarm-sess-${i}`, request: {}, work: probe.work() });
         }
-        await flushSpawn();
-
-        expect(inFlight.peak).toBe(1);
-        expect(inFlight.count).toBe(1);
+        await flushJobs();
+        expect(probe.inFlight).toEqual({ count: 1, peak: 1 });
 
         // Releasing the running one admits exactly the next, never a burst.
-        releaseGates.shift()!();
-        await flushSpawn();
-        expect(inFlight.peak).toBe(1);
+        probe.releaseOne();
+        await flushJobs();
+        expect(probe.inFlight).toEqual({ count: 1, peak: 1 });
 
-        releaseGates.forEach(r => r());
-        await flushSpawn();
-        await flushSpawn();
+        await probe.releaseAll();
+        expect(probe.inFlight).toEqual({ count: 0, peak: 1 });
     });
 });
 
@@ -1765,12 +1637,12 @@ describe('getJobById', () => {
     });
 
     test('returns the row for a known id', async () => {
-        const r = await startJob({
+        const r = await startWorkJob({
             kind: 'sendToken', sessionId: 'sess-X',
             request: { foo: 'bar' },
             work: async () => ({ ok: true })
         });
-        await flushSpawn();
+        await flushJobs();
 
         const fetched = await getJobById(r.jobId);
         expect(fetched).not.toBeNull();
@@ -1795,7 +1667,7 @@ describe('scheduleJob commit hook (ambient request context)', () => {
                 request: {}, commandVersion: 1, command: { op: 'noop' }
             });
             jobId = ret.jobId;
-            await flushSpawn();
+            await flushJobs();
             // Row inserted, but the request tx has not committed yet: the work
             // must not have started.
             expect(rows.get(jobId)!.status).toBe('pending');
@@ -1806,7 +1678,7 @@ describe('scheduleJob commit hook (ambient request context)', () => {
         }
 
         hooks['succeeded']!();
-        await flushSpawn();
+        await flushJobs();
         expect(processor).toHaveBeenCalledTimes(1);
         expect(rows.get(jobId!)!.status).toBe('succeeded');
     });
@@ -1815,7 +1687,7 @@ describe('scheduleJob commit hook (ambient request context)', () => {
         const processor = vi.fn(async () => ({ ok: true }));
         registerBackgroundJobProcessor('bareContextDispatchTest', 1, LIGHT_KIND, processor);
         const cdsMock: any = ((await import('@sap/cds')) as any).default;
-        const log = cdsMock.log();
+        const log = cdsMock.log('nightgate');
         log.warn.mockClear();
         cdsMock.context = { id: 'req-bare' };
         try {
@@ -1823,7 +1695,7 @@ describe('scheduleJob commit hook (ambient request context)', () => {
                 kind: 'bareContextDispatchTest', sessionId: 'sess-1', requestedBy: 'alice',
                 request: {}, commandVersion: 1, command: { op: 'noop' }
             });
-            await flushSpawn();
+            await flushJobs();
             // Mock contexts autocommit their writes, so immediate dispatch is
             // correct here; the warn documents that the commit signal is missing.
             expect(processor).toHaveBeenCalledTimes(1);
@@ -1834,20 +1706,22 @@ describe('scheduleJob commit hook (ambient request context)', () => {
         }
     });
 
-    test('a rolled-back request never runs the work (succeeded hook never fires)', async () => {
+    test('a rolled-back request never runs the work: the job starts only on succeeded, not on failed', async () => {
         const processor = vi.fn(async () => ({ ok: true }));
         registerBackgroundJobProcessor('rolledBackDispatchTest', 1, LIGHT_KIND, processor);
         const cdsMock: any = ((await import('@sap/cds')) as any).default;
-        cdsMock.context = { id: 'req-rollback', on: vi.fn() };
+        const handlers = new Map<string, Array<() => void>>();
+        cdsMock.context = { id: 'req-rollback', on: (event: string, handler: () => void) => handlers.set(event, [...(handlers.get(event) ?? []), handler]) };
         try {
             const ret = await startJob({
                 kind: 'rolledBackDispatchTest', sessionId: 'sess-1', requestedBy: 'alice',
                 request: {}, commandVersion: 1, command: { op: 'noop' }
             });
-            // Simulate the rollback: the row vanishes with the tx and the
-            // succeeded hook never fires.
+            // The rollback removes the row and fires failed.
             rows.delete(ret.jobId);
-            await flushSpawn();
+            for (const handler of handlers.get('failed') ?? []) handler();
+            await flushJobs();
+            expect(handlers.get('succeeded')).toHaveLength(1);
             expect(processor).not.toHaveBeenCalled();
         } finally {
             cdsMock.context = undefined;
@@ -1855,16 +1729,10 @@ describe('scheduleJob commit hook (ambient request context)', () => {
     });
 });
 
-// ---- recoverInterruptedJobs ------------------------------------------------
+// ---- restart hygiene ---------------------------------------------------------
 
 describe('supersedeQueuedJobs (prewarm boot hygiene)', () => {
-    const seed = (id: string, over: Partial<Row>) => rows.set(id, {
-        ID: id, kind: 'connectWalletForSigning', sessionId: 'sess-1', status: 'pending',
-        idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null,
-        startedAt: null, finishedAt: null,
-        createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(),
-        ...over
-    } as Row);
+    const seed = (id: string, over: Partial<Row>): Row => putJob(id, { kind: 'connectWalletForSigning', ...over });
 
     test('marks pending + running predecessors SUPERSEDED; successor, terminal rows, other kinds/sessions untouched', async () => {
         seed('old-pending', { status: 'pending' });
@@ -1939,7 +1807,7 @@ describe('supersedeQueuedJobs (prewarm boot hygiene)', () => {
         // Supersede BEFORE the detached dispatch runs: markRunning's
         // pending-only claim then finds a failed row and skips the work.
         await supersedeQueuedJobs('prewarmSkipTest', 'sess-1');
-        await flushSpawn();
+        await flushJobs();
 
         expect(processor).not.toHaveBeenCalled();
         expect(rows.get(ret.jobId)).toMatchObject({ status: 'failed', errorCode: 'SUPERSEDED' });
@@ -1954,12 +1822,12 @@ describe('supersedeQueuedJobs (prewarm boot hygiene)', () => {
             kind: 'prewarmMidRunTest', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { op: 'prewarm' }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)!.status).toBe('running');
 
         expect(await supersedeQueuedJobs('prewarmMidRunTest', 'sess-1')).toBe(1);
         release();
-        await flushSpawn();
+        await flushJobs();
 
         // No RESULT_PERSIST_FAILED, no resurrection: the row stays SUPERSEDED
         // and the late result is dropped.
@@ -1977,43 +1845,37 @@ describe('supersedeQueuedJobs (prewarm boot hygiene)', () => {
             kind: 'prewarmMidRunErrTest', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { op: 'prewarm' }
         });
-        await flushSpawn();
+        await flushJobs();
         expect(rows.get(ret.jobId)!.status).toBe('running');
 
         expect(await supersedeQueuedJobs('prewarmMidRunErrTest', 'sess-1')).toBe(1);
         releaseWithError();
-        await flushSpawn();
+        await flushJobs();
 
         expect(rows.get(ret.jobId)).toMatchObject({ status: 'failed', errorCode: 'SUPERSEDED' });
     });
 });
 
 describe('recoverInterruptedJobs', () => {
-    test('fails pre-effect work but sends external execution to reconciliation after restart', async () => {
+    test('after a restart a pending job waits, a running one runs again, and one past its boundary without an identifier fails', async () => {
         const now = new Date().toISOString();
-        rows.set('p1', { ID: 'p1', kind: 'sendToken', sessionId: 's', status: 'pending', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: null, finishedAt: null, createdAt: now, modifiedAt: now });
-        rows.set('r1', { ID: 'r1', kind: 'sendToken', sessionId: 's', status: 'running', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
-        rows.set('d1', { ID: 'd1', kind: 'sendToken', sessionId: 's', status: 'running', idempotencyKey: null, request: null, commandVersion: 1, command: '{"op":"sendToken"}', requestedBy: 'alice', result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
-        rows.set('e1', { ID: 'e1', kind: 'sendToken', sessionId: 's', status: 'external_execution', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
-        rows.set('s1', { ID: 's1', kind: 'sendToken', sessionId: 's', status: 'succeeded', idempotencyKey: null, request: null, result: '{"ok":true}', errorCode: null, errorMessage: null, startedAt: now, finishedAt: now, createdAt: now, modifiedAt: now });
-        rows.set('f1', { ID: 'f1', kind: 'sendToken', sessionId: 's', status: 'failed', idempotencyKey: null, request: null, result: null, errorCode: 'OldErr', errorMessage: 'old', startedAt: now, finishedAt: now, createdAt: now, modifiedAt: now });
+        putJob('p1', { status: 'pending' });
+        putJob('d1', { status: 'running', startedAt: now });
+        putJob('e1', { status: 'external_execution', startedAt: now });
+        putJob('s1', { status: 'succeeded', result: '{"ok":true}', startedAt: now, finishedAt: now });
+        putJob('f1', { status: 'failed', errorCode: 'OldErr', errorMessage: 'old', startedAt: now, finishedAt: now });
 
         const count = await recoverInterruptedJobs();
-        expect(count).toBe(4);
+        expect(count).toBe(3);
 
-        expect(rows.get('p1')!.status).toBe('failed');
-        expect(rows.get('p1')!.errorCode).toBe('PROCESS_RESTART_BEFORE_EXECUTION');
-        expect(rows.get('p1')!.errorMessage).toMatch(/external-effect boundary/i);
-        expect(rows.get('p1')!.finishedAt).toBeTruthy();
-
-        expect(rows.get('r1')!.status).toBe('failed');
-        expect(rows.get('r1')!.errorCode).toBe('PROCESS_RESTART_BEFORE_EXECUTION');
-        expect(rows.get('d1')).toMatchObject({ status: 'pending', leaseOwner: null, errorCode: null });
+        expect(rows.get('p1')).toMatchObject({ status: 'pending', errorCode: null, finishedAt: null });
+        expect(rows.get('d1')).toMatchObject({ status: 'pending', leaseOwner: null, errorCode: null, attempt: 2 });
         // external_execution WITHOUT an identifier: every worker submit path announces
         // its identifier and waits for the ack before sending, so nothing was
         // broadcast; fails plainly (an identifier would have parked it for reconciliation).
         expect(rows.get('e1')!.status).toBe('failed');
         expect(rows.get('e1')!.errorCode).toBe('PROCESS_RESTART_BEFORE_BROADCAST');
+        expect(rows.get('e1')!.errorMessage).toMatch(/Nothing of it is on chain, so the call may be sent again\.$/);
 
         expect(rows.get('s1')!.status).toBe('succeeded');
         expect(rows.get('f1')!.errorCode).toBe('OldErr');
@@ -2024,12 +1886,12 @@ describe('recoverInterruptedJobs', () => {
     });
 
     test('external_execution WITHOUT an identifier fails plainly for every kind (nothing announced = nothing broadcast); with one it parks for reconciliation', async () => {
-        const now = new Date().toISOString();
-        rows.set('rej', { ID: 'rej', kind: 'sponsorUnbound', sessionId: 's', status: 'external_execution', txId: null, commandVersion: 1, command: '{}', requestedBy: 'u', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
-        rows.set('amb', { ID: 'amb', kind: 'sponsorUnbound', sessionId: 's', status: 'external_execution', txId: '00ambiguous', commandVersion: 1, command: '{}', requestedBy: 'u', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
-        rows.set('oth', { ID: 'oth', kind: 'sendToken', sessionId: 's', status: 'external_execution', txId: null, idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
+        const sent = { status: 'external_execution', startedAt: new Date().toISOString() } as const;
+        putJob('rej', { ...sent, kind: 'sponsorUnbound' });
+        putJob('amb', { ...sent, kind: 'sponsorUnbound', txId: '00ambiguous' });
+        putJob('oth', { ...sent, kind: 'sendToken' });
         // An older job whose ledger hash the start moved from txId to txHash was sent.
-        rows.set('hash', { ID: 'hash', kind: 'submitContractCall', sessionId: 's', status: 'external_execution', txId: null, txHash: 'ab'.repeat(32), commandVersion: 1, command: '{}', requestedBy: 'u', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: now, finishedAt: null, createdAt: now, modifiedAt: now });
+        putJob('hash', { ...sent, kind: 'submitContractCall', txHash: 'ab'.repeat(32) });
         await recoverInterruptedJobs();
         expect(rows.get('hash')).toMatchObject({ status: 'reconciliation_required', errorCode: 'PROCESS_RESTART_RECONCILE' });
         expect(rows.get('rej')!.status).toBe('failed');
@@ -2045,15 +1907,10 @@ describe('recoverInterruptedJobs', () => {
     // facades live there) with the wallet the host actually wants.
     test('drops session-bound prewarm jobs terminally instead of re-queuing them', async () => {
         const now = new Date().toISOString();
-        const base = {
-            sessionId: 's', idempotencyKey: null, request: null, result: null,
-            errorCode: null, errorMessage: null, finishedAt: null,
-            createdAt: now, modifiedAt: now, requestedBy: 'alice'
-        };
-        rows.set('c1', { ID: 'c1', kind: 'connectWalletForSigning', status: 'running', commandVersion: 1, command: '{"op":"prewarm"}', startedAt: now, leaseOwner: 'inst-1', ...base } as any);
-        rows.set('c2', { ID: 'c2', kind: 'connectWalletForSigning', status: 'pending', commandVersion: 1, command: '{"op":"prewarm"}', startedAt: null, ...base } as any);
+        putJob('c1', { kind: 'connectWalletForSigning', status: 'running', command: '{"op":"prewarm"}', startedAt: now, leaseOwner: 'inst-1' });
+        putJob('c2', { kind: 'connectWalletForSigning', status: 'pending', command: '{"op":"prewarm"}' });
         // A funds-moving command with the same shape still returns to the queue.
-        rows.set('d1', { ID: 'd1', kind: 'sendToken', status: 'running', commandVersion: 1, command: '{"op":"sendToken"}', startedAt: now, ...base } as any);
+        putJob('d1', { kind: 'sendToken', status: 'running', command: '{"op":"sendToken"}', startedAt: now });
 
         expect(await recoverInterruptedJobs()).toBe(3);
 
@@ -2068,24 +1925,31 @@ describe('recoverInterruptedJobs', () => {
         expect(rows.get('d1')).toMatchObject({ status: 'pending', errorCode: null });
     });
 
-    // Companion to closeSessionsFromPreviousProcess: a re-queued job whose
-    // signing session was closed at boot could only die later in
-    // executeWalletCommand with a misleading "Session not found". Failing it
-    // up front gives it a restart-shaped code instead.
+    test('survives transient lock contention on the recovery UPDATE', async () => {
+        __setLockContentionBackoffForTests([0, 0, 0, 0, 0]);
+        putJob('e1', { status: 'external_execution', startedAt: new Date().toISOString() });
+
+        lockInjector.failUpdates = 2;
+        lockInjector.matchStatus = 'failed';
+
+        const count = await recoverInterruptedJobs();
+        expect(count).toBe(1);
+        expect(lockInjector.failUpdates).toBe(0);
+        expect(rows.get('e1')!.status).toBe('failed');
+        expect(rows.get('e1')!.errorCode).toBe('PROCESS_RESTART_BEFORE_BROADCAST');
+    });
+});
+
+describe('dropPendingJobsForClosedSessions', () => {
+    // A queued job of a session closed at start would fail later with "Session not found".
+    // It fails at once with a restart code instead.
     test('dropPendingJobsForClosedSessions fails pending jobs of closed sessions only', async () => {
-        const now = new Date().toISOString();
-        const base = {
-            idempotencyKey: null, request: null, result: null,
-            errorCode: null, errorMessage: null, startedAt: null, finishedAt: null,
-            createdAt: now, modifiedAt: now, requestedBy: 'alice',
-            commandVersion: 1, command: '{"op":"sendToken"}'
-        };
-        rows.set('p1', { ID: 'p1', kind: 'sendToken', status: 'pending', sessionId: 'dead-1', leaseOwner: 'inst-0', ...base } as any);
-        rows.set('p2', { ID: 'p2', kind: 'registerForDustGeneration', status: 'pending', sessionId: 'dead-2', ...base } as any);
-        // Exempt (fee-sponsor) session id is not passed in: replay stays queued.
-        rows.set('p3', { ID: 'p3', kind: 'sendToken', status: 'pending', sessionId: 'sponsor-1', ...base } as any);
-        // Post-effect states resolve from chain evidence, never from the session.
-        rows.set('p4', { ID: 'p4', kind: 'sendToken', status: 'reconciliation_required', sessionId: 'dead-1', ...base } as any);
+        putJob('p1', { kind: 'sendToken', sessionId: 'dead-1', leaseOwner: 'inst-0' });
+        putJob('p2', { kind: 'registerForDustGeneration', sessionId: 'dead-2' });
+        // The fee-sponsor session is not in the list, so its queued job stays.
+        putJob('p3', { kind: 'sendToken', sessionId: 'sponsor-1' });
+        // A job that may have reached the chain is settled from chain evidence, never from the session.
+        putJob('p4', { kind: 'sendToken', status: 'reconciliation_required', sessionId: 'dead-1' });
 
         expect(await dropPendingJobsForClosedSessions(['dead-1', 'dead-2'])).toBe(2);
 
@@ -2101,28 +1965,10 @@ describe('recoverInterruptedJobs', () => {
         expect(rows.get('p4')).toMatchObject({ status: 'reconciliation_required' });
         expect(await dropPendingJobsForClosedSessions([])).toBe(0);
     });
-
-    test('survives transient lock contention on the recovery UPDATE', async () => {
-        __setLockContentionBackoffForTests([0, 0, 0, 0, 0]);
-        const now = new Date().toISOString();
-        rows.set('p1', { ID: 'p1', kind: 'sendToken', sessionId: 's', status: 'pending', idempotencyKey: null, request: null, result: null, errorCode: null, errorMessage: null, startedAt: null, finishedAt: null, createdAt: now, modifiedAt: now });
-
-        lockInjector.failUpdates = 2;
-        lockInjector.matchStatus = 'failed';
-
-        const count = await recoverInterruptedJobs();
-        expect(count).toBe(1);
-        expect(rows.get('p1')!.status).toBe('failed');
-        expect(rows.get('p1')!.errorCode).toBe('PROCESS_RESTART_BEFORE_EXECUTION');
-    });
 });
 
-// ---- Status-write contention hardening ---------------------------------------
-//
-// A foreign long commit (multi-MB facade save) can hold the SQLite write lock
-// past busy_timeout, so the tiny mark* status UPDATEs throw "database is
-// locked". Without retries the job row is stranded in a non-terminal state
-// and pollers die on their own watchdog timeout.
+// A long foreign commit can hold the SQLite write lock past busy_timeout. The status writes then fail with
+// "database is locked" and retry, so no job row is left in a state that never ends.
 
 describe('status-write contention hardening', () => {
     beforeEach(() => {
@@ -2133,13 +1979,13 @@ describe('status-write contention hardening', () => {
     test('the ADMISSION insert survives transient lock contention (job still starts)', async () => {
         // The admission insert is retried like a status write.
         lockInjector.failInserts = 2;
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-adm',
             request:   {},
             work:      async () => ({ txId: 'tx-after-locked-insert' })
         });
-        await flushSpawn();
+        await flushJobs();
         expect(lockInjector.failInserts).toBe(0);
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('succeeded');
@@ -2151,7 +1997,7 @@ describe('status-write contention hardening', () => {
         // send it again: a 503, not a raw lock error.
         lockInjector.failInserts = 99;
         try {
-            await expect(startJob({
+            await expect(startWorkJob({
                 kind:      'sponsorUnbound',
                 sessionId: 'sess-busy',
                 request:   {},
@@ -2171,13 +2017,13 @@ describe('status-write contention hardening', () => {
         lockInjector.failUpdates = 2;
         lockInjector.matchStatus = 'succeeded';
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
             work:      async () => ({ txId: 'tx-locked-then-fine' })
         });
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('succeeded');
@@ -2189,13 +2035,13 @@ describe('status-write contention hardening', () => {
         lockInjector.failUpdates = 2;
         lockInjector.matchStatus = 'failed';
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
             work:      async () => { throw new Error('Transaction pool full: 1016 Immediately Dropped'); }
         });
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('failed');
@@ -2213,7 +2059,7 @@ describe('status-write contention hardening', () => {
             kind: 'partialWorkflow', sessionId: 'sess-1', requestedBy: 'alice',
             request: {}, commandVersion: 1, command: { op: 'workflow' }
         });
-        await flushSpawn();
+        await flushJobs();
 
         expect(rows.get(ret.jobId)).toMatchObject({
             status: 'reconciliation_required',
@@ -2229,18 +2075,19 @@ describe('status-write contention hardening', () => {
         lockInjector.failUpdates = 5;
         lockInjector.matchStatus = 'succeeded';
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
-            work:      async () => ({ txId: 'tx-landed-on-chain' })
+            work:      async () => ({ done: true })
         });
-        await flushSpawn();
+        await flushJobs();
 
+        // The job announced no transaction, so it ends failed and frees its key.
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('failed');
         expect(row.errorCode).toBe('RESULT_PERSIST_FAILED');
-        expect(row.errorMessage).toMatch(/On-chain effects may exist/);
+        expect(row.errorMessage).toMatch(/announced no transaction, so nothing of it is on chain/);
     });
 
     // A failed job frees its idempotency key and is never looked up on the chain. After a broadcast neither may happen.
@@ -2248,7 +2095,7 @@ describe('status-write contention hardening', () => {
         lockInjector.failUpdates = 5;
         lockInjector.matchStatus = 'succeeded';
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
@@ -2257,7 +2104,7 @@ describe('status-write contention hardening', () => {
                 return { txId: 'tx-landed-on-chain' };
             }
         });
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('reconciliation_required');
@@ -2272,17 +2119,19 @@ describe('status-write contention hardening', () => {
         lockInjector.failUpdates = 99;
         lockInjector.matchStatus = 'failed';
 
-        const ret = await startJob({
+        const ret = await startWorkJob({
             kind:      'sendToken',
             sessionId: 'sess-1',
             request:   {},
             work:      async () => { throw new Error('boom'); }
         });
-        await flushSpawn();
+        await flushJobs();
 
         const row = rows.get(ret.jobId)!;
         expect(row.status).toBe('running');
         expect(row.finishedAt).toBeNull();
+        const log = ((await import('@sap/cds')) as any).default.log('nightgate');
+        expect(log.error).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^markFailed\\(${ret.jobId}\\): could not persist the failure status.*UNKNOWN_ERROR: boom$`)), expect.anything());
     });
 
     test('non-lock errors in a status write are NOT retried', async () => {
@@ -2297,33 +2146,27 @@ describe('status-write contention hardening', () => {
             }
             return original(q);
         });
+        try {
+            const ret = await startWorkJob({ kind: 'sendToken', sessionId: 'sess-1', request: {}, work: async () => ({ ok: true }) });
+            await flushJobs();
 
-        const ret = await startJob({
-            kind:      'sendToken',
-            sessionId: 'sess-1',
-            request:   {},
-            work:      async () => ({ ok: true })
-        });
-        await flushSpawn();
-
-        // The write was attempted exactly once, and the RESULT_PERSIST_FAILED
-        // fallback still turned the row terminal.
-        expect(updateCalls).toBe(1);
-        const row = rows.get(ret.jobId)!;
-        expect(row.status).toBe('failed');
-        expect(row.errorCode).toBe('RESULT_PERSIST_FAILED');
-
-        runMock.mockImplementation(original);
+            // The write was attempted exactly once, and the RESULT_PERSIST_FAILED fallback still ended the job.
+            expect(updateCalls).toBe(1);
+            expect(rows.get(ret.jobId)).toMatchObject({ status: 'failed', errorCode: 'RESULT_PERSIST_FAILED' });
+        } finally {
+            runMock.mockImplementation(original);
+        }
     });
 });
 
 describe('startJob: commands it refuses to store', () => {
-    test('a command needs a positive version, an owner and a registered processor', async () => {
+    test('a job needs a command with a positive version, an owner and a registered processor', async () => {
         registerBackgroundJobProcessor('storedKind', 1, LIGHT_KIND, async () => ({ ok: true }));
         const base = { kind: 'storedKind', sessionId: 'sess-1', requestedBy: 'alice', request: {}, command: { op: 'x' } };
         await expect(startJob({ ...base, commandVersion: 0 })).rejects.toThrow(/commandVersion must be a positive integer/);
         await expect(startJob({ ...base, commandVersion: 1.5 })).rejects.toThrow(/commandVersion must be a positive integer/);
-        await expect(startJob({ ...base, commandVersion: 1, requestedBy: undefined })).rejects.toThrow(/requestedBy is required/);
+        await expect(startJob({ ...base, commandVersion: 1, requestedBy: '' })).rejects.toThrow(/requestedBy is required/);
+        await expect(startJob({ ...base, commandVersion: 1, command: undefined })).rejects.toThrow(/command is required/);
         await expect(startJob({ ...base, commandVersion: 2 })).rejects.toThrow(/no command processor registered for 'storedKind' v2/);
         expect(rows.size).toBe(0);
     });
@@ -2347,30 +2190,26 @@ describe('startJob: commands it refuses to store', () => {
     });
 });
 
-type StepError = Error & { classification?: { code: string; retryable: boolean }; step?: string };
+type StepError = Error & { code?: string; step?: string };
 
 describe('workflow steps that do not succeed', () => {
     const parentOf = (id: string) => ({ ID: id, kind: 'workflow', sessionId: 'sess-1', requestedBy: 'alice', commandVersion: 1 }) as any;
 
-    test('a parent without a session or an owner cannot start a step', async () => {
-        await expect(runChildCommand({
-            parent: { ...parentOf('p-anon'), requestedBy: null }, kind: 'childStep', step: 'one', commandVersion: 1, request: {}, command: {}
-        })).rejects.toThrow(/lacks execution identity/);
-    });
-
     test('a failed step fails the parent with CHILD_FAILED, and a second run of the parent does not run the step again', async () => {
-        const processor = vi.fn(async () => { throw new Error('the node refused the step'); });
+        const processor = vi.fn(async () => { throw new Error('1010: Invalid Transaction: Custom error: 188'); });
         registerBackgroundJobProcessor('failingStep', 1, LIGHT_KIND, processor);
         const args = { parent: parentOf('p-failed'), kind: 'failingStep', step: 'one', commandVersion: 1, request: {}, command: { op: 'submit' } };
 
         const first = runChildCommand(args).catch((e: unknown) => e);
-        await flushSpawn();
+        await flushJobs();
         const err = await first as StepError;
-        expect(err.classification).toMatchObject({ code: 'CHILD_FAILED', retryable: false });
-        expect(err.message).toMatch(/one/);
+        expect(err.code).toBe('CHILD_FAILED');
+        expect(err.message).toMatch(/step 'one'.*A new attempt runs every step again\.$/);
+        // The parent keeps the code although the message quotes the node's reject.
+        expect(classifySubmissionError(err, 'preprod').code).toBe('CHILD_FAILED');
 
         const again = await runChildCommand(args).catch((e: unknown) => e) as StepError;
-        expect(again.classification).toMatchObject({ code: 'CHILD_FAILED' });
+        expect(again.code).toBe('CHILD_FAILED');
         expect(processor).toHaveBeenCalledTimes(1);
         expect([...rows.values()].filter(r => r.parentJobId === 'p-failed')).toHaveLength(1);
     });
@@ -2380,7 +2219,7 @@ describe('workflow steps that do not succeed', () => {
             throw new WorkflowReconciliationRequiredError('sent, outcome unknown');
         });
         const pending = runChildCommand({ parent: parentOf('p-parked'), kind: 'parkedStep', step: 'send', commandVersion: 1, request: {}, command: { op: 'submit' } }).catch((e: unknown) => e);
-        await flushSpawn();
+        await flushJobs();
         const err = await pending as StepError;
         expect(err).toBeInstanceOf(WorkflowReconciliationRequiredError);
         expect(err.name).toBe('ChildReconciliationRequiredError');
@@ -2390,17 +2229,16 @@ describe('workflow steps that do not succeed', () => {
     test('a step still running at the deadline parks the parent instead of failing it', async () => {
         let release: () => void = () => undefined;
         registerBackgroundJobProcessor('slowStep', 1, LIGHT_KIND, () => new Promise(resolve => { release = () => resolve({ ok: true }); }));
-        process.env.NIGHTGATE_CHILD_JOB_WAIT_TIMEOUT_MS = '1';
+        vi.stubEnv('NIGHTGATE_CHILD_JOB_WAIT_TIMEOUT_MS', '1');
         try {
             const pending = runChildCommand({ parent: parentOf('p-slow'), kind: 'slowStep', step: 'wait', commandVersion: 1, request: {}, command: { op: 'submit' } }).catch((e: unknown) => e);
-            await flushSpawn();
+            await flushJobs();
             const err = await pending as StepError;
             expect(err).toBeInstanceOf(WorkflowReconciliationRequiredError);
             expect(err.message).toMatch(/Timed out waiting for child job .* at workflow step 'wait'/);
         } finally {
-            delete process.env.NIGHTGATE_CHILD_JOB_WAIT_TIMEOUT_MS;
             release();
-            await flushSpawn();
+            await flushJobs();
         }
     });
 });

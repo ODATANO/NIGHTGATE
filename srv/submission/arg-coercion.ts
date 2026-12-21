@@ -3,7 +3,8 @@
 
 import fs from 'fs';
 import path from 'path';
-import { NightgateError } from '../utils/errors';
+import { NightgateError, errorMessage } from '../utils/errors';
+import { hexToBytes } from '../utils/hex';
 
 /** A single circuit parameter's type, distilled from contract-info.json. */
 export interface CircuitArgType {
@@ -24,19 +25,12 @@ export class CoercionError extends NightgateError {
     }
 }
 
-const HEX_RE = /^[0-9a-fA-F]*$/;
-
 function decodeHex(hex: string, index: number, expectedLen?: number): Uint8Array {
-    const clean = hex.startsWith('0x') || hex.startsWith('0X') ? hex.slice(2) : hex;
-    if (clean.length % 2 !== 0) {
-        throw new CoercionError(index, `hex string must have an even number of characters (got ${clean.length})`);
-    }
-    if (!HEX_RE.test(clean)) {
-        throw new CoercionError(index, 'value contains non-hex characters');
-    }
-    const out = new Uint8Array(clean.length / 2);
-    for (let i = 0; i < out.length; i++) {
-        out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    let out: Uint8Array;
+    try {
+        out = hexToBytes(hex, 'hex string');
+    } catch (e) {
+        throw new CoercionError(index, errorMessage(e));
     }
     if (expectedLen !== undefined && out.length !== expectedLen) {
         throw new CoercionError(index, `expected ${expectedLen} bytes (Bytes<${expectedLen}>), got ${out.length}`);
@@ -158,8 +152,8 @@ function coerceOne(raw: unknown, argType: CircuitArgType | undefined, index: num
 
     throw new CoercionError(
         index,
-        'could not determine the circuit parameter type (the contract\'s ' +
-        'contract-info.json was not found - check the registered artifact path). ' +
+        'could not determine the circuit parameter type: the contract has no usable ' +
+        'compiler/contract-info.json under its zkConfigPath. ' +
         'Pass a tagged value instead: {"$bytes":"<hex>"} or {"$uint":<n>}.'
     );
 }

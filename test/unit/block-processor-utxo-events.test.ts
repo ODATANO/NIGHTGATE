@@ -1,13 +1,5 @@
-/**
- * Tests for the event-driven half of srv/crawler/BlockProcessor.ts: the rows
- * the Midnight pallet's events produce.
- *
- * HYBRID, like block-processor-persistence.test.ts: a REAL in-memory CAP DB via
- * cds.test(), a fake node provider, and the persist path run for real. The SDK
- * seam (srv/crawler/utxo-identity) is mocked, so no wasm and no address-format
- * package loads; the real derivations are pinned by
- * scripts/integration-test-utxo-identity.mjs against the indexer's values.
- */
+/** The rows that the Midnight pallet's events produce in srv/crawler/BlockProcessor.ts, on the in-memory CAP database.
+ *  srv/crawler/utxo-identity is mocked, so no wasm loads. scripts/integration-test-utxo-identity.mjs checks the real values. */
 
 import cds from '@sap/cds';
 
@@ -16,22 +8,17 @@ vi.mock('../../srv/crawler/utxo-identity', () => ({
     // argument still shows up as a wrong row.
     encodeUnshieldedOwner: async (raw: string, network: string) => `mn_addr_${network}_${raw.slice(0, 8)}`,
     computeInitialNonce: async (outputNo: number, intentHash: string) => `nonce-${intentHash.slice(0, 8)}-${outputNo}`,
-    resetUtxoIdentityCache: () => undefined
+    __resetUtxoIdentityCacheForTests: () => undefined
 }));
 
-import { BlockProcessor } from '../../srv/crawler/BlockProcessor';
 import { recomputeNightBalance } from '../../srv/crawler/rollback';
 import { reconcileNightBalances } from '../../srv/crawler/night-balance-reconcile';
+import { timestampHex, unsignedExtrinsic } from '../fixtures/node-encoding';
+import { processorOn } from '../fixtures/block-processor';
+import { clearChainTables, setSyncState } from '../fixtures/chain-rows';
+import { Blocks, Transactions, TransactionResults, ContractActions, UnshieldedUtxos, NightBalances } from '#cds-models/midnight';
 
 cds.test(__dirname + '/../..');
-
-const BLOCKS = 'midnight.Blocks';
-const TRANSACTIONS = 'midnight.Transactions';
-const TX_RESULTS = 'midnight.TransactionResults';
-const CONTRACT_ACTIONS = 'midnight.ContractActions';
-const UNSHIELDED_UTXOS = 'midnight.UnshieldedUtxos';
-const NIGHT_BALANCES = 'midnight.NightBalances';
-const SYNC_STATE = 'midnight.SyncState';
 
 const ADDR_A = 'aa'.repeat(32);
 const ADDR_B = 'bb'.repeat(32);
@@ -40,18 +27,7 @@ const CONTRACT = 'cc'.repeat(32);
 const OWNER_A = `mn_addr_preprod_${ADDR_A.slice(0, 8)}`;
 const OWNER_B = `mn_addr_preprod_${ADDR_B.slice(0, 8)}`;
 
-let db: any;
-
-/** A Midnight-pallet extrinsic (pallet 5, call 0), unsigned. */
-function midnightExtrinsic(salt: number): string {
-    return '0x' + Buffer.from([0x14, 0x04, 5, 0, salt]).toString('hex');
-}
-
-function timestampHex(seconds: number): string {
-    const buf = Buffer.alloc(8);
-    buf.writeBigUInt64LE(BigInt(seconds) * 1000n);
-    return '0x' + buf.toString('hex');
-}
+let db: cds.DatabaseService;
 
 function utxoEvent(address: string, intentHash: string, outputNo: number, value: bigint, tokenType = NIGHT) {
     return { address, tokenType, intentHash, value, outputNo };
@@ -61,10 +37,7 @@ function events(over: Partial<any> = {}): any {
     return { outcome: 'SUCCESS', applied: true, partialSuccess: false, created: [], spent: [], contracts: [], ...over };
 }
 
-/**
- * Runs one block whose extrinsics are all Midnight-pallet calls, with the given
- * per-extrinsic events injected at the decode seam.
- */
+/** Runs one block of Midnight pallet calls, with the given events per extrinsic injected at the decode seam. */
 async function processBlock(opts: {
     hash: string;
     height: number;
@@ -82,35 +55,27 @@ async function processBlock(opts: {
                     number: '0x' + opts.height.toString(16),
                     stateRoot: '0xstate'
                 },
-                extrinsics: Array.from({ length: count }, (_, i) => midnightExtrinsic(i))
+                extrinsics: Array.from({ length: count }, (_, i) => unsignedExtrinsic(5, 0, [i]))
             },
             justifications: null
         }),
         getRuntimeVersion: vi.fn().mockResolvedValue({ specVersion: 1000000 }),
-        getStorage: vi.fn().mockResolvedValue(timestampHex(opts.timestamp ?? 1_700_000_000))
+        getStorage: vi.fn().mockResolvedValue(timestampHex(BigInt(opts.timestamp ?? 1_700_000_000) * 1000n))
     };
-    const processor = new BlockProcessor(provider as any);
-    (processor as any).db = db;
-    vi.spyOn(processor as any, 'getEventRegistry').mockResolvedValue({});
+    const processor = processorOn(db, provider, { eventRegistry: {} });
     vi.spyOn(processor as any, 'decodeBlockEvents').mockReturnValue(opts.events);
     await processor.processBlockByHash(opts.hash);
 }
 
 beforeAll(async () => {
-    db = await cds.connect.to('db');
+    await cds.connect.to('db');
+    db = cds.db;
 });
 
 beforeEach(async () => {
     vi.clearAllMocks();
-    await db.run(cds.ql.DELETE.from(CONTRACT_ACTIONS));
-    await db.run(cds.ql.DELETE.from('midnight.TransactionFees'));
-    await db.run(cds.ql.DELETE.from(TX_RESULTS));
-    await db.run(cds.ql.DELETE.from(UNSHIELDED_UTXOS));
-    await db.run(cds.ql.DELETE.from(TRANSACTIONS));
-    await db.run(cds.ql.DELETE.from(BLOCKS));
-    await db.run(cds.ql.DELETE.from(NIGHT_BALANCES));
-    await db.run(cds.ql.DELETE.from(SYNC_STATE));
-    await db.run(cds.ql.INSERT.into(SYNC_STATE).entries({ ID: 'SINGLETON', syncStatus: 'stopped', lastIndexedHeight: 0 }));
+    await clearChainTables(db);
+    await setSyncState(db, { syncStatus: 'stopped', lastIndexedHeight: 0 });
 });
 
 describe('UnshieldedTokens events become UTXO rows', () => {
@@ -127,7 +92,7 @@ describe('UnshieldedTokens events become UTXO rows', () => {
             })]])
         });
 
-        const rows = (await db.run(cds.ql.SELECT.from(UNSHIELDED_UTXOS)))
+        const rows = (await db.run(cds.ql.SELECT.from(UnshieldedUtxos)))
             .sort((a: any, b: any) => a.outputIndex - b.outputIndex);
         expect(rows).toHaveLength(2);
         expect(rows[0]).toEqual(expect.objectContaining({
@@ -142,10 +107,10 @@ describe('UnshieldedTokens events become UTXO rows', () => {
         expect(String(rows[0].value)).toBe('5000000000');
         expect(String(rows[1].value)).toBe('44344323000000');
         // Bound to the transaction that produced them, and at its place in the chain.
-        const txRow = await db.run(cds.ql.SELECT.one.from(TRANSACTIONS));
-        expect(rows.every((r: any) => r.createdAtTransaction_ID === txRow.ID)).toBe(true);
-        expect([Number(txRow.blockHeight), txRow.indexInBlock]).toEqual([10, 0]);
-        expect(rows.map((r: any) => [Number(r.blockHeight), r.indexInBlock, r.outputIndex])).toEqual([[10, 0, 0], [10, 0, 1]]);
+        const txRow = await db.run(cds.ql.SELECT.one.from(Transactions));
+        expect(rows.every((r) => r.createdAtTransaction_ID === txRow?.ID)).toBe(true);
+        expect([Number(txRow?.blockHeight), txRow?.indexInBlock]).toEqual([10, 0]);
+        expect(rows.map((r) => [Number(r.blockHeight), r.indexInBlock, r.outputIndex])).toEqual([[10, 0, 0], [10, 0, 1]]);
     });
 
     it('accepts two outputs numbered 0 in one transaction when the intents differ', async () => {
@@ -160,10 +125,10 @@ describe('UnshieldedTokens events become UTXO rows', () => {
             })]])
         });
 
-        const rows = await db.run(cds.ql.SELECT.from(UNSHIELDED_UTXOS));
+        const rows = await db.run(cds.ql.SELECT.from(UnshieldedUtxos));
         expect(rows).toHaveLength(2);
-        expect(rows.every((r: any) => r.outputIndex === 0)).toBe(true);
-        expect(new Set(rows.map((r: any) => r.intentHash)).size).toBe(2);
+        expect(rows.every((r) => r.outputIndex === 0)).toBe(true);
+        expect(new Set(rows.map((r) => r.intentHash)).size).toBe(2);
     });
 
     it('marks a UTXO spent by (intentHash, outputIndex), including one created in the same block', async () => {
@@ -183,9 +148,9 @@ describe('UnshieldedTokens events become UTXO rows', () => {
             })]])
         });
 
-        const spentRow = await db.run(cds.ql.SELECT.one.from(UNSHIELDED_UTXOS).where({ intentHash: 'e1'.repeat(32) }));
-        const spendingTx = await db.run(cds.ql.SELECT.one.from(TRANSACTIONS).where({ block_ID: (await db.run(cds.ql.SELECT.one.from(BLOCKS).where({ hash: 'b21' }))).ID }));
-        expect(spentRow.spentAtTransaction_ID).toBe(spendingTx.ID);
+        const spentRow = await db.run(cds.ql.SELECT.one.from(UnshieldedUtxos).where({ intentHash: 'e1'.repeat(32) }));
+        const spendingTx = await db.run(cds.ql.SELECT.one.from(Transactions).where({ block_ID: (await db.run(cds.ql.SELECT.one.from(Blocks).where({ hash: 'b21' })))?.ID }));
+        expect(spentRow?.spentAtTransaction_ID).toBe(spendingTx?.ID);
 
         // Created and consumed inside one block still links up.
         await processBlock({
@@ -198,23 +163,24 @@ describe('UnshieldedTokens events become UTXO rows', () => {
                 [1, events({ spent: [utxoEvent(ADDR_A, 'f1'.repeat(32), 0, 50n)] })]
             ])
         });
-        const sameBlock = await db.run(cds.ql.SELECT.one.from(UNSHIELDED_UTXOS).where({ intentHash: 'f1'.repeat(32) }));
-        expect(sameBlock.spentAtTransaction_ID).toBeTruthy();
+        const sameBlock = await db.run(cds.ql.SELECT.one.from(UnshieldedUtxos).where({ intentHash: 'f1'.repeat(32) }));
+        expect(sameBlock?.spentAtTransaction_ID).toBeTruthy();
     });
 
     it('ignores a spend whose output was never indexed', async () => {
-        const warn = vi.spyOn(cds.log('nightgate:crawler'), 'debug').mockImplementation(() => {});
+        const debug = vi.spyOn(cds.log('nightgate:crawler'), 'debug').mockImplementation(() => {});
         try {
             await processBlock({
                 hash: '0xb3',
                 height: 12,
                 events: new Map([[0, events({ spent: [utxoEvent(ADDR_A, 'ab'.repeat(32), 3, 100n)] })]])
             });
-            expect(await db.run(cds.ql.SELECT.from(UNSHIELDED_UTXOS))).toHaveLength(0);
+            expect(await db.run(cds.ql.SELECT.from(UnshieldedUtxos))).toHaveLength(0);
+            expect(debug).toHaveBeenCalledWith(`spent UTXO ${'ab'.repeat(32)}#3 at height 12 was never indexed`);
             // The block itself still persisted.
-            expect(await db.run(cds.ql.SELECT.one.from(BLOCKS).where({ hash: 'b3' }))).toBeTruthy();
+            expect(await db.run(cds.ql.SELECT.one.from(Blocks).where({ hash: 'b3' }))).toBeTruthy();
         } finally {
-            warn.mockRestore();
+            debug.mockRestore();
         }
     });
 });
@@ -232,17 +198,17 @@ describe('contract events drive ContractActions and the transaction type', () =>
             ])
         });
 
-        const actions = await db.run(cds.ql.SELECT.from(CONTRACT_ACTIONS).orderBy('blockHeight', 'indexInBlock', 'actionIndex'));
+        const actions = await db.run(cds.ql.SELECT.from(ContractActions).orderBy('blockHeight', 'indexInBlock', 'actionIndex'));
         expect(actions).toHaveLength(3);
-        expect(actions.every((a: any) => a.contractAddress === CONTRACT)).toBe(true);
+        expect(actions.every((a) => a.contractAddress === CONTRACT)).toBe(true);
         // Every action carries its place in the chain, so the order needs no join and no insert time.
-        expect(actions.map((a: any) => [a.actionType, Number(a.blockHeight), a.indexInBlock, a.actionIndex]))
+        expect(actions.map((a) => [a.actionType, Number(a.blockHeight), a.indexInBlock, a.actionIndex]))
             .toEqual([['DEPLOY', 30, 0, 0], ['CALL', 30, 1, 0], ['UPDATE', 30, 2, 0]]);
 
-        const txRows = (await db.run(cds.ql.SELECT.from(TRANSACTIONS)))
+        const txRows = (await db.run(cds.ql.SELECT.from(Transactions)))
             .sort((a: any, b: any) => a.indexInBlock - b.indexInBlock);
-        expect(txRows.map((t: any) => t.txType)).toEqual(['contract_deploy', 'contract_call', 'contract_update']);
-        expect(txRows.every((t: any) => t.contractAddress === CONTRACT)).toBe(true);
+        expect(txRows.map((t) => t.txType)).toEqual(['contract_deploy', 'contract_call', 'contract_update']);
+        expect(txRows.every((t) => t.contractAddress === CONTRACT)).toBe(true);
     });
 
     it('writes no contract action for an applied transaction the pallet named no contract for', async () => {
@@ -253,23 +219,23 @@ describe('contract events drive ContractActions and the transaction type', () =>
             height: 31,
             events: new Map([[0, events({ created: [utxoEvent(ADDR_A, 'a1'.repeat(32), 0, 5n)] })]])
         });
-        expect(await db.run(cds.ql.SELECT.from(CONTRACT_ACTIONS))).toHaveLength(0);
-        expect((await db.run(cds.ql.SELECT.one.from(TRANSACTIONS))).txType).toBe('night_transfer');
+        expect(await db.run(cds.ql.SELECT.from(ContractActions))).toHaveLength(0);
+        expect((await db.run(cds.ql.SELECT.one.from(Transactions)))?.txType).toBe('night_transfer');
     });
 
     it('falls back to the pallet map when the block carried no events', async () => {
         await processBlock({ hash: '0xc3', height: 32, events: null });
-        const actions = await db.run(cds.ql.SELECT.from(CONTRACT_ACTIONS));
+        const actions = await db.run(cds.ql.SELECT.from(ContractActions));
         expect(actions).toHaveLength(1);
         expect(actions[0].actionType).toBe('CALL');
         expect(actions[0].contractAddress).toBeNull();
-        expect(await db.run(cds.ql.SELECT.from(TX_RESULTS))).toHaveLength(0);
+        expect(await db.run(cds.ql.SELECT.from(TransactionResults))).toHaveLength(0);
     });
 
     it('gives a failed extrinsic no contract action: it has events, and they name no contract', async () => {
         await processBlock({ hash: '0xc4', height: 33, events: new Map([[0, events({ outcome: 'FAILURE', applied: false })]]) });
-        expect(await db.run(cds.ql.SELECT.from(CONTRACT_ACTIONS))).toHaveLength(0);
-        expect((await db.run(cds.ql.SELECT.from(TX_RESULTS))).map((r: any) => r.status)).toEqual(['FAILURE']);
+        expect(await db.run(cds.ql.SELECT.from(ContractActions))).toHaveLength(0);
+        expect((await db.run(cds.ql.SELECT.from(TransactionResults))).map((r) => r.status)).toEqual(['FAILURE']);
     });
 });
 
@@ -286,11 +252,11 @@ describe('transaction results', () => {
             ])
         });
 
-        const txRows = (await db.run(cds.ql.SELECT.from(TRANSACTIONS)))
+        const txRows = (await db.run(cds.ql.SELECT.from(Transactions)))
             .sort((a: any, b: any) => a.indexInBlock - b.indexInBlock);
-        const results = await db.run(cds.ql.SELECT.from(TX_RESULTS));
-        const byTx = new Map(results.map((r: any) => [r.transaction_ID, r.status]));
-        expect(txRows.map((t: any) => byTx.get(t.ID))).toEqual(['SUCCESS', 'PARTIAL_SUCCESS', 'FAILURE']);
+        const results = await db.run(cds.ql.SELECT.from(TransactionResults));
+        const byTx = new Map(results.map((r) => [r.transaction_ID, r.status]));
+        expect(txRows.map((t) => byTx.get(t.ID))).toEqual(['SUCCESS', 'PARTIAL_SUCCESS', 'FAILURE']);
     });
 });
 
@@ -304,10 +270,10 @@ describe('NightBalances', () => {
                 created: [utxoEvent(ADDR_B, 'bb'.repeat(32), 0, 30n), utxoEvent(ADDR_A, 'bb'.repeat(32), 1, 65n)]
             })]])
         });
-        const tx = await db.run(cds.ql.SELECT.one.from(TRANSACTIONS));
-        expect(tx.senderAddress).toBe(OWNER_A);
-        expect(tx.receiverAddress).toBe(OWNER_B);
-        expect(String(tx.nightAmount)).toBe('30');
+        const tx = await db.run(cds.ql.SELECT.one.from(Transactions));
+        expect(tx?.senderAddress).toBe(OWNER_A);
+        expect(tx?.receiverAddress).toBe(OWNER_B);
+        expect(String(tx?.nightAmount)).toBe('30');
     });
 
     it('counts only NIGHT, not every token an address holds', async () => {
@@ -324,11 +290,11 @@ describe('NightBalances', () => {
         });
 
         // Both UTXOs are indexed; only the NIGHT one reaches the balance.
-        expect(await db.run(cds.ql.SELECT.from(UNSHIELDED_UTXOS))).toHaveLength(2);
-        const balance = await db.run(cds.ql.SELECT.one.from(NIGHT_BALANCES).where({ address: OWNER_A }));
-        expect(String(balance.balance)).toBe('10');
-        expect(balance.utxoCount).toBe(1);
-        expect(String(balance.totalReceived)).toBe('10');
+        expect(await db.run(cds.ql.SELECT.from(UnshieldedUtxos))).toHaveLength(2);
+        const balance = await db.run(cds.ql.SELECT.one.from(NightBalances).where({ address: OWNER_A }));
+        expect(String(balance?.balance)).toBe('10');
+        expect(balance?.utxoCount).toBe(1);
+        expect(String(balance?.totalReceived)).toBe('10');
     });
 
     it('does not credit an address that only ever held a foreign token', async () => {
@@ -339,7 +305,7 @@ describe('NightBalances', () => {
                 created: [utxoEvent(ADDR_B, 'c2'.repeat(32), 0, 500n, 'ab'.repeat(32))]
             })]])
         });
-        expect(await db.run(cds.ql.SELECT.from(NIGHT_BALANCES))).toHaveLength(0);
+        expect(await db.run(cds.ql.SELECT.from(NightBalances))).toHaveLength(0);
     });
 
     it('a foreign-token spend leaves the NIGHT balance alone', async () => {
@@ -363,15 +329,12 @@ describe('NightBalances', () => {
             })]])
         });
 
-        const balance = await db.run(cds.ql.SELECT.one.from(NIGHT_BALANCES).where({ address: OWNER_A }));
-        expect(String(balance.balance)).toBe('10');
-        expect(balance.utxoCount).toBe(1);
+        const balance = await db.run(cds.ql.SELECT.one.from(NightBalances).where({ address: OWNER_A }));
+        expect(String(balance?.balance)).toBe('10');
+        expect(balance?.utxoCount).toBe(1);
     });
 
-    /**
-     * The crawler folds balances in block by block; a reorg rebuilds them from
-     * the surviving rows. The two rules have to land on the same figures.
-     */
+    /** The crawler adds balances block by block, and a rollback rebuilds them from the remaining rows. Both give the same figures. */
     it('matches what the rollback recompute rebuilds from the same rows', async () => {
         const INTENT_1 = '01'.repeat(32);
         const INTENT_2 = '02'.repeat(32);
@@ -406,21 +369,21 @@ describe('NightBalances', () => {
             })]])
         });
 
-        const incremental = await db.run(cds.ql.SELECT.from(NIGHT_BALANCES));
-        expect(incremental.map((r: any) => r.address).sort()).toEqual([OWNER_A, OWNER_B].sort());
+        const incremental = await db.run(cds.ql.SELECT.from(NightBalances));
+        expect(incremental.map((r) => r.address).sort()).toEqual([OWNER_A, OWNER_B].sort());
 
-        const snapshot = new Map<string, any>(incremental.map((r: any) => [r.address, r]));
+        const snapshot = new Map<string, any>(incremental.map((r) => [r.address, r]));
         // A holds the 590 change, B holds the 390 it kept.
         expect(String(snapshot.get(OWNER_A).balance)).toBe('590');
         expect(String(snapshot.get(OWNER_B).balance)).toBe('390');
 
-        await db.tx(async (tx: any) => {
+        await db.tx(async (tx) => {
             for (const address of [OWNER_A, OWNER_B]) await recomputeNightBalance(tx, address);
         });
-        const rebuilt = await db.run(cds.ql.SELECT.from(NIGHT_BALANCES));
+        const rebuilt = await db.run(cds.ql.SELECT.from(NightBalances));
 
         const comparable = (rows: any[]) => rows
-            .map((r: any) => ({
+            .map((r) => ({
                 address: r.address,
                 balance: String(r.balance),
                 utxoCount: r.utxoCount,
@@ -429,11 +392,16 @@ describe('NightBalances', () => {
                 totalSent: String(r.totalSent),
                 txSentCount: r.txSentCount,
                 firstSeenHeight: Number(r.firstSeenHeight),
-                lastActivityHeight: Number(r.lastActivityHeight)
+                lastActivityHeight: Number(r.lastActivityHeight),
+                lastUpdatedHeight: Number(r.lastUpdatedHeight)
             }))
             .sort((a, b) => a.address.localeCompare(b.address));
 
         expect(comparable(rebuilt)).toEqual(comparable(incremental));
+        // Neither writer stores the time it ran. The time of a height is in Blocks.
+        for (const r of [...incremental, ...rebuilt]) {
+            expect([r.firstSeenAt, r.lastActivityAt, r.lastUpdatedAt]).toEqual([null, null, null]);
+        }
     });
 
     it('reconcile reports only rows that differ from the indexed UTXOs, and pages the address space', async () => {
@@ -456,15 +424,15 @@ describe('NightBalances', () => {
 
         expect(await reconcileNightBalances(db)).toEqual({ checked: 2, next: null, drifted: [] });
 
-        await db.run(cds.ql.UPDATE.entity(NIGHT_BALANCES).set({ balance: '5' }).where({ address: OWNER_A }));
-        await db.run(cds.ql.DELETE.from(NIGHT_BALANCES).where({ address: OWNER_B }));
+        await db.run(cds.ql.UPDATE.entity(NightBalances).set({ balance: '5' }).where({ address: OWNER_A }));
+        await db.run(cds.ql.DELETE.from(NightBalances).where({ address: OWNER_B }));
         const report = await reconcileNightBalances(db);
         expect(report.drifted).toEqual([
             { address: OWNER_A, field: 'balance', stored: '5', computed: '600' },
             { address: OWNER_B, field: 'row', stored: null, computed: '400' }
         ]);
         // Nothing was written back.
-        expect(String((await db.run(cds.ql.SELECT.one.from(NIGHT_BALANCES).where({ address: OWNER_A }))).balance)).toBe('5');
+        expect(String((await db.run(cds.ql.SELECT.one.from(NightBalances).where({ address: OWNER_A })))?.balance)).toBe('5');
 
         const first = await reconcileNightBalances(db, { limit: 1 });
         expect(first.checked).toBe(1);

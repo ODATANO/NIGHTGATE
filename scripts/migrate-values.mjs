@@ -1,6 +1,5 @@
 // Converts SQLite row values for scripts/migrate-sqlite-to-postgres.mjs. Integers arrive as BigInt.
 // A Decimal stored as a REAL of 2^53 or more was already rounded by SQLite, so the run aborts.
-// SPDX-License-Identifier: Apache-2.0
 const SMALL_INTS = new Set(['cds.Integer', 'cds.Int32', 'cds.Int16', 'cds.UInt8']);
 const BIG_INTS = new Set(['cds.Integer64', 'cds.Int64']);
 const MAX_EXACT_REAL = 2 ** 53;
@@ -28,6 +27,14 @@ export function convertValue(el, v, column = '?') {
     if (type === 'cds.Double') return typeof v === 'bigint' ? Number(v) : v;
     if (typeof v === 'bigint') return String(v);
     return v;
+}
+
+/** Lists the columns of a source table that the model lacks and that hold a value, each with its row count. */
+export function columnsLeftBehind(src, table, def) {
+    return src.prepare(`select name from pragma_table_info('${table}')`).all()
+        .filter(c => !def.elements?.[c.name])
+        .map(c => ({ column: c.name, rows: Number(src.prepare(`select count(*) n from "${table}" where "${c.name}" is not null`).get().n) }))
+        .filter(c => c.rows > 0);
 }
 
 export function convertRow(def, row) {

@@ -1,6 +1,7 @@
 // Reads the result of each extrinsic from a block's decoded `System.Events`.
 // The extrinsic only says what the transaction asked for. The Midnight pallet events say what it did.
 import type { EventRecord } from '@polkadot/types/interfaces';
+import type { ContractAction, Transaction } from '#cds-models/midnight';
 import { bareHex } from '../utils/hex-patterns';
 import { toBigInt, toInt } from '../utils/numbers';
 
@@ -16,7 +17,7 @@ export interface UtxoEvent {
 // A contract action that was applied. A failed action has no event,
 // so a partly successful transaction reports fewer actions than it contains.
 export interface ContractEvent {
-    actionType: 'DEPLOY' | 'CALL' | 'UPDATE';
+    actionType: ContractAction['actionType'];
     /** Plain 32-byte address, as used by the Midnight indexer and the submission code. */
     address: string;
 }
@@ -130,7 +131,7 @@ export function readBlockEvents(records: Iterable<EventRecord>): Map<number, Ext
 }
 
 /** Contract activity wins over a token transfer, so a contract call that also moves tokens counts as a call. */
-export function txTypeFromEvents(events: ExtrinsicEvents | undefined): string | null {
+export function txTypeFromEvents(events: ExtrinsicEvents | undefined): NonNullable<Transaction['txType']> | null {
     if (!events) return null;
     for (const { actionType } of events.contracts) {
         if (actionType === 'DEPLOY') return 'contract_deploy';
@@ -139,7 +140,10 @@ export function txTypeFromEvents(events: ExtrinsicEvents | undefined): string | 
         if (actionType === 'UPDATE') return 'contract_update';
     }
     if (events.contracts.length) return 'contract_call';
-    if (events.created.length || events.spent.length) return 'night_transfer';
+    const moved = [...events.created, ...events.spent];
+    if (moved.some(utxo => utxo.tokenType === NIGHT_RAW_TOKEN_TYPE)) return 'night_transfer';
+    // An unshielded token other than NIGHT has no type of its own.
+    if (moved.length) return 'unknown';
     return null;
 }
 

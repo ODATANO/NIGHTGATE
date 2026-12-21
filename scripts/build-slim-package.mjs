@@ -1,6 +1,5 @@
 // Builds @odatano/nightgate-tx into packages/nightgate-tx by copying files from this tree at the same relative paths.
 // Run after `npm run build`: node scripts/build-slim-package.mjs (`npm run check:slim` builds and verifies)
-// SPDX-License-Identifier: Apache-2.0
 
 import { readFile, writeFile, mkdir, rm, access, readdir, stat } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
@@ -9,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = join(ROOT, 'packages', 'nightgate-tx');
 
-// Repo-relative paths the slim package ships; `required: false` marks optional type twins.
+// Repo-relative paths the slim package ships; `buildOutput: true` marks a file the build writes.
 const FILES = [
     // the SDK entry + hosted-endpoint client
     { path: 'src/sdk/index.mjs' },
@@ -25,6 +24,7 @@ const FILES = [
     { path: 'src/txbuilder/api-provider.mjs' },
     { path: 'src/txbuilder/swap.mjs' },
     { path: 'src/txbuilder/unshielded.mjs' },
+    { path: 'src/txbuilder/wallet-sdk.mjs' },
     { path: 'src/txbuilder/prover-material.mjs' },
     { path: 'src/txbuilder/wallet-tx.mjs' },
     { path: 'src/txbuilder/holder.mjs' },
@@ -56,12 +56,18 @@ const FILES = [
     { path: 'srv/utils/indexer-url.d.ts', buildOutput: true },
     { path: 'srv/utils/hex-patterns.js', buildOutput: true },
     { path: 'srv/utils/hex-patterns.d.ts', buildOutput: true },
+    { path: 'srv/utils/receipt-signature.js', buildOutput: true },
+    { path: 'srv/utils/receipt-signature.d.ts', buildOutput: true },
     { path: 'srv/utils/indexer-graphql.js', buildOutput: true },
     { path: 'srv/utils/indexer-graphql.d.ts', buildOutput: true },
+    { path: 'srv/utils/node-rejects.js', buildOutput: true },
+    { path: 'srv/utils/node-rejects.d.ts', buildOutput: true },
     { path: 'srv/utils/runtime-version.js', buildOutput: true },
     { path: 'srv/utils/runtime-version.d.ts', buildOutput: true },
     { path: 'srv/utils/fetch-body.js', buildOutput: true },
     { path: 'srv/utils/fetch-body.d.ts', buildOutput: true },
+    { path: 'srv/utils/atomic-write.js', buildOutput: true },
+    { path: 'srv/utils/atomic-write.d.ts', buildOutput: true },
     // the signing key file and its encryption, for openContractSigningKey
     { path: 'srv/utils/export-file.js', buildOutput: true },
     { path: 'srv/utils/export-file.d.ts', buildOutput: true },
@@ -83,6 +89,11 @@ const FILES = [
     { path: 'srv/midnight/runtime-config.d.ts', buildOutput: true },
     { path: 'srv/midnight/wasm-proof-provider.js', buildOutput: true },
     { path: 'srv/midnight/wasm-proof-provider.d.ts', buildOutput: true },
+    { path: 'srv/midnight/transaction-shapes.js', buildOutput: true },
+    { path: 'srv/midnight/transaction-shapes.d.ts', buildOutput: true },
+    // the default of NIGHTGATE_SPONSOR_MAX_INPUTS, which SWAP_MAX_INPUTS takes
+    { path: 'srv/utils/config-table.js', buildOutput: true },
+    { path: 'srv/utils/config-table.d.ts', buildOutput: true },
     // Batch path: the scope runner, the segment order and the gas check.
     // The builder and the browser runner load the same files.
     { path: 'src/shared/batch-call-scope.mjs', buildOutput: true },
@@ -91,6 +102,13 @@ const FILES = [
     { path: 'src/shared/batch-segment-order.d.mts', buildOutput: true },
     { path: 'src/shared/batch-gas-preflight.mjs', buildOutput: true },
     { path: 'src/shared/batch-gas-preflight.d.mts', buildOutput: true },
+    // handles of the wallet SDK and the keys a wallet starts with
+    { path: 'src/shared/wallet-tx.mjs', buildOutput: true },
+    { path: 'src/shared/wallet-tx.d.mts', buildOutput: true },
+    { path: 'src/shared/shielded-address.mjs', buildOutput: true },
+    { path: 'src/shared/shielded-address.d.mts', buildOutput: true },
+    { path: 'src/shared/wallet-costs.mjs', buildOutput: true },
+    { path: 'src/shared/wallet-costs.d.mts', buildOutput: true },
     // the canonical membership-set rule, a re-export of @odatano/contract-kit
     { path: 'srv/submission/set-root.js', buildOutput: true },
     { path: 'srv/submission/set-root.d.ts', buildOutput: true },
@@ -114,7 +132,7 @@ async function main() {
     const pkg = JSON.parse(await readFile(join(OUT, 'package.json'), 'utf8'));
 
     // Wipe only the GENERATED trees; package.json and README are tracked files.
-    for (const d of ['src', 'srv', 'contracts']) await rm(join(OUT, d), { recursive: true, force: true });
+    for (const d of ['src', 'srv']) await rm(join(OUT, d), { recursive: true, force: true });
     await rm(join(OUT, 'LICENSE'), { force: true });
 
     let copied = 0, bytes = 0;

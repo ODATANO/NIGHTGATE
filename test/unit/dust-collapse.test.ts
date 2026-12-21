@@ -27,7 +27,7 @@ function fakeState(opts: { firstFree: number; indices: Array<[string, number]>; 
 
 const FakeDustLocalState: any = {
     deserialize: (bytes: Uint8Array) => ({
-        utxos: [{}, {}].slice(0, 2),
+        utxos: [{}, {}],
         generatingTreeRoot: () => (bytes[1] ? 8n : 7n),
         commitmentTreeRoot: () => 9n,
         walletBalance: () => 5n

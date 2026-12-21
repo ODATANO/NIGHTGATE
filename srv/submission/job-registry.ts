@@ -1,6 +1,5 @@
 // Registry of background job kinds, their processors and their finalizers.
 // A finalizer does the database writes that must follow a confirmed transaction.
-// SPDX-License-Identifier: Apache-2.0
 import type { BackgroundJob } from '#cds-models/midnight';
 import { JOB_KIND_TRAITS, LIGHT_KIND, type JobKindTraits } from './job-kinds';
 import { decrypt as decryptAtRest, getEncryptionKey } from '../utils/crypto';
@@ -11,9 +10,10 @@ import type { DbRunner } from '../utils/db-types';
 const kindTraits = new Map<string, JobKindTraits>();
 
 function isTraits(value: unknown): value is JobKindTraits {
-    const t = value as JobKindTraits | null;
-    return !!t && typeof t === 'object'
-        && typeof t.heavy === 'boolean' && typeof t.workflowParent === 'boolean' && typeof t.identifierKeyed === 'boolean';
+    return typeof value === 'object' && value !== null
+        && 'heavy' in value && typeof value.heavy === 'boolean'
+        && 'workflowParent' in value && typeof value.workflowParent === 'boolean'
+        && 'identifierKeyed' in value && typeof value.identifierKeyed === 'boolean';
 }
 
 export function declareJobKind(kind: string, traits: JobKindTraits): void {
@@ -41,7 +41,7 @@ export type BackgroundJobReconciliationFinalizer = (
     evidence: ReconciliationEvidence,
     tx: DbRunner,
     afterCommit: (work: () => Promise<void>) => void
-) => Promise<unknown>;
+) => Promise<Record<string, unknown>>;
 
 export const processors = new Map<string, BackgroundJobProcessor>();
 
@@ -57,9 +57,17 @@ export function registerBackgroundJobProcessor(kind: string, version: number, tr
     processors.set(processorKey(kind, version), processor);
 }
 
+/** Every kind and command version with a processor. */
+export function registeredProcessors(): Array<{ kind: string; version: number }> {
+    return [...processors.keys()].map(key => {
+        const [kind, version] = key.split('\0');
+        return { kind, version: Number(version) };
+    });
+}
+
 /** Declared kinds without a processor. The job runner refuses to start if there are any. */
-export function undeclaredOrUnregisteredJobKinds(): string[] {
-    const registered = new Set([...processors.keys()].map(k => k.split('\0')[0]));
+export function kindsWithoutProcessor(): string[] {
+    const registered = new Set(registeredProcessors().map(p => p.kind));
     return Object.keys(JOB_KIND_TRAITS).filter(kind => !registered.has(kind));
 }
 
@@ -73,6 +81,11 @@ export function registerBackgroundJobReconciliationFinalizer(
         throw new Error('registerBackgroundJobReconciliationFinalizer: kind, positive version and finalizer are required');
     }
     reconciliationFinalizers.set(processorKey(kind, version), finalizer);
+}
+
+export function __resetRegistryForTests(): void {
+    processors.clear();
+    reconciliationFinalizers.clear();
 }
 
 /** Operation names a stored command had under an older version. */
@@ -101,27 +114,27 @@ export function currentCommand(stored: unknown): unknown {
     return current;
 }
 
-/** The stored command of a job, decrypted and under the names of today. */
+/** The stored command of a job, decrypted and under the names of today. Throws for a row read without its command. */
 export function storedCommand(row: BackgroundJob): unknown {
+    if (!row.command) throw new Error(`Background job ${row.ID} was read without its stored command`);
     const serialized = row.commandEncoding === 'aes-gcm-v1'
-        ? decryptAtRest(row.command!, getEncryptionKey(), jobCommandBinding(String(row.ID)))
-        : row.command!;
+        ? decryptAtRest(row.command, getEncryptionKey(), jobCommandBinding(String(row.ID)))
+        : row.command;
     return currentCommand(JSON.parse(serialized));
 }
 
 export async function executePersistedCommand(row: BackgroundJob): Promise<unknown> {
-    const processor = processors.get(processorKey(row.kind, row.commandVersion!));
+    const processor = processors.get(processorKey(row.kind, row.commandVersion));
     if (!processor) throw new Error(`No background-job processor registered for '${row.kind}' v${row.commandVersion}`);
     return processor(storedCommand(row), row);
 }
 
-/** Every path that confirms a job runs this, so no job succeeds without its finalizer's writes. */
+/** Runs when a job is confirmed from the chain without its executor finishing, so it gets the writes and the result of a normal run. */
 export async function runReconciliationFinalizer(
     job: BackgroundJob, evidence: ReconciliationEvidence, tx: DbRunner, afterCommit: (work: () => Promise<void>) => void
-): Promise<unknown | undefined> {
-    const finalizer = job.commandVersion
-        ? reconciliationFinalizers.get(processorKey(job.kind, job.commandVersion))
-        : undefined;
-    if (!finalizer) return undefined;
+): Promise<Record<string, unknown>> {
+    const finalizer = reconciliationFinalizers.get(processorKey(job.kind, job.commandVersion));
+    // Settling without it would skip the job's table writes, so the job stays parked.
+    if (!finalizer) throw new Error(`no reconciliation finalizer is registered for ${job.kind} v${job.commandVersion}`);
     return finalizer(storedCommand(job), job, evidence, tx, afterCommit);
 }

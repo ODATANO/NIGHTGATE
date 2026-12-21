@@ -95,6 +95,11 @@ skip() {
     exit 0
 }
 
+# One run at a time: a restart can outlast the minute until the next cron run. Status 1 says another run holds the lock.
+exec 9>"$RUN/nightgate-watchdog.lock"
+flock -n 9 2>/dev/null
+[ $? -eq 1 ] && exit 0
+
 if ! st=$(docker inspect -f '{{.State.Health.Status}}' "$C" 2>/dev/null); then
     echo "$(now) container $C not found; set NIGHTGATE_CONTAINER" >> "$LOG"
     logger -t nightgate-watchdog "container $C not found; set NIGHTGATE_CONTAINER"

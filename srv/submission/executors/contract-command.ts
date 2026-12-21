@@ -1,5 +1,4 @@
 // Runs contract jobs: deploys, circuit calls, batches and the proof steps of workflows.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 import { assertArtifactGeneration, workerRegistration } from '../contract-registry';
 import { resolveFeeSponsor, ensureFeeSponsorFacade } from '../fee-sponsor';
@@ -10,12 +9,14 @@ import { isJobObject } from '../job-json';
 import { jobKindOp } from '../job-kinds';
 import { vaultDims } from '../verify-state';
 import { expandAllowedMask, computeRecordKey } from '../predicate-state';
-import { Documents, PredicateAttestations, DisclosureGrants, BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
+import { PredicateAttestations, BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
 import { currentGrantRow, grantJobScopeViolation } from '../../sessions/agent-grants';
 import { hexToBytes } from '../../utils/hex';
-import { recordProven, claimValidUntil, MerkleProofBundle, ContractCommandV1, ContractCommandV1WithProvenance, facadeConfigFromEnv } from '../actions/common';
+import type { JobErrorCode } from '../../utils/errors';
+import { recordProven, claimValidUntil, MerkleProofBundle, ContractCommandV1, ContractCommandV1WithProvenance, facadeConfigFromEnv, type BatchClaimCommand } from '../actions/common';
 import type { SubmissionContext } from '../actions/context';
 import type { CallResult } from '../TransactionSubmitter';
+import { createContractLandings, type LandedContractTx } from '../landed-jobs';
 
 const { UPDATE, SELECT } = cds.ql;
 
@@ -33,16 +34,84 @@ const CONTRACT_OPS: Readonly<Record<ContractCommandV1['op'], true>> = {
     registerDocument: true, retract: true, buildSponsorable: true
 };
 
-function isContractCommand(raw: unknown): raw is ContractCommandV1WithProvenance {
+/** What the proof steps of a vault workflow share. */
+type VaultWorkflow = { contractAddress: string; contractName: string; schemaId?: string; sponsorSessionId?: string };
+
+/** The proof call of one claim of a batch. Document A of a comparison is the batch payload. */
+async function claimCall(claim: BatchClaimCommand, recordKey: string, batch: { attesterId: string; validUntil?: number }): Promise<{ circuit: string; args: unknown[]; merkleProof?: MerkleProofBundle }> {
+    const validUntil = String(claimValidUntil(batch.validUntil));
+    if (claim.predicate === 'documentIntegrity' || claim.predicate === 'documentDiff') {
+        const recordKeyB = await computeRecordKey(claim.attesterIdB ?? batch.attesterId, claim.payloadHashB);
+        const mode = claim.predicate === 'documentIntegrity' ? ['0', String(claim.allowedMask), '1'] : ['1', '0', String(claim.k)];
+        return {
+            circuit: 'proveDocumentComparison', args: [recordKey, recordKeyB, ...mode, validUntil],
+            merkleProof: { docPair: { schema: claim.schema, openingA: claim.openingA, openingB: claim.openingB } }
+        };
+    }
+    if (claim.predicate === 'bytesEquality') {
+        return {
+            circuit: 'proveFieldEquality', args: [recordKey, claim.fieldKey, claim.expectedDigest, validUntil],
+            merkleProof: { fieldSalt: claim.salt, siblings: claim.siblings, dirs: claim.dirs }
+        };
+    }
+    if (claim.predicate === 'setMembership') {
+        return {
+            circuit: 'proveFieldMembership', args: [recordKey, claim.fieldKey, claim.setRoot, validUntil],
+            merkleProof: {
+                fieldDigest: claim.valueDigest, fieldSalt: claim.salt, siblings: claim.siblings, dirs: claim.dirs,
+                setProof: { siblings: claim.setSiblings, dirs: claim.setDirs }
+            }
+        };
+    }
+    return {
+        circuit: 'proveFieldPredicate', args: [recordKey, claim.fieldKey, claim.threshold, String(claim.opCode), validUntil],
+        merkleProof: { fieldValue: claim.value, fieldSalt: claim.salt, siblings: claim.siblings, dirs: claim.dirs }
+    };
+}
+
+/** One claim of a batch as its job result names it. A comparison has no field. */
+function claimResult(claim: BatchClaimCommand): Record<string, unknown> {
+    const { predicateAttestationId, predicate } = claim;
+    switch (claim.predicate) {
+        case 'bytesEquality': return { predicateAttestationId, fieldKey: claim.fieldKey, claim: { predicate, expectedDigest: claim.expectedDigest } };
+        case 'setMembership': return { predicateAttestationId, fieldKey: claim.fieldKey, claim: { predicate, setRoot: claim.setRoot } };
+        case 'documentIntegrity': return { predicateAttestationId, claim: { predicate, payloadHashB: claim.payloadHashB, allowedMask: claim.allowedMask } };
+        case 'documentDiff': return { predicateAttestationId, claim: { predicate, payloadHashB: claim.payloadHashB, k: claim.k } };
+        default: return { predicateAttestationId, fieldKey: claim.fieldKey, claim: { predicate, threshold: claim.threshold, unit: claim.unit ?? null } };
+    }
+}
+
+/** The step jobs of the vault workflows. They store their circuit args as text. */
+const VAULT_STEP_KINDS: ReadonlySet<string> = new Set([
+    'fieldAnchorRoot', 'fieldPredicateProof', 'fieldEqualityProof', 'fieldMembershipProof',
+    'documentIntegrityProof', 'documentDiffProof', 'fieldPredicateBatchProof'
+]);
+
+/** Converts the text args of a vault step to the circuit's types. The comparison takes its mask as one Boolean per slot. */
+function vaultStepArgs(circuit: string, args: unknown[], width: number): unknown[] {
+    const bytes = (i: number) => hexToBytes(String(args[i]));
+    const uint = (i: number) => BigInt(String(args[i]));
+    switch (circuit) {
+        case 'anchorContentRoot': return [bytes(0), bytes(1), bytes(2)];
+        case 'proveFieldPredicate': return [bytes(0), bytes(1), uint(2), uint(3), uint(4)];
+        case 'proveFieldEquality':
+        case 'proveFieldMembership': return [bytes(0), bytes(1), bytes(2), uint(3)];
+        case 'proveDocumentComparison': return [bytes(0), bytes(1), uint(2), expandAllowedMask(Number(args[3]), width), uint(4), uint(5)];
+        default: throw new Error(`vault step circuit '${circuit}' has no argument types`);
+    }
+}
+
+export function isContractCommand(raw: unknown): raw is ContractCommandV1WithProvenance {
     return typeof raw === 'object' && raw !== null && 'op' in raw && typeof raw.op === 'string'
         && Object.prototype.hasOwnProperty.call(CONTRACT_OPS, raw.op);
 }
 
 export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' | 'walletFactory' | 'contractResolver' | 'submitterFactory' | 'argTypesLoader' | 'confirmedDisclosureLevel' | 'heightStamp' | 'notNewerThan' | 'clearPendingDisclosureLevel' | 'reindexAfterSubmit' | 'buildSubmitterDeps'>) {
-    const { db, walletFactory, contractResolver, submitterFactory, argTypesLoader, confirmedDisclosureLevel, heightStamp, notNewerThan, clearPendingDisclosureLevel, reindexAfterSubmit, buildSubmitterDeps } = ctx;
+    const { db, walletFactory, contractResolver, submitterFactory, argTypesLoader, clearPendingDisclosureLevel, reindexAfterSubmit, buildSubmitterDeps } = ctx;
+    const recordContractLanding = createContractLandings(ctx);
 
     const executeContractCommand = async (raw: unknown, job: BackgroundJob): Promise<unknown> => {
-        if (!isContractCommand(raw) || job.commandVersion !== 1 || !job.sessionId || !job.requestedBy) {
+        if (!isContractCommand(raw) || job.commandVersion !== 1) {
             throw new Error(`Invalid persisted contract command for job ${job.ID}`);
         }
         const command = raw;
@@ -61,7 +130,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
         if (job.grantId) {
             const grant = await currentGrantRow(db, String(job.grantId));
             if (!grant) {
-                throw Object.assign(new Error(`agent grant ${job.grantId} is revoked or expired; the job was not executed`), { code: 'AGENT_GRANT_REVOKED', retryable: false });
+                throw Object.assign(new Error(`agent grant ${job.grantId} is revoked or expired; the job was not executed`), { code: 'AGENT_GRANT_REVOKED' satisfies JobErrorCode });
             }
             let parentKind: string | null = null;
             if (job.parentJobId) {
@@ -70,7 +139,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             }
             const scope = grantJobScopeViolation(grant, { kind: job.kind, parentJobId: job.parentJobId, parentKind }, command);
             if (scope) {
-                throw Object.assign(new Error(`agent grant ${job.grantId}: ${scope}; the job was not executed`), { code: 'AGENT_GRANT_SCOPE', retryable: false });
+                throw Object.assign(new Error(`agent grant ${job.grantId}: ${scope}; the job was not executed`), { code: 'AGENT_GRANT_SCOPE' satisfies JobErrorCode });
             }
         }
         // Step jobs get the parent's contract digest. If the name changes between steps,
@@ -88,14 +157,25 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             throw new Error(`Workflow step '${args.step}' of job ${job.ID} finished without a transaction hash`);
         };
 
+        /** Anchors a content root in a transaction of its own, before the proof that reads it. */
+        const anchorRoot = (wf: VaultWorkflow, step: string, payloadHash: string, contentRoot: string): Promise<unknown> => runChild({
+            parent: job, kind: 'fieldAnchorRoot', step, commandVersion: 1,
+            request: { circuit: 'anchorContentRoot', payloadHash },
+            command: { op: 'call', contractAddress: wf.contractAddress, circuit: 'anchorContentRoot', contractName: wf.contractName, args: [payloadHash, contentRoot, wf.schemaId], sponsorSessionId: wf.sponsorSessionId } satisfies ContractCommandV1
+        });
+        /** Records the proof's transaction on the claims. It is on chain, so no row may be missed. */
+        const markProven = async (predicateAttestationIds: string[], txHash: string): Promise<void> => {
+            const provenAt = new Date().toISOString();
+            await recordProven(job.ID, txHash, () => db.run(UPDATE.entity(PredicateAttestations)
+                .set({ provenTxHash: txHash, provenAt, modifiedAt: provenAt })
+                .where({ ID: { in: predicateAttestationIds } })));
+        };
+        const proofOf = (wf: VaultWorkflow, txHash: string, circuit: string) =>
+            ({ system: 'midnight-compact', circuit, verificationMethod: wf.contractAddress, proofValue: txHash });
+        const feeSponsorOf = (wf: VaultWorkflow) => (wf.sponsorSessionId ? { feeSponsor: wf.sponsorSessionId } : {});
+
         if (command.op === 'fieldPredicateWorkflow') {
-            if (command.contentRoot) {
-                await runChild({
-                    parent: job, kind: 'fieldAnchorRoot', step: 'anchorContentRoot', commandVersion: 1,
-                    request: { circuit: 'anchorContentRoot', payloadHash: command.payloadHash },
-                    command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHash, command.contentRoot, command.schemaId], sponsorSessionId: command.sponsorSessionId }
-                });
-            }
+            if (command.contentRoot) await anchorRoot(command, 'anchorContentRoot', command.payloadHash, command.contentRoot);
             const proof = await runChildCall({
                 parent: job, kind: 'fieldPredicateProof', step: 'proveFieldPredicate', commandVersion: 1,
                 request: { circuit: 'proveFieldPredicate', payloadHash: command.payloadHash, fieldKey: command.fieldKey },
@@ -103,26 +183,19 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                     op: 'call', contractAddress: command.contractAddress, circuit: 'proveFieldPredicate', contractName: command.contractName,
                     args: [await computeRecordKey(command.attesterId, command.payloadHash), command.fieldKey, command.threshold, String(command.opCode), String(claimValidUntil(command.validUntil))],
                     merkleProof: { fieldValue: command.value, fieldSalt: command.salt, siblings: command.siblings, dirs: command.dirs }, sponsorSessionId: command.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             });
-            const provenAt = new Date().toISOString();
-            await recordProven(job.ID, proof.txHash, () => db.run(UPDATE.entity(PredicateAttestations).set({ provenTxHash: proof.txHash, provenAt, modifiedAt: provenAt }).where({ ID: command.predicateAttestationId })));
+            await markProven([command.predicateAttestationId], proof.txHash);
             return {
                 predicateAttestationId: command.predicateAttestationId, payloadHash: command.payloadHash, fieldKey: command.fieldKey,
                 claim: { predicate: command.predicate, threshold: command.threshold, unit: command.unit ?? null },
-                proof: { system: 'midnight-compact', circuit: 'proveFieldPredicate', verificationMethod: command.contractAddress, proofValue: proof.txHash },
-                ...(command.sponsorSessionId ? { feeSponsor: command.sponsorSessionId } : {})
+                proof: proofOf(command, proof.txHash, 'proveFieldPredicate'),
+                ...feeSponsorOf(command)
             };
         }
 
         if (command.op === 'fieldEqualityWorkflow') {
-            if (command.contentRoot) {
-                await runChild({
-                    parent: job, kind: 'fieldAnchorRoot', step: 'anchorContentRoot', commandVersion: 1,
-                    request: { circuit: 'anchorContentRoot', payloadHash: command.payloadHash },
-                    command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHash, command.contentRoot, command.schemaId], sponsorSessionId: command.sponsorSessionId }
-                });
-            }
+            if (command.contentRoot) await anchorRoot(command, 'anchorContentRoot', command.payloadHash, command.contentRoot);
             // The digest is a public circuit argument. Only the Merkle path stays private.
             const proof = await runChildCall({
                 parent: job, kind: 'fieldEqualityProof', step: 'proveFieldEquality', commandVersion: 1,
@@ -131,26 +204,19 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                     op: 'call', contractAddress: command.contractAddress, circuit: 'proveFieldEquality', contractName: command.contractName,
                     args: [await computeRecordKey(command.attesterId, command.payloadHash), command.fieldKey, command.expectedDigest, String(claimValidUntil(command.validUntil))],
                     merkleProof: { fieldSalt: command.salt, siblings: command.siblings, dirs: command.dirs }, sponsorSessionId: command.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             });
-            const provenAt = new Date().toISOString();
-            await recordProven(job.ID, proof.txHash, () => db.run(UPDATE.entity(PredicateAttestations).set({ provenTxHash: proof.txHash, provenAt, modifiedAt: provenAt }).where({ ID: command.predicateAttestationId })));
+            await markProven([command.predicateAttestationId], proof.txHash);
             return {
                 predicateAttestationId: command.predicateAttestationId, payloadHash: command.payloadHash, fieldKey: command.fieldKey,
                 claim: { predicate: 'bytesEquality', expectedDigest: command.expectedDigest },
-                proof: { system: 'midnight-compact', circuit: 'proveFieldEquality', verificationMethod: command.contractAddress, proofValue: proof.txHash },
-                ...(command.sponsorSessionId ? { feeSponsor: command.sponsorSessionId } : {})
+                proof: proofOf(command, proof.txHash, 'proveFieldEquality'),
+                ...feeSponsorOf(command)
             };
         }
 
         if (command.op === 'fieldMembershipWorkflow') {
-            if (command.contentRoot) {
-                await runChild({
-                    parent: job, kind: 'fieldAnchorRoot', step: 'anchorContentRoot', commandVersion: 1,
-                    request: { circuit: 'anchorContentRoot', payloadHash: command.payloadHash },
-                    command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHash, command.contentRoot, command.schemaId], sponsorSessionId: command.sponsorSessionId }
-                });
-            }
+            if (command.contentRoot) await anchorRoot(command, 'anchorContentRoot', command.payloadHash, command.contentRoot);
             const proof = await runChildCall({
                 parent: job, kind: 'fieldMembershipProof', step: 'proveFieldMembership', commandVersion: 1,
                 request: { circuit: 'proveFieldMembership', payloadHash: command.payloadHash, fieldKey: command.fieldKey },
@@ -163,69 +229,48 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
                         setProof: { siblings: command.setSiblings, dirs: command.setDirs }
                     },
                     sponsorSessionId: command.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             });
-            const provenAt = new Date().toISOString();
-            await recordProven(job.ID, proof.txHash, () => db.run(UPDATE.entity(PredicateAttestations).set({ provenTxHash: proof.txHash, provenAt, modifiedAt: provenAt }).where({ ID: command.predicateAttestationId })));
+            await markProven([command.predicateAttestationId], proof.txHash);
             return {
                 predicateAttestationId: command.predicateAttestationId, payloadHash: command.payloadHash, fieldKey: command.fieldKey,
                 claim: { predicate: 'setMembership', setRoot: command.setRoot },
-                proof: { system: 'midnight-compact', circuit: 'proveFieldMembership', verificationMethod: command.contractAddress, proofValue: proof.txHash },
-                ...(command.sponsorSessionId ? { feeSponsor: command.sponsorSessionId } : {})
+                proof: proofOf(command, proof.txHash, 'proveFieldMembership'),
+                ...feeSponsorOf(command)
             };
         }
 
         if (command.op === 'documentIntegrityWorkflow' || command.op === 'documentDiffWorkflow') {
             // Each optional contentRoot is stored in its own transaction.
             // The batch action does everything in one transaction.
-            if (command.contentRootA) {
-                await runChild({
-                    parent: job, kind: 'fieldAnchorRoot', step: 'anchorContentRootA', commandVersion: 1,
-                    request: { circuit: 'anchorContentRoot', payloadHash: command.payloadHashA },
-                    command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHashA, command.contentRootA, command.schemaId], sponsorSessionId: command.sponsorSessionId }
-                });
-            }
-            if (command.contentRootB) {
-                await runChild({
-                    parent: job, kind: 'fieldAnchorRoot', step: 'anchorContentRootB', commandVersion: 1,
-                    request: { circuit: 'anchorContentRoot', payloadHash: command.payloadHashB },
-                    command: { op: 'call', contractAddress: command.contractAddress, circuit: 'anchorContentRoot', contractName: command.contractName, args: [command.payloadHashB, command.contentRootB, command.schemaId], sponsorSessionId: command.sponsorSessionId }
-                });
-            }
+            if (command.contentRootA) await anchorRoot(command, 'anchorContentRootA', command.payloadHashA, command.contentRootA);
+            if (command.contentRootB) await anchorRoot(command, 'anchorContentRootB', command.payloadHashB, command.contentRootB);
             const recordKeyA = await computeRecordKey(command.attesterIdA, command.payloadHashA);
             const recordKeyB = await computeRecordKey(command.attesterIdB, command.payloadHashB);
             const isIntegrity = command.op === 'documentIntegrityWorkflow';
             // One circuit serves both comparisons through a mode argument, because each circuit
             // adds deploy size. The unused mode gets harmless values, mask 0 or k 1.
-            const proof = isIntegrity
-                ? await runChildCall({
-                    parent: job, kind: 'documentIntegrityProof', step: 'proveDocumentComparison-integrity', commandVersion: 1,
-                    request: { circuit: 'proveDocumentComparison', mode: 'integrity', payloadHashA: command.payloadHashA, payloadHashB: command.payloadHashB },
-                    command: {
-                        op: 'call', contractAddress: command.contractAddress, circuit: 'proveDocumentComparison', contractName: command.contractName,
-                        args: [recordKeyA, recordKeyB, '0', String(command.allowedMask), '1', String(claimValidUntil(command.validUntil))],
-                        merkleProof: { docPair: { schema: command.schema, openingA: command.openingA, openingB: command.openingB } }, sponsorSessionId: command.sponsorSessionId
-                    }
-                })
-                : await runChildCall({
-                    parent: job, kind: 'documentDiffProof', step: 'proveDocumentComparison-diff', commandVersion: 1,
-                    request: { circuit: 'proveDocumentComparison', mode: 'diff', payloadHashA: command.payloadHashA, payloadHashB: command.payloadHashB },
-                    command: {
-                        op: 'call', contractAddress: command.contractAddress, circuit: 'proveDocumentComparison', contractName: command.contractName,
-                        args: [recordKeyA, recordKeyB, '1', '0', String(command.k), String(claimValidUntil(command.validUntil))],
-                        merkleProof: { docPair: { schema: command.schema, openingA: command.openingA, openingB: command.openingB } }, sponsorSessionId: command.sponsorSessionId
-                    }
-                });
-            const provenAt = new Date().toISOString();
-            await recordProven(job.ID, proof.txHash, () => db.run(UPDATE.entity(PredicateAttestations).set({ provenTxHash: proof.txHash, provenAt, modifiedAt: provenAt }).where({ ID: command.predicateAttestationId })));
+            const mode = isIntegrity
+                ? { kind: 'documentIntegrityProof', step: 'proveDocumentComparison-integrity', name: 'integrity', args: ['0', String(command.allowedMask), '1'] }
+                : { kind: 'documentDiffProof', step: 'proveDocumentComparison-diff', name: 'diff', args: ['1', '0', String(command.k)] };
+            const proof = await runChildCall({
+                parent: job, kind: mode.kind, step: mode.step, commandVersion: 1,
+                request: { circuit: 'proveDocumentComparison', mode: mode.name, payloadHashA: command.payloadHashA, payloadHashB: command.payloadHashB },
+                command: {
+                    op: 'call', contractAddress: command.contractAddress, circuit: 'proveDocumentComparison', contractName: command.contractName,
+                    args: [recordKeyA, recordKeyB, ...mode.args, String(claimValidUntil(command.validUntil))],
+                    merkleProof: { docPair: { schema: command.schema, openingA: command.openingA, openingB: command.openingB } }, sponsorSessionId: command.sponsorSessionId
+                } satisfies ContractCommandV1
+            });
+            await markProven([command.predicateAttestationId], proof.txHash);
             return {
                 predicateAttestationId: command.predicateAttestationId,
                 payloadHashA: command.payloadHashA, payloadHashB: command.payloadHashB,
-                claim: isIntegrity
+                claim: command.op === 'documentIntegrityWorkflow'
                     ? { predicate: 'documentIntegrity', allowedMask: command.allowedMask }
                     : { predicate: 'documentDiff', k: command.k },
-                proof: { system: 'midnight-compact', circuit: 'proveDocumentComparison', verificationMethod: command.contractAddress, proofValue: proof.txHash },
-                ...(command.sponsorSessionId ? { feeSponsor: command.sponsorSessionId } : {})
+                proof: proofOf(command, proof.txHash, 'proveDocumentComparison'),
+                ...feeSponsorOf(command)
             };
         }
 
@@ -237,70 +282,20 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             if (command.contentRoot) {
                 calls.push({ circuit: 'anchorContentRoot', args: [command.payloadHash, command.contentRoot, command.schemaId] });
             }
-            for (const claim of command.claims) {
-                if (claim.predicate === 'documentIntegrity') {
-                    calls.push({
-                        circuit: 'proveDocumentComparison',
-                        args: [recordKey, await computeRecordKey(claim.attesterIdB ?? command.attesterId, claim.payloadHashB!), '0', String(claim.allowedMask), '1', String(claimValidUntil(claim.validUntil ?? command.validUntil))],
-                        merkleProof: { docPair: { schema: claim.schema, openingA: claim.openingA, openingB: claim.openingB } }
-                    });
-                } else if (claim.predicate === 'documentDiff') {
-                    calls.push({
-                        circuit: 'proveDocumentComparison',
-                        args: [recordKey, await computeRecordKey(claim.attesterIdB ?? command.attesterId, claim.payloadHashB!), '1', '0', String(claim.k), String(claimValidUntil(claim.validUntil ?? command.validUntil))],
-                        merkleProof: { docPair: { schema: claim.schema, openingA: claim.openingA, openingB: claim.openingB } }
-                    });
-                } else if (claim.predicate === 'bytesEquality') {
-                    calls.push({
-                        circuit: 'proveFieldEquality',
-                        args: [recordKey, claim.fieldKey, claim.expectedDigest, String(claimValidUntil(claim.validUntil ?? command.validUntil))],
-                        merkleProof: { fieldSalt: claim.salt, siblings: claim.siblings, dirs: claim.dirs }
-                    });
-                } else if (claim.predicate === 'setMembership') {
-                    calls.push({
-                        circuit: 'proveFieldMembership',
-                        args: [recordKey, claim.fieldKey, claim.setRoot, String(claimValidUntil(claim.validUntil ?? command.validUntil))],
-                        merkleProof: {
-                            fieldDigest: claim.valueDigest, fieldSalt: claim.salt,
-                            siblings: claim.siblings, dirs: claim.dirs,
-                            setProof: { siblings: claim.setSiblings!, dirs: claim.setDirs! }
-                        }
-                    });
-                } else {
-                    calls.push({
-                        circuit: 'proveFieldPredicate',
-                        args: [recordKey, claim.fieldKey, claim.threshold, String(claim.opCode), String(claimValidUntil(claim.validUntil ?? command.validUntil))],
-                        merkleProof: { fieldValue: claim.value, fieldSalt: claim.salt, siblings: claim.siblings, dirs: claim.dirs }
-                    });
-                }
-            }
+            for (const claim of command.claims) calls.push(await claimCall(claim, recordKey, command));
             const proof = await runChildCall({
                 parent: job, kind: 'fieldPredicateBatchProof', step: 'proveFieldPredicateBatch', commandVersion: 1,
                 request: { circuits: calls.map(c => c.circuit), payloadHash: command.payloadHash, claimCount: command.claims.length },
                 // The claims do not depend on each other, so their order is free.
                 // Only a contentRoot call in the batch must stay first.
-                command: { op: 'callBatch', contractAddress: command.contractAddress, calls, contractName: command.contractName, sponsorSessionId: command.sponsorSessionId, independentCalls: true, orderedPrefix: calls[0]?.circuit === 'anchorContentRoot' ? 1 : 0 }
+                command: { op: 'callBatch', contractAddress: command.contractAddress, calls, contractName: command.contractName, sponsorSessionId: command.sponsorSessionId, independentCalls: true, orderedPrefix: calls[0]?.circuit === 'anchorContentRoot' ? 1 : 0 } satisfies ContractCommandV1
             });
-            // Update all rows in one statement. The transaction is on chain, so no row may be missed.
-            const provenAtBatch = new Date().toISOString();
-            await recordProven(job.ID, proof.txHash, () => db.run(UPDATE.entity(PredicateAttestations)
-                .set({ provenTxHash: proof.txHash, provenAt: provenAtBatch, modifiedAt: provenAtBatch })
-                .where({ ID: { in: command.claims.map(c => c.predicateAttestationId) } })));
+            await markProven(command.claims.map(c => c.predicateAttestationId), proof.txHash);
             return {
                 payloadHash: command.payloadHash,
-                claims: command.claims.map(c => ({
-                    predicateAttestationId: c.predicateAttestationId, fieldKey: c.fieldKey,
-                    claim: {
-                        predicate: c.predicate,
-                        ...(c.predicate === 'bytesEquality' ? { expectedDigest: c.expectedDigest }
-                            : c.predicate === 'setMembership' ? { setRoot: c.setRoot }
-                            : c.predicate === 'documentIntegrity' ? { payloadHashB: c.payloadHashB, allowedMask: c.allowedMask }
-                            : c.predicate === 'documentDiff' ? { payloadHashB: c.payloadHashB, k: c.k }
-                            : { threshold: c.threshold, unit: c.unit ?? null })
-                    }
-                })),
-                proof: { system: 'midnight-compact', circuit: 'proveFieldPredicate', verificationMethod: command.contractAddress, proofValue: proof.txHash },
-                ...(command.sponsorSessionId ? { feeSponsor: command.sponsorSessionId } : {})
+                claims: command.claims.map(claimResult),
+                proof: { system: 'midnight-compact', circuits: [...new Set(calls.map(c => c.circuit).filter(c => c !== 'anchorContentRoot'))], verificationMethod: command.contractAddress, proofValue: proof.txHash },
+                ...feeSponsorOf(command)
             };
         }
         const facadeCfg = facadeConfigFromEnv();
@@ -315,169 +310,86 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
         const sponsor = command.sponsorSessionId
             ? await resolveFeeSponsor({ db, sponsorSessionId: command.sponsorSessionId, requestingUserId: job.requestedBy, config: getNightgateConfig() })
             : null;
-        await wallet.ensureFacade?.();
+        await wallet.ensureFacade();
         if (sponsor) await ensureFeeSponsorFacade(sponsor, facadeCfg);
         const submitter = submitterFactory(buildSubmitterDeps(db, resolved, wallet, sponsor?.accountId));
-
-        if (command.op === 'deploy') {
-            const result = await submitter.deploy({
-                contractName: command.contractName,
-                registration: workerRegistration(resolved),
-                initialPrivateState: command.initialPrivateState,
-                sessionId: job.sessionId,
-                ...(command.recoveryId ? { recoveryId: command.recoveryId } : {})
-            });
-            return { submissionId: result.submissionId, txId: result.txId, txHash: result.txHash, contractAddress: result.contractAddress, status: result.status, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
-        }
-
-        if (command.op === 'anchorDocument') {
-            const result = await submitter.call({
-                contractAddress: command.contractAddress,
-                circuit: 'attest',
-                args: [hexToBytes(command.payloadHash), hexToBytes(command.metadataHash)],
-                contractName: command.contractName,
-                registration: workerRegistration(resolved),
-                sessionId: job.sessionId
-            });
-            const anchoredAt = new Date().toISOString();
-            await db.run(UPDATE.entity(Documents).set({ anchoredTxHash: result.txHash, anchoredAt, modifiedAt: anchoredAt }).where({ ID: command.anchorId }));
-            return { anchorId: command.anchorId, attestationId: command.payloadHash, attesterId: command.attesterId ?? null, txId: result.txId, txHash: result.txHash, anchoredAt, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
-        }
-
-        if (command.op === 'grantDisclosure' || command.op === 'revokeDisclosure') {
-            const isGrant = command.op === 'grantDisclosure';
-            let result: { txId: string; txHash: string; blockHeight?: number | null };
-            try {
-                result = await submitter.call({
-                    contractAddress: command.contractAddress,
-                    circuit: isGrant ? 'grantDisclosure' : 'revokeDisclosure',
-                    args: isGrant
-                        ? [hexToBytes(command.payloadHash), hexToBytes(command.grantee), BigInt(command.level)]
-                        : [hexToBytes(command.payloadHash), hexToBytes(command.grantee)],
-                    contractName: command.contractName,
-                    registration: workerRegistration(resolved),
-                    sessionId: job.sessionId
-                });
-            } catch (err) {
-                // The chain did not take the change, so the confirmed level stays.
-                if (isGrant) await clearPendingDisclosureLevel(command.disclosureGrantId, command.level);
-                throw err;
-            }
-            const changedAt = new Date().toISOString();
-            const landed = result.blockHeight ?? null;
-            if (isGrant) {
-                await db.run(notNewerThan(UPDATE.entity(DisclosureGrants)
-                    .set(confirmedDisclosureLevel(command.level, result.txHash, changedAt, landed))
-                    .where({ ID: command.disclosureGrantId }), landed));
-            } else {
-                await db.run(notNewerThan(UPDATE.entity(DisclosureGrants).set({ revokedTxHash: result.txHash, isActive: false, modifiedAt: changedAt, ...heightStamp(landed) }).where({ contractAddress: command.contractAddress, attesterId: command.attesterId, payloadHash: command.payloadHash, grantee: command.grantee }), landed));
-            }
-            await reindexAfterSubmit(command.contractAddress, resolved, landed, job, command.contractName);
-            return { ...(isGrant ? { disclosureGrantId: command.disclosureGrantId, level: command.level } : {}), payloadHash: command.payloadHash, grantee: command.grantee, txId: result.txId, txHash: result.txHash };
-        }
-
-        if (command.op === 'registerDocument') {
-            // Mode 0 registers the id, 1 removes it, 2 hands the registrar role to someone else.
-            // In modes 3 and 4 the recovery identity sets a new registrar or a new recovery identity.
-            const result = await submitter.call({
-                contractAddress: command.contractAddress,
-                circuit: 'registerDocument',
-                args: [BigInt(command.mode ?? 0), hexToBytes(command.documentId), hexToBytes(command.ownerId)],
-                contractName: command.contractName,
-                registration: workerRegistration(resolved),
-                sessionId: job.sessionId
-            });
-            return { documentId: command.documentId, ownerId: command.ownerId, mode: command.mode ?? 0, contractAddress: command.contractAddress, txId: result.txId, txHash: result.txHash, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
-        }
-
-        if (command.op === 'retract') {
-            const result = await submitter.call({
-                contractAddress: command.contractAddress,
-                circuit: 'retract',
-                args: [BigInt(command.mode), hexToBytes(command.key)],
-                contractName: command.contractName,
-                registration: workerRegistration(resolved),
-                sessionId: job.sessionId
-            });
-            if (command.mode === 0) {
-                // Retracting the attestation also removed its disclosure grants on-chain.
-                const changedAt = new Date().toISOString();
-                const landed = result.blockHeight ?? null;
-                await db.run(notNewerThan(UPDATE.entity(DisclosureGrants).set({ isActive: false, revokedTxHash: result.txHash, modifiedAt: changedAt, ...heightStamp(landed) }).where({ contractAddress: command.contractAddress, attesterId: command.attesterId, payloadHash: command.key, isActive: true }), landed));
-                await reindexAfterSubmit(command.contractAddress, resolved, landed, job, command.contractName);
-            }
-            return { mode: command.mode, key: command.key, contractAddress: command.contractAddress, txId: result.txId, txHash: result.txHash, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
-        }
-
-        if (command.op === 'callBatch') {
-            // The stored args are raw JSON. Convert each call's args like the single call below.
-            const coercedCalls = command.calls.map(c => {
-                if (job.kind === 'fieldPredicateBatchProof') {
-                    const args = c.circuit === 'anchorContentRoot'
-                        ? [hexToBytes(String(c.args[0])), hexToBytes(String(c.args[1])), hexToBytes(String(c.args[2]))]
-                        : (c.circuit === 'proveFieldEquality' || c.circuit === 'proveFieldMembership')
-                            ? [hexToBytes(String(c.args[0])), hexToBytes(String(c.args[1])), hexToBytes(String(c.args[2])), BigInt(String(c.args[3]))]
-                            : c.circuit === 'proveDocumentComparison'
-                                ? [hexToBytes(String(c.args[0])), hexToBytes(String(c.args[1])), BigInt(String(c.args[2])), expandAllowedMask(Number(c.args[3]), vaultDims(command.contractName).width), BigInt(String(c.args[4])), BigInt(String(c.args[5]))]
-                            : [hexToBytes(String(c.args[0])), hexToBytes(String(c.args[1])), BigInt(String(c.args[2])), BigInt(String(c.args[3])), BigInt(String(c.args[4]))];
-                    return { circuit: c.circuit, args, merkleProof: c.merkleProof };
-                }
-                const argTypes = argTypesLoader(resolved.zkConfigPath, c.circuit);
-                return { circuit: c.circuit, args: coerceCircuitArgs(c.args, argTypes), merkleProof: c.merkleProof };
-            });
-            const result = await submitter.callBatch({
-                contractAddress: command.contractAddress,
-                calls: coercedCalls,
-                contractName: command.contractName,
-                initialPrivateState: command.initialPrivateState,
-                merkleProof: command.merkleProof,
-                registration: workerRegistration(resolved),
-                sessionId: job.sessionId,
-                independentCalls: command.independentCalls,
-                orderedPrefix: command.orderedPrefix
-            });
-            return { submissionId: result.submissionId, txId: result.txId, txHash: result.txHash, contractAddress: result.contractAddress, circuits: result.circuits, status: result.status, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
-        }
+        const registration = workerRegistration(resolved);
 
         if (command.op === 'buildSponsorable') {
             // Build, sign and finalize with the caller's keys. No sponsor and no submit.
-            const c = command;
-            const argTypes = argTypesLoader(resolved.zkConfigPath, c.circuit);
-            const coerced = coerceCircuitArgs(c.args, argTypes);
+            const coerced = coerceCircuitArgs(command.args, argTypesLoader(resolved.zkConfigPath, command.circuit));
             const out = await submitter.buildSponsorable({
-                contractAddress: c.contractAddress, circuit: c.circuit, args: coerced,
-                contractName: c.contractName,
-                registration: workerRegistration(resolved),
-                sessionId: job.sessionId
+                contractAddress: command.contractAddress, circuit: command.circuit, args: coerced,
+                contractName: command.contractName, registration, sessionId: job.sessionId
             });
-            return { ...out, contractAddress: c.contractAddress, circuit: c.circuit };
+            return { ...out, contractAddress: command.contractAddress, circuit: command.circuit };
         }
 
-        let coercedArgs: unknown[];
-        if (job.kind === 'fieldAnchorRoot') {
-            coercedArgs = [hexToBytes(String(command.args[0])), hexToBytes(String(command.args[1])), hexToBytes(String(command.args[2]))];
-        } else if (job.kind === 'fieldPredicateProof') {
-            coercedArgs = [hexToBytes(String(command.args[0])), hexToBytes(String(command.args[1])), BigInt(String(command.args[2])), BigInt(String(command.args[3])), BigInt(String(command.args[4]))];
-        } else if (job.kind === 'fieldEqualityProof' || job.kind === 'fieldMembershipProof') {
-            coercedArgs = [hexToBytes(String(command.args[0])), hexToBytes(String(command.args[1])), hexToBytes(String(command.args[2])), BigInt(String(command.args[3]))];
-        } else if (job.kind === 'documentIntegrityProof' || job.kind === 'documentDiffProof') {
-            // The circuit takes the mask as Vector<width, Boolean>, built from the integer.
-            coercedArgs = [hexToBytes(String(command.args[0])), hexToBytes(String(command.args[1])), BigInt(String(command.args[2])), expandAllowedMask(Number(command.args[3]), vaultDims(command.contractName).width), BigInt(String(command.args[4])), BigInt(String(command.args[5]))];
-        } else {
-            const argTypes = argTypesLoader(resolved.zkConfigPath, command.circuit);
-            coercedArgs = coerceCircuitArgs(command.args, argTypes);
-        }
-        const result = await submitter.call({
-            contractAddress: command.contractAddress,
-            circuit: command.circuit,
-            args: coercedArgs,
-            contractName: command.contractName,
-            initialPrivateState: command.initialPrivateState,
-            merkleProof: command.merkleProof,
-            registration: workerRegistration(resolved),
-            sessionId: job.sessionId
+        // The vault's step jobs store their args as text, so they are converted by circuit.
+        // Any other call is converted with the contract's own type info.
+        const argsFor = (circuit: string, args: unknown[]): unknown[] => VAULT_STEP_KINDS.has(job.kind)
+            ? vaultStepArgs(circuit, args, vaultDims(command.contractName).width)
+            : coerceCircuitArgs(args, argTypesLoader(resolved.zkConfigPath, circuit));
+        const landedOf = (sent: CallResult, circuits: string[]): Omit<LandedContractTx, 'changedAt'> => ({
+            submissionId: sent.submissionId, txId: sent.txId, txHash: sent.txHash, contractAddress: sent.contractAddress,
+            status: sent.status, circuits, blockHeight: sent.blockHeight ?? null
         });
-        return { submissionId: result.submissionId, txId: result.txId, txHash: result.txHash, contractAddress: result.contractAddress, status: result.status, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
+        const callCircuit = async (contractAddress: string, circuit: string, args: unknown[]): Promise<Omit<LandedContractTx, 'changedAt'>> => landedOf(await submitter.call({
+            contractAddress, circuit, args, contractName: command.contractName, registration, sessionId: job.sessionId
+        }), [circuit]);
+
+        let sent: Omit<LandedContractTx, 'changedAt'>;
+        switch (command.op) {
+            case 'deploy':
+                sent = landedOf(await submitter.deploy({
+                    contractName: command.contractName, registration, initialPrivateState: command.initialPrivateState, sessionId: job.sessionId,
+                    ...(command.recoveryId ? { recoveryId: command.recoveryId } : {})
+                }), []);
+                break;
+            case 'call':
+                sent = landedOf(await submitter.call({
+                    contractAddress: command.contractAddress, circuit: command.circuit, args: argsFor(command.circuit, command.args),
+                    contractName: command.contractName, initialPrivateState: command.initialPrivateState, merkleProof: command.merkleProof,
+                    registration, sessionId: job.sessionId
+                }), [command.circuit]);
+                break;
+            case 'callBatch': {
+                const batch = await submitter.callBatch({
+                    contractAddress: command.contractAddress,
+                    calls: command.calls.map(c => ({ circuit: c.circuit, args: argsFor(c.circuit, c.args), merkleProof: c.merkleProof })),
+                    contractName: command.contractName, initialPrivateState: command.initialPrivateState, merkleProof: command.merkleProof,
+                    registration, sessionId: job.sessionId, independentCalls: command.independentCalls, orderedPrefix: command.orderedPrefix
+                });
+                sent = landedOf(batch, batch.circuits);
+                break;
+            }
+            case 'anchorDocument':
+                sent = await callCircuit(command.contractAddress, 'attest', [hexToBytes(command.payloadHash), hexToBytes(command.metadataHash)]);
+                break;
+            case 'grantDisclosure':
+                try {
+                    sent = await callCircuit(command.contractAddress, 'grantDisclosure', [hexToBytes(command.payloadHash), hexToBytes(command.grantee), BigInt(command.level)]);
+                } catch (err) {
+                    // The chain did not take the change, so the confirmed level stays.
+                    await clearPendingDisclosureLevel(command.disclosureGrantId, command.level);
+                    throw err;
+                }
+                break;
+            case 'revokeDisclosure':
+                sent = await callCircuit(command.contractAddress, 'revokeDisclosure', [hexToBytes(command.payloadHash), hexToBytes(command.grantee)]);
+                break;
+            case 'registerDocument':
+                // Mode 0 registers the id, 1 removes it, 2 hands the registrar role to someone else.
+                // In modes 3 and 4 the recovery identity sets a new registrar or a new recovery identity.
+                sent = await callCircuit(command.contractAddress, 'registerDocument', [BigInt(command.mode ?? 0), hexToBytes(command.documentId), hexToBytes(command.ownerId)]);
+                break;
+            case 'retract':
+                sent = await callCircuit(command.contractAddress, 'retract', [BigInt(command.mode), hexToBytes(command.key)]);
+                break;
+        }
+        const landing = await recordContractLanding(db, command, job, { ...sent, changedAt: new Date().toISOString() });
+        if (landing.reindex) await reindexAfterSubmit(landing.reindex, resolved, sent.blockHeight, job, command.contractName);
+        return landing.result;
     };
     return executeContractCommand;
 }

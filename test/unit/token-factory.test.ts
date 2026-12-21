@@ -1,22 +1,19 @@
-/**
- * srv/submission/token-factory.ts: the inputs of a factory mint and the
- * session-derived issuer. The artifact's pure circuits are stubbed; the raw
- * token type comes from the real compact-runtime.
- */
+/** srv/submission/token-factory.ts: the inputs of a factory mint and the issuer derived from the session.
+ *  The artifact's pure circuits are stubs. The raw token type comes from the real compact-runtime. */
 
 const registryState = vi.hoisted(() => ({ registered: true, pure: null as any }));
 vi.mock('../../srv/submission/contract-registry', () => ({
     getContractRegistration: (name: string) => (registryState.registered && name === 'token-factory' ? { artifactPath: 'x', privateStateId: 'p', zkConfigPath: 'z' } : undefined),
     importRegisteredArtifact: async () => ({ pureCircuits: registryState.pure })
 }));
-const seedState = vi.hoisted(() => ({ zswap: new Uint8Array(32).fill(5), calls: 0 }));
+const seedState = vi.hoisted(() => ({ zswap: new Uint8Array(32).fill(5), names: [] as string[] }));
 vi.mock('../../srv/submission/wallet-material-factory', () => ({
-    withSessionRoleSeeds: async (_opts: unknown, fn: (rs: any) => unknown) => { seedState.calls++; return fn({ zswap: seedState.zswap }); }
+    derivedForSession: async (_opts: unknown, name: string, derive: (rs: any) => string) => { seedState.names.push(name); return derive({ zswap: seedState.zswap }); }
 }));
 
 import {
     parseFactoryTokenName, parseFactoryMintAmount, describeFactoryToken, factoryIssuerKeyForSession,
-    loadTokenFactoryPureCircuits, MAX_FACTORY_MINT_AMOUNT, __resetFactoryIssuerCacheForTests
+    loadTokenFactoryPureCircuits, MAX_FACTORY_MINT_AMOUNT
 } from '../../srv/submission/token-factory';
 import { deriveTokenFactoryIssuerSecret } from '../../srv/submission/contract-witnesses';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
@@ -40,8 +37,7 @@ function fakePure() {
 beforeEach(() => {
     registryState.registered = true;
     registryState.pure = fakePure();
-    seedState.calls = 0;
-    __resetFactoryIssuerCacheForTests();
+    seedState.names = [];
 });
 
 describe('token-factory inputs', () => {
@@ -76,14 +72,13 @@ describe('token-factory issuer and token', () => {
         await expect(loadTokenFactoryPureCircuits()).rejects.toMatchObject({ code: 'TOKEN_FACTORY_UNAVAILABLE' });
     });
 
-    test('the issuer key is issuerKey(secret of the session seed), computed once per session', async () => {
+    test('the issuer key is issuerKey(secret of the session seed), kept per session under its own name', async () => {
         const key = await factoryIssuerKeyForSession({ sessionId: 's1' });
         const expectedSecret = deriveTokenFactoryIssuerSecret(seedState.zswap);
         const [calledWith] = registryState.pure.issuerKey.mock.calls[0];
         expect(Buffer.from(calledWith).equals(Buffer.from(expectedSecret))).toBe(true);
         expect(key).toMatch(HEX64_RE);
-        expect(await factoryIssuerKeyForSession({ sessionId: 's1' })).toBe(key);
-        expect(seedState.calls).toBe(1);
+        expect(seedState.names).toEqual(['tokenFactoryIssuerKey']);
     });
 
     test('describeFactoryToken binds issuer, name and factory address into a raw token type', async () => {

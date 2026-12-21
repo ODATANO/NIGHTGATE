@@ -15,9 +15,9 @@ Running, monitoring, upgrading and recovering NIGHTGATE. Configuration keys: [re
 | `npm run check:server` | Health, readiness and sponsor state of a running server. Optional URL argument, sponsor via `NIGHTGATE_SPONSOR_SESSION_ID` |
 | `node scripts/profile-workers.mjs [s]` | CPU profile of the main thread and every worker. Send `kill -USR1 <pid>` first |
 | `npm run build`, `typecheck`, `lint`, `test` | Build, checks and the Vitest suite |
-| `npm run check:release` | Release gate. `check:release:full` adds `integration:postgres` |
+| `npm run check:release` | Release gate: lint, typecheck, the Vitest suite, `integration:offline`, the browser and package checks and the audit. `check:release:full` adds `integration:postgres` |
 | e2e lanes | `deploy:e2e`, `sponsored-deploy:e2e`, `wasm-proving:e2e`, `wasm-contract:e2e`, `wasm-zswap:e2e`, `width32:e2e`, `field-predicate-batch:e2e`, `membership:e2e`, `document-diff:e2e`, `anchor-batch:e2e`, `dust-wedge:e2e`, `agent-layer:e2e`, `disclosure:e2e`, `state-verify:e2e`, `txbuilder:e2e`, `burst-sponsor:e2e`, `mint-token:e2e`. Each script header names its env vars. Run them against `serve:sync`, never `dev`. `wasm-zswap:e2e` and `mint-token:e2e` mint the test token of `@odatano/contract-shielded-token`, which only the development profile registers |
-| integration lanes | `smoke:sdk`, `integration:providers`, `integration:wallet-keys`, `integration:wallet-facade`, `integration:contract-registry`, `integration:connector-routes`, `integration:schema-delta`, `integration:derive-wallet-info`, `integration:utxo-identity`, `integration:postgres` |
+| integration lanes | `integration:offline` runs the lanes that need no network and no secret: `smoke:sdk`, `integration:providers`, `integration:wallet-keys`, `integration:wallet-facade`, `integration:contract-registry`, `integration:connector-routes`, `integration:utxo-identity`, `integration:schema-delta`. `integration:derive-wallet-info` needs `LACE_MNEMONIC`, `integration:postgres` a PostgreSQL |
 
 `integration:postgres` starts a throwaway `postgres:16` container on port 15432 unless `NIGHTGATE_PG_URL` is set.
 
@@ -77,11 +77,11 @@ node scripts/import-wallet-state.mjs presync/*.json
 
 The import matches each file to a sponsor session by `sessionId`. It refuses a file whose seed fingerprint, account index, network or SDK version differs. Stop the server first, or a running wallet overwrites the row at its next save.
 
-A saved state restores under the wallet SDK version that wrote it. The exceptions: states from wallet SDK 5.0.0 and 4.1.0 also restore under 5.0.1. After an upgrade to any other SDK version, every wallet syncs from the start once. On mainnet that takes hours per wallet. To keep the sponsors serving, presync them with the new version before the switch and import the files right after it. The wallets then only catch up the blocks since the presync.
+A saved state restores only under the wallet SDK version that wrote it. After an upgrade to another SDK version, every wallet syncs from the start once. On mainnet that takes hours per wallet. To keep the sponsors serving, presync them with the new version before the switch and import the files right after it. The wallets then only catch up the blocks since the presync.
 
 ## Prover keys
 
-Prover keys are in neither the contract packages nor git. Each `@odatano/contract-*` package ships verifier keys, zkir and `keys/manifest.json`. The first job that proves a circuit fetches the missing keys from the release assets in `contract.json#zkAssetUrl`, or from `NIGHTGATE_ZK_ASSET_URL`. Every key is checked against the manifest.
+Prover keys are in neither the contract packages nor git. Each `@odatano/contract-*` package ships verifier keys, zkir and `keys/manifest.json`. The first deploy or call of a contract fetches the missing keys from the release assets in `contract.json#zkAssetUrl`, or from `NIGHTGATE_ZK_ASSET_URL`. Every key is checked against the manifest. A read of the contract state needs no prover key.
 
 Offline installs prefetch them once. The image does this at build time.
 
@@ -97,6 +97,8 @@ With `NIGHTGATE_ZK_ASSET_URL=none` nothing is fetched and a missing key fails th
 
 A release that adds or renames columns, changes a key, or adds tables or views needs the migration once, with the server stopped. Without it the startup check names the missing objects and NIGHTGATE stays offline.
 
+The tool takes the lease a running server holds, in both modes. A lease that a stopped server left behind expires after `NIGHTGATE_INSTANCE_LEASE_TTL_MS`, and the tool waits for that. While a server still renews it, the tool changes nothing and exits with 1.
+
 ```bash
 node scripts/apply-schema-delta.mjs   # in a clone
 docker compose -f docker/docker-compose.yml stop nightgate
@@ -104,7 +106,7 @@ docker compose -f docker/docker-compose.yml run --rm --no-deps --entrypoint node
 docker compose -f docker/docker-compose.yml start nightgate
 ```
 
-The image deploys the schema to PostgreSQL on every boot. Before it, the image runs `scripts/apply-schema-delta.mjs --postgres`. That step gives the columns and keys of an older database their current names, turns a number column that became text into text and adds and fills the chain position columns, in the tables and in the model CAP stored in `cds_model`, in one transaction. It works on the schema `cds deploy` works on. An installation that deploys by other means runs it before its own deploy. Where a key moves or a column changes its type, the step drops the views of the model that read the table, and the deploy creates them again. A view of your own on such a table stops the step: drop the view, start again, then create it again.
+The image deploys the schema to PostgreSQL on every boot. Before it, the image runs `scripts/apply-schema-delta.mjs --postgres`. That step gives the columns and keys of an older database their current names, turns a number column that became text into text, shortens a text column the model holds shorter and adds and fills the chain position columns, in the tables and in the model CAP stored in `cds_model`, in one transaction. It works on the schema `cds deploy` works on. An installation that deploys by other means runs it before its own deploy. A value longer than the shorter column stops the step with the table and the count. Where a key moves or a column changes its type, the step drops the views of the model that read the table, and the deploy creates them again. A view of your own on such a table stops the step: drop the view, start again, then create it again.
 
 Two other changes need a manual step first, and the changelog names them:
 
@@ -117,11 +119,12 @@ On SQLite `scripts/apply-schema-delta.mjs` sets NULL rows of a `NOT NULL` column
 
 This version updates a database of 0.46.x. An older database is updated to 0.46.x first, or indexed again from an empty one.
 
-The start refuses a database that still holds rows in a format this version does not read, and names each with its fix:
+The start refuses a database that still holds rows in a format this version does not read, and names each with its fix. On PostgreSQL the step before the deploy refuses the same rows with the same text, before it changes anything:
 
 - Rows encrypted before the per-account data key, or without the bound `v3` envelope: run `nightgate-rewrap-keys` of 0.46.x until it reports no legacy rows, then update.
 - Contract states stored on every `ContractActions` row: `node scripts/compact-contract-state.mjs --dry-run`, then without the flag, with the server stopped. Reclaim the space with `VACUUM FULL midnight_contractactions`, or `VACUUM` on SQLite.
 - Contract addresses of `PrivateStates` and `ContractSigningKeys` with capital letters or `0x`: write them in lowercase without `0x` in both tables.
+- Jobs that releases before 0.9 stored without a command, session or caller: delete them, none of them can run. The message gives the `DELETE` statement.
 - PostgreSQL binary columns that hold base64 text: `ContractStates.state` and `zswapState`, `ContractActions.state` and `zswapState`, `Blocks.ledgerParameters`. Repair each column once: `UPDATE <table> SET <col> = decode(convert_from(<col>, 'UTF8'), 'base64') WHERE substring(<col> from 1 for 12) = convert_to('bWlkbmlnaHQ6', 'UTF8');`
 
 The rows of 0.46 have no chain position. `scripts/apply-schema-delta.mjs` adds `blockHeight` and `indexInBlock` to `Transactions`, `ContractActions` and `UnshieldedUtxos` and fills them, on PostgreSQL in the step before the deploy and in one transaction. It writes every row of the three tables once. PostgreSQL drops all their indexes and constraints first and builds them again at the end, without the indexes on `createdAt`, which the position indexes replace. Before the update:
@@ -181,10 +184,10 @@ Metrics in `getMetrics()`, prefix `odatano_nightgate_`:
 | Metric | Meaning |
 |---|---|
 | `chain_height`, `indexed_height`, `sync_lag`, `sync_status`, `blocks_per_second`, `consecutive_errors` | Crawler |
-| `absorbed_transport_faults` | Node transport faults the crawler retried |
+| `absorbed_transport_faults_total` | Node transport faults the crawler retried |
 | `jobs_queued`, `jobs_running`, `jobs_reconciliation_required`, `jobs_oldest_queued_seconds` | Jobs. Alert on a non-draining `jobs_reconciliation_required` |
-| `wallet_worker_running`, `wallet_worker_inflight_rpcs`, `wallet_worker_exits`, `wallet_worker_rotations` | Wallet worker |
-| `decode_worker_running`, `decode_worker_inflight_rpcs`, `decode_worker_exits` | Decode worker. It restarts on its next call |
+| `wallet_worker_running`, `wallet_worker_inflight_rpcs`, `wallet_worker_exits_total`, `wallet_worker_rotations_total` | Wallet worker |
+| `decode_worker_running`, `decode_worker_inflight_rpcs`, `decode_worker_exits_total` | Decode worker. It restarts on its next call |
 | `event_loop_lag_p99_ms`, `event_loop_lag_max_ms` | Main thread, last 30 s window |
 | `db_pool_*` | Database pool |
 | `rate_limited_total` | 429 answers per rate class |
@@ -354,9 +357,9 @@ Back up the database and the encryption secrets. Without the ring keys the encry
 ## Production checklist
 
 - [ ] `ENCRYPTION_KEY`, or `ENCRYPTION_KEYS` with `ENCRYPTION_KEY_ACTIVE`, set to real secrets
-- [ ] After a rotation, `nightgate-rewrap-keys` exited 0 before the old key was removed
-- [ ] PostgreSQL. Migrate SQLite with `scripts/migrate-sqlite-to-postgres.mjs`, see [docker.md](docker.md)
-- [ ] One replica. A second process on the same database waits `NIGHTGATE_INSTANCE_LEASE_TTL_MS`, then refuses to start
+- [ ] After a rotation, `node scripts/rewrap-encryption-keys.mjs` exited 0 before the old key was removed
+- [ ] Database chosen: PostgreSQL, or SQLite with one instance. `scripts/migrate-sqlite-to-postgres.mjs` moves a SQLite file to PostgreSQL, see [docker.md](docker.md)
+- [ ] One replica. A second process on the same database waits `NIGHTGATE_INSTANCE_LEASE_TTL_MS`, then stays offline
 - [ ] Crawler on where indexed entities are needed. The image sets `NIGHTGATE_CRAWLER_ENABLED=false`
 - [ ] CAP auth configured. `dummy` admits everyone
 - [ ] Rate limits checked for production load

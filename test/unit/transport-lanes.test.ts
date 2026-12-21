@@ -1,9 +1,5 @@
-/**
- * NIGHTGATE's two transport lanes (`srv/utils/transport-lanes.ts`) inside the
- * package's middleware with a stub delegate: the agent-token lane admits a
- * token on the Nightgate service under the marker principal (the grant hook
- * authenticates), the public verify lane admits `/odata/v4/midnight-verify` when enabled.
- */
+/** The two transport lanes of srv/utils/transport-lanes.ts in the package's middleware with a stub delegate. The agent token lane admits
+ *  a token on the Nightgate service under the marker principal. The public verify lane admits /odata/v4/midnight-verify when enabled. */
 
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import cds from '@sap/cds';
@@ -28,7 +24,7 @@ async function run(headers: Record<string, string>, path = '/odata/v4/midnight/s
 
 beforeEach(() => {
     __resetTransportLanesForTests();
-    delete process.env.NIGHTGATE_PUBLIC_VERIFY;
+    vi.stubEnv('NIGHTGATE_PUBLIC_VERIFY', undefined);
     __resetConfigForTests();
     registerNightgateTransportLanes();
     delegate = vi.fn((_req: unknown, _res: unknown, next: () => void) => next());
@@ -93,7 +89,7 @@ describe('transport lanes', () => {
     });
 
     test('enabled: the verify path passes under the public marker with CORS headers; lookalikes stay closed', async () => {
-        process.env.NIGHTGATE_PUBLIC_VERIFY = 'true';
+        vi.stubEnv('NIGHTGATE_PUBLIC_VERIFY', 'true');
         __resetConfigForTests();
         for (const path of ['/odata/v4/midnight-verify', "/odata/v4/midnight-verify/verifyPredicate(contractAddress='c',payloadHash='p',predicate='setMembership')", '/odata/v4/midnight-verify?x=1']) {
             const { req, res, next } = await run({}, path);
@@ -110,7 +106,7 @@ describe('transport lanes', () => {
     });
 
     test('the lane answers the CORS preflight itself', async () => {
-        process.env.NIGHTGATE_PUBLIC_VERIFY = 'true';
+        vi.stubEnv('NIGHTGATE_PUBLIC_VERIFY', 'true');
         __resetConfigForTests();
         const { res, next } = await run({ origin: 'https://example.org' }, '/odata/v4/midnight-verify/verifyAttestation()', 'OPTIONS');
         expect(next).not.toHaveBeenCalled();

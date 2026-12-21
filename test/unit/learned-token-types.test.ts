@@ -1,8 +1,7 @@
-/**
- * Platform-wide learned token types: the table behind `shareMintedTokenTypes`,
- * read through a cache that the policy resolution consults synchronously.
- */
+/** Token types learned across the platform: the table behind `shareMintedTokenTypes`, read through a cache that policy resolution reads synchronously. */
 const dbRun = vi.hoisted(() => vi.fn());
+// The database the module finds at cds.db, absent until a test sets it.
+const capDb = vi.hoisted(() => ({ current: null as { run: typeof dbRun } | null }));
 const selectChain = vi.hoisted(() => {
     const chain: any = {};
     chain.columns = vi.fn(() => chain);
@@ -10,16 +9,16 @@ const selectChain = vi.hoisted(() => {
     return chain;
 });
 const insertEntries = vi.hoisted(() => vi.fn((rows: unknown) => ({ rows })));
-const logs = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }));
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
-        db: null,
+        get db() { return capDb.current; },
         ql: {
             SELECT: { from: vi.fn(() => selectChain), one: { from: vi.fn(() => selectChain) } },
             INSERT: { into: vi.fn(() => ({ entries: insertEntries })) }
         },
-        log: vi.fn(() => logs)
+        log: mockedCdsLog()
     };
     cds.default = cds;
     return cds;
@@ -35,6 +34,8 @@ import {
     MAX_LEARNED_TOKEN_TYPES_PER_GRANT
 } from '../../srv/submission/learned-token-types';
 
+const logs = cds.log('nightgate:learned-token-types');
+
 const T1 = 'ab'.repeat(32);
 const T2 = 'cd'.repeat(32);
 const db = { run: dbRun };
@@ -44,7 +45,7 @@ beforeEach(() => {
     dbRun.mockReset();
     insertEntries.mockClear();
     selectChain.where.mockClear();
-    (cds as any).db = null;
+    capDb.current = null;
 });
 
 describe('normalizeTokenTypes', () => {
@@ -113,7 +114,7 @@ describe('sharedLearnedTokenTypes', () => {
         vi.useFakeTimers();
         try {
             __resetLearnedTokenTypesForTests([T1]);
-            (cds as any).db = db;
+            capDb.current = db;
             vi.advanceTimersByTime(31_000);
             dbRun.mockResolvedValueOnce([{ tokenType: T1 }, { tokenType: T2 }]);
             expect(sharedLearnedTokenTypes()).toEqual([T1]);
@@ -131,7 +132,7 @@ describe('sharedLearnedTokenTypes', () => {
         vi.useFakeTimers();
         try {
             __resetLearnedTokenTypesForTests([T1]);
-            (cds as any).db = db;
+            capDb.current = db;
             vi.advanceTimersByTime(31_000);
             dbRun.mockRejectedValueOnce(new Error('pool exhausted'));
             expect(sharedLearnedTokenTypes()).toEqual([T1]);

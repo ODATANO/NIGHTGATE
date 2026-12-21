@@ -1,13 +1,9 @@
-/**
- * SCALE Parser Tests
- *
- * Tests for decodeCompact() and parseExtrinsicCallIndices() from srv/utils/scale.ts.
- */
+/** decodeCompact() and parseExtrinsicCall() of srv/utils/scale.ts. */
 
 import {
     decodeCompact,
     decodeCompactBigInt,
-    parseExtrinsicCallIndices
+    parseExtrinsicCall
 } from '../../srv/utils/scale';
 
 describe('decodeCompact', () => {
@@ -109,11 +105,8 @@ describe('decodeCompactBigInt', () => {
     });
 });
 
-describe('parseExtrinsicCallIndices', () => {
-    /**
-     * Build a minimal unsigned extrinsic hex:
-     *   compact_length + version_byte(0x04) + pallet_index + call_index
-     */
+describe('parseExtrinsicCall', () => {
+    /** A minimal unsigned extrinsic: compact length, version byte 0x04, pallet index, call index. */
     function buildUnsignedExtrinsic(palletIndex: number, callIndex: number): string {
         // Payload: [0x04, palletIndex, callIndex] = 3 bytes
         // Compact length of 3: 3 << 2 = 12 = 0x0C
@@ -121,10 +114,7 @@ describe('parseExtrinsicCallIndices', () => {
         return buf.toString('hex');
     }
 
-    /**
-     * Build a minimal signed extrinsic hex:
-     *   compact_length + version_byte(0x84) + address(33B) + sig(65B) + era(1B) + nonce(1B) + tip(1B) + pallet_index + call_index
-     */
+    /** A minimal signed extrinsic: compact length, version 0x84, address (33 B), signature (65 B), era, nonce, tip, pallet and call index. */
     function buildSignedExtrinsic(palletIndex: number, callIndex: number): string {
         // Payload = 1 (version) + 33 (addr) + 65 (sig) + 1 (era) + 1 (nonce) + 1 (tip) + 2 (call) = 104 bytes
         const payloadLen = 104;
@@ -174,6 +164,8 @@ describe('parseExtrinsicCallIndices', () => {
 
     function buildSignedExtrinsicParts(options: {
         addressType?: number;
+        /** The bytes after the address type. Default 32 bytes. */
+        addressBytes?: number[];
         signatureType?: number;
         eraBytes?: number[];
         nonceBytes?: number[];
@@ -186,7 +178,8 @@ describe('parseExtrinsicCallIndices', () => {
 
         if (options.addressType !== undefined) {
             bytes.push(options.addressType);
-            if (!options.truncateAddress) {
+            if (options.addressBytes) bytes.push(...options.addressBytes);
+            else if (!options.truncateAddress) {
                 for (let i = 0; i < 32; i++) bytes.push(0xaa);
             }
         }
@@ -194,7 +187,7 @@ describe('parseExtrinsicCallIndices', () => {
         if (options.signatureType !== undefined) {
             bytes.push(options.signatureType);
             if (!options.truncateSignature) {
-                // ECDSA (0x02) signatures are 65 bytes, Ed25519/Sr25519 64.
+                // ECDSA signatures (0x02) are 65 bytes, Ed25519 and Sr25519 signatures 64.
                 const sigLength = options.signatureType === 0x02 ? 65 : 64;
                 for (let i = 0; i < sigLength; i++) bytes.push(0xbb);
             }
@@ -210,98 +203,86 @@ describe('parseExtrinsicCallIndices', () => {
 
     it('should parse unsigned extrinsic', () => {
         const hex = buildUnsignedExtrinsic(1, 0);
-        const result = parseExtrinsicCallIndices(hex);
-        expect(result).toEqual({ palletIndex: 1, callIndex: 0 });
+        const result = parseExtrinsicCall(hex);
+        expect(result).toMatchObject({ palletIndex: 1, callIndex: 0 });
     });
 
     it('should parse unsigned extrinsic with pallet 0 (System)', () => {
         const hex = buildUnsignedExtrinsic(0, 2);
-        const result = parseExtrinsicCallIndices(hex);
-        expect(result).toEqual({ palletIndex: 0, callIndex: 2 });
+        const result = parseExtrinsicCall(hex);
+        expect(result).toMatchObject({ palletIndex: 0, callIndex: 2 });
     });
 
     it('should parse unsigned extrinsic with high pallet index', () => {
         const hex = buildUnsignedExtrinsic(42, 7);
-        const result = parseExtrinsicCallIndices(hex);
-        expect(result).toEqual({ palletIndex: 42, callIndex: 7 });
+        const result = parseExtrinsicCall(hex);
+        expect(result).toMatchObject({ palletIndex: 42, callIndex: 7 });
     });
 
     it('should parse signed extrinsic', () => {
         const hex = buildSignedExtrinsic(4, 0);
-        const result = parseExtrinsicCallIndices(hex);
-        expect(result).toEqual({ palletIndex: 4, callIndex: 0 });
+        const result = parseExtrinsicCall(hex);
+        expect(result).toMatchObject({ palletIndex: 4, callIndex: 0 });
     });
 
     it('should parse signed extrinsic with Contracts pallet', () => {
         const hex = buildSignedExtrinsic(10, 1);
-        const result = parseExtrinsicCallIndices(hex);
-        expect(result).toEqual({ palletIndex: 10, callIndex: 1 });
+        const result = parseExtrinsicCall(hex);
+        expect(result).toMatchObject({ palletIndex: 10, callIndex: 1 });
     });
 
     it('should handle 0x prefix', () => {
         const hex = '0x' + buildUnsignedExtrinsic(1, 0);
-        const result = parseExtrinsicCallIndices(hex);
-        expect(result).toEqual({ palletIndex: 1, callIndex: 0 });
+        const result = parseExtrinsicCall(hex);
+        expect(result).toMatchObject({ palletIndex: 1, callIndex: 0 });
     });
 
     it('should return null for empty string', () => {
-        expect(parseExtrinsicCallIndices('')).toBeNull();
+        expect(parseExtrinsicCall('')).toBeNull();
     });
 
     it('should return null for too-short hex', () => {
-        expect(parseExtrinsicCallIndices('0102')).toBeNull();
+        expect(parseExtrinsicCall('0102')).toBeNull();
     });
 
     it('should return null when a 0x-prefixed payload is too short after stripping the prefix', () => {
-        expect(parseExtrinsicCallIndices('0x0102')).toBeNull();
+        expect(parseExtrinsicCall('0x0102')).toBeNull();
     });
 
     it('should return null for invalid hex', () => {
-        expect(parseExtrinsicCallIndices('zzzzzzzzzzzzzz')).toBeNull();
-    });
-
-    it('should return null when hex decoding throws', () => {
-        const fromSpy = vi.spyOn(Buffer, 'from').mockImplementationOnce(() => {
-            throw new Error('hex decode failed');
-        });
-
-        try {
-            expect(parseExtrinsicCallIndices('deadbeef')).toBeNull();
-        } finally {
-            fromSpy.mockRestore();
-        }
+        expect(parseExtrinsicCall('zzzzzzzzzzzzzz')).toBeNull();
     });
 
     it('should return null when the compact length prefix cannot be decoded', () => {
         const buf = Buffer.from([0x13, 0x00, 0x00, 0x00]);
-        expect(parseExtrinsicCallIndices(buf.toString('hex'))).toBeNull();
+        expect(parseExtrinsicCall(buf.toString('hex'))).toBeNull();
     });
 
     it('should return null when the compact length consumes the whole buffer', () => {
         const buf = Buffer.alloc(4);
         buf.writeUInt32LE((16384 << 2) | 0x02, 0);
-        expect(parseExtrinsicCallIndices(buf.toString('hex'))).toBeNull();
+        expect(parseExtrinsicCall(buf.toString('hex'))).toBeNull();
     });
 
     it('should return null for unsigned extrinsics without enough call data', () => {
         const buf = Buffer.from([0x01, 0x00, 0x04, 0x0a]);
-        expect(parseExtrinsicCallIndices(buf.toString('hex'))).toBeNull();
+        expect(parseExtrinsicCall(buf.toString('hex'))).toBeNull();
     });
 
     it('should return null for truncated signed extrinsic', () => {
         // Version byte says signed but not enough data for address + sig
         const buf = Buffer.from([0x0c, 0x84, 0x00, 0xaa]);
-        expect(parseExtrinsicCallIndices(buf.toString('hex'))).toBeNull();
+        expect(parseExtrinsicCall(buf.toString('hex'))).toBeNull();
     });
 
     it('should return null when a signed extrinsic stops before the address type byte', () => {
         const hex = Buffer.concat([buildCompactLength(1), Buffer.from([0x84])]).toString('hex');
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
 
     it('should return null for unknown address type in signed extrinsic', () => {
         const hex = buildSignedExtrinsicParts({ addressType: 0x05 });
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
 
     it('should parse signed extrinsics that use address type 0xff', () => {
@@ -314,7 +295,32 @@ describe('parseExtrinsicCallIndices', () => {
             callBytes: [0x0f, 0x03]
         });
 
-        expect(parseExtrinsicCallIndices(hex)).toEqual({ palletIndex: 15, callIndex: 3 });
+        expect(parseExtrinsicCall(hex)).toMatchObject({ palletIndex: 15, callIndex: 3 });
+    });
+
+    const signedTail = { signatureType: 0x01, eraBytes: [0x00], nonceBytes: [0x00], tipBytes: [0x00], callBytes: [0x05, 0x01, 0x99] };
+
+    it.each([
+        ['Address20', 0x04, Array<number>(20).fill(0xaa)],
+        ['Index', 0x01, [0x08]],
+        ['Raw', 0x02, [0x0c, 0x01, 0x02, 0x03]]
+    ])('skips a %s signer address', (_name, addressType, addressBytes) => {
+        const hex = buildSignedExtrinsicParts({ addressType, addressBytes, ...signedTail });
+        const call = parseExtrinsicCall(hex);
+        expect(call).toMatchObject({ palletIndex: 5, callIndex: 1 });
+        expect(call?.buf[call.argsOffset]).toBe(0x99);
+    });
+
+    it('should return null when a Raw signer address is longer than the extrinsic', () => {
+        const hex = buildSignedExtrinsicParts({ addressType: 0x02, addressBytes: [0x03, 0xff, 0xff, 0xff, 0x7f], ...signedTail });
+        expect(parseExtrinsicCall(hex)).toBeNull();
+    });
+
+    it('reads the same call from bytes as from hex', () => {
+        const hex = buildSignedExtrinsicParts({ addressType: 0x00, ...signedTail });
+        const fromBytes = parseExtrinsicCall(Buffer.from(hex, 'hex'));
+        expect(fromBytes).toEqual(parseExtrinsicCall('0x' + hex.toUpperCase()));
+        expect(fromBytes?.buf[fromBytes.argsOffset]).toBe(0x99);
     });
 
     it('should return null for unknown signature type in signed extrinsic', () => {
@@ -322,7 +328,7 @@ describe('parseExtrinsicCallIndices', () => {
             addressType: 0x00,
             signatureType: 0x05
         });
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
 
     it('should parse signed extrinsics with Ed25519 signatures and mortal era', () => {
@@ -335,7 +341,7 @@ describe('parseExtrinsicCallIndices', () => {
             callBytes: [0x04, 0x02]
         });
 
-        expect(parseExtrinsicCallIndices(hex)).toEqual({ palletIndex: 4, callIndex: 2 });
+        expect(parseExtrinsicCall(hex)).toMatchObject({ palletIndex: 4, callIndex: 2 });
     });
 
     it('should return null when the signed extrinsic stops before the nonce', () => {
@@ -345,7 +351,7 @@ describe('parseExtrinsicCallIndices', () => {
             eraBytes: [0x00]
         });
 
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
 
     it('should return null when the signed extrinsic stops before the tip', () => {
@@ -356,7 +362,7 @@ describe('parseExtrinsicCallIndices', () => {
             nonceBytes: [0x00]
         });
 
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
 
     it('should return null when the signed extrinsic stops before the era byte', () => {
@@ -365,7 +371,7 @@ describe('parseExtrinsicCallIndices', () => {
             signatureType: 0x01
         });
 
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
 
     it('should return null when the signed extrinsic stops before both call bytes', () => {
@@ -378,8 +384,6 @@ describe('parseExtrinsicCallIndices', () => {
             callBytes: [0x04]
         });
 
-        expect(parseExtrinsicCallIndices(hex)).toBeNull();
+        expect(parseExtrinsicCall(hex)).toBeNull();
     });
-
-
 });

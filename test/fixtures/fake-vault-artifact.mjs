@@ -1,16 +1,5 @@
-/**
- * Minimal stand-in for a compiled AttestationVault artifact's `contract/index.js`.
- * Only the `ledger(state)` decoder is modeled: it interprets the (test-supplied)
- * state as plain objects keyed by lowercase hex and exposes the Compact
- * `Map`-style `member(bytes)` / `lookup(bytes)` views the state readers use.
- * Loaded through the same `pathToFileURL(artifactPath)` native import as a real
- * artifact, so the wrapper's artifact-loading path is exercised for real.
- *
- * Ledger shape (lineage 4): `attestations` (record key -> record struct),
- * `content_anchors` (record key -> { root, schema }), `claims` (claim key ->
- * valid_until bigint), `disclosures`, `document_bindings` (document id ->
- * record key), `document_owners` (document id -> registered attester).
- */
+/** Stands in for a compiled vault artifact and is loaded like one. Only `ledger(state)` is modeled: plain objects keyed by lowercase hex.
+ *  The maps are `attestations`, `content_anchors`, `claims`, `disclosures`, `document_bindings` and `document_owners`. */
 function hex(bytes) {
     return Buffer.from(bytes).toString('hex');
 }

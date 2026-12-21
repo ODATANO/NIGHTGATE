@@ -1,20 +1,19 @@
 // Settles jobs with an open outcome: after a restart, after a send whose result was lost, and by checking sent transactions against the indexer.
-// SPDX-License-Identifier: Apache-2.0
 import { REJECTED_ATTEMPT_BOOKKEEPING_PENDING } from './job-execution-context';
 import cds from '@sap/cds';
 import { BackgroundJobs, PendingSubmissions, type PendingSubmission, type BackgroundJob } from '#cds-models/midnight';
-import { parseSubmitIntent } from './submit-intent';
+import { parseSubmitIntent, type SubmitIntentCoordinates } from './submit-intent';
 import { isChainOutcome, isChainAbsent, type ChainOutcome, type ChainLookup, type TxRef } from './chain-outcome-confirmer';
 import { configMs, configNumber } from '../utils/config';
 import { carriedSubmitFailure } from '../midnight/wallet-worker-protocol';
 import { readReorgGeneration, lockReorgGeneration } from './reorg-generation';
 import { affectedRows, type DbRunner, type DbService } from '../utils/db-types';
 import { kindsWithTrait, jobKindTraits, runReconciliationFinalizer } from './job-registry';
-import { JOB_KINDS } from './job-kinds';
 import { safeStringify } from './job-json';
-import { attemptRowOf, childFailedMessage, ReconciliationEvidence, getRuntimeWorkerId, markReconciliationRequired, MAX_REQUEUES } from './job-store';
+import { attemptRowOf, childFailedMessage, closeUnannouncedAttempts, ReconciliationEvidence, markReconciliationRequired, MAX_REQUEUES, WORKFLOW_FINISHES_FROM_STEPS, workflowWithCompletedStep } from './job-store';
 import { errorMessage } from '../utils/errors';
-import { withLockContentionRetry, LOCK_CONTENTION_ATTEMPTS } from './db-write-retry';
+import { runtimeInstanceId } from '../utils/runtime-topology';
+import { afterLockAttempts, runInOneTransaction, withLockContentionRetry } from './db-write-retry';
 import { deployRefund, maintenanceRefund } from '../sessions/deploy-refund';
 
 const { SELECT, UPDATE } = cds.ql;
@@ -22,13 +21,13 @@ const { SELECT, UPDATE } = cds.ql;
 /** Sorts out jobs left by a restart without risking that a transaction is sent twice. */
 export async function recoverInterruptedJobs(): Promise<number> {
     const db = await cds.connect.to('db');
-    const stuck = await db.run(
+    const found = await db.run(
         SELECT.from(BackgroundJobs)
-            .columns('ID', 'status', 'commandVersion', 'attempt')
+            .columns('ID', 'kind', 'status', 'attempt', 'submissionId', 'txId', 'txHash')
             .where({ status: { in: ['pending', 'running', 'external_execution', 'submitted'] } })
     );
-    const count = Array.isArray(stuck) ? stuck.length : 0;
-    if (count === 0) return 0;
+    const stuck = Array.isArray(found) ? found : [];
+    if (stuck.length === 0) return 0;
     await withLockContentionRetry('recoverInterruptedJobs', async () => {
         // Must run before the re-queue below. A session-bound job only filled in-process
         // state, which died with the process.
@@ -40,47 +39,39 @@ export async function recoverInterruptedJobs(): Promise<number> {
                     errorMessage: 'Dropped on restart: this job only warms in-process session state, and the caller that requested it did not survive the restart. Call the action again if a warm session is still wanted.',
                     finishedAt: new Date().toISOString(),
                     leaseOwner: null,
-                    leaseExpiresAt: null,
                     heartbeatAt: null
                 })
                 .where({ status: { in: ['pending', 'running'] }, kind: { in: kindsWithTrait('sessionBound') } })
         );
         // A `running` job has not sent anything yet, so it can run again. Each restart counts as an attempt:
         // a job that takes the process down every time ends after MAX_REQUEUES.
-        const released = { startedAt: null, leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null };
-        for (const row of (stuck as BackgroundJob[]).filter(j => j.status === 'running' && j.commandVersion != null)) {
-            const attempt = (row.attempt ?? 1) + 1;
-            const patch = attempt > MAX_REQUEUES + 1
-                ? {
-                    status: 'failed' as const, errorCode: 'LEASE_EXPIRED', finishedAt: new Date().toISOString(), ...released,
-                    errorMessage: `Interrupted by a restart ${attempt - 1} times while running; it is not started again.`
-                }
-                : { status: 'pending' as const, attempt, errorCode: null, errorMessage: null, ...released };
+        const released = { startedAt: null, leaseOwner: null, heartbeatAt: null };
+        for (const row of stuck.filter(j => j.status === 'running')) {
+            const attempt = row.attempt + 1;
+            const interrupted = `Interrupted by a restart ${attempt - 1} times while running`;
+            const patch = attempt <= MAX_REQUEUES + 1
+                ? { status: 'pending' as const, attempt, errorCode: null, errorMessage: null, ...released }
+                : await workflowWithCompletedStep(row)
+                    ? { status: 'reconciliation_required' as const, errorCode: 'CHILD_RECONCILIATION_REQUIRED', errorMessage: `${interrupted}. ${WORKFLOW_FINISHES_FROM_STEPS}`, ...released }
+                    : { status: 'failed' as const, errorCode: 'LEASE_EXPIRED', errorMessage: `${interrupted}; it is not started again.`, finishedAt: new Date().toISOString(), ...released };
             await db.run(UPDATE.entity(BackgroundJobs).set(patch).where({ ID: row.ID, status: 'running' }));
         }
-        // Jobs without a stored command cannot be rebuilt.
-        await db.run(
-            UPDATE.entity(BackgroundJobs)
-                .set({
-                    status: 'failed',
-                    errorCode: 'PROCESS_RESTART_BEFORE_EXECUTION',
-                    errorMessage: 'The process restarted before the job crossed the external-effect boundary. A new idempotency key may be used for an intentional retry.',
-                    finishedAt: new Date().toISOString()
-                })
-                .where({ status: { in: ['pending', 'running'] }, commandVersion: null })
-        );
         // Every send path stores the identifier or the hash before sending. Without either nothing was sent.
-        await db.run(
-            UPDATE.entity(BackgroundJobs)
-                .set({
-                    status: 'failed',
-                    errorCode: 'PROCESS_RESTART_BEFORE_BROADCAST',
-                    errorMessage: 'The process restarted before this job announced a transaction for broadcast (or after its last attempt was rejected); nothing of it is on chain. A new idempotency key may be used for an intentional retry.',
-                    finishedAt: new Date().toISOString(),
-                    leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null
-                })
-                .where({ status: 'external_execution', txId: null, txHash: null })
-        );
+        const unannounced = stuck.filter(j => j.status === 'external_execution' && !j.txId && !j.txHash).flatMap(j => (j.submissionId ? [j.submissionId] : []));
+        await runInOneTransaction(db, async (tx) => {
+            await tx.run(
+                UPDATE.entity(BackgroundJobs)
+                    .set({
+                        status: 'failed',
+                        errorCode: 'PROCESS_RESTART_BEFORE_BROADCAST',
+                        errorMessage: 'The process restarted before this job announced a transaction for broadcast, or after its last attempt was rejected. Nothing of it is on chain, so the call may be sent again.',
+                        finishedAt: new Date().toISOString(),
+                        leaseOwner: null, heartbeatAt: null
+                    })
+                    .where({ status: 'external_execution', txId: null, txHash: null })
+            );
+            await closeUnannouncedAttempts(tx, unannounced, 'PROCESS_RESTART_BEFORE_BROADCAST');
+        });
         await db.run(
             UPDATE.entity(BackgroundJobs)
                 .set({
@@ -88,13 +79,12 @@ export async function recoverInterruptedJobs(): Promise<number> {
                     errorCode: 'PROCESS_RESTART_RECONCILE',
                     errorMessage: 'Execution was interrupted after an external effect may have occurred. Verify submission/chain state before retrying.',
                     leaseOwner: null,
-                    leaseExpiresAt: null,
                     heartbeatAt: null
                 })
                 .where({ status: { in: ['external_execution', 'submitted'] } })
         );
     });
-    return count;
+    return stuck.length;
 }
 
 export const SCAN_PAGE_SIZE = 100;
@@ -103,15 +93,23 @@ let reconciliationCursor: string | undefined;
 
 let parentPendingCursor: string | undefined;
 
-let parentLegacyCursor: string | undefined;
+let parentUnsetCursor: string | undefined;
 
 let confirmerPendingCursor: string | undefined;
 
-let confirmerLegacyCursor: string | undefined;
+let confirmerUnsetCursor: string | undefined;
 
 type ChainOutcomeConfirmer = (ref: TxRef) => Promise<ChainLookup>;
 
-function chainEvidencePatch(outcome: ChainOutcome): Record<string, unknown> {
+/** What did not apply of a landed transaction, by the indexer's result. */
+function notApplied(outcome: ChainOutcome): string {
+    return outcome.result === 'PARTIAL_SUCCESS'
+        ? 'part of it did not apply (PARTIAL_SUCCESS); chainSegments names the failed parts'
+        : `its contract call did not apply (${outcome.result ?? 'FAILURE'})`;
+}
+
+/** The block columns the chain's outcome writes on a job and on its attempt row. */
+function chainEvidencePatch(outcome: ChainOutcome): Partial<Pick<BackgroundJob & PendingSubmission, 'blockHeight' | 'blockHash' | 'txHash'>> {
     return {
         blockHeight: Number.isInteger(outcome.blockHeight) ? outcome.blockHeight : null,
         blockHash: outcome.blockHash ?? null,
@@ -119,15 +117,29 @@ function chainEvidencePatch(outcome: ChainOutcome): Record<string, unknown> {
     };
 }
 
+/** Closes a job's attempt row on the chain's outcome. A row that is already closed keeps its status. */
+function closeAttemptOn(attempt: Record<string, unknown>, outcome: ChainOutcome, now: string) {
+    return UPDATE.entity(PendingSubmissions).set({
+        status: outcome.status === 'success' ? 'finalized' : 'failed',
+        finalizedAt: now,
+        ...chainEvidencePatch(outcome),
+        ...(outcome.status === 'failure' ? { errorCode: 'CHAIN_EXECUTION_FAILED', errorMessage: notApplied(outcome) } : {})
+    }).where({ ...attempt, status: { in: ['pending', 'included'] } });
+}
+
 /** One part of a batch transaction, as `BackgroundJobs.chainSegments` stores it. */
 export interface ChainSegment { segment: number; calls: string[]; applied: boolean }
 
-/** The stored parts of a job, null when it has none or the text is no list. */
+const isChainSegment = (v: unknown): v is ChainSegment =>
+    typeof v === 'object' && v !== null && 'segment' in v && 'calls' in v && 'applied' in v
+    && Number.isInteger(v.segment) && Array.isArray(v.calls) && v.calls.every(c => typeof c === 'string') && typeof v.applied === 'boolean';
+
+/** The stored parts of a job, null when it has none or the text is no list of parts. */
 export function storedChainSegments(stored: string | null | undefined): ChainSegment[] | null {
     if (!stored) return null;
     try {
         const parsed: unknown = JSON.parse(stored);
-        return Array.isArray(parsed) ? parsed as ChainSegment[] : null;
+        return Array.isArray(parsed) && parsed.every(isChainSegment) ? parsed : null;
     } catch {
         return null;
     }
@@ -137,16 +149,14 @@ export function storedChainSegments(stored: string | null | undefined): ChainSeg
  *  Null when nothing was stored. */
 export function chainSegmentsOf(submitIntentData: string | null | undefined, outcome: ChainOutcome): string | null {
     const segments = parseSubmitIntent(submitIntentData).segments;
-    if (!Array.isArray(segments) || segments.length === 0) return null;
+    if (!segments?.length) return null;
     const failed = new Set(outcome.failedSegments ?? []);
     // FAILURE means the guaranteed part failed and nothing applied. SUCCESS means everything applied.
     const applied = (segment: number): boolean =>
         outcome.result === 'SUCCESS' || (outcome.result === undefined && outcome.status === 'success')
             ? true
             : outcome.result === 'PARTIAL_SUCCESS' ? !failed.has(segment) : false;
-    const stored: ChainSegment[] = segments
-        .filter(s => Number.isInteger(s?.segment) && Array.isArray(s?.calls))
-        .map(s => ({ segment: s.segment, calls: s.calls.map(String), applied: applied(s.segment) }));
+    const stored: ChainSegment[] = segments.map(s => ({ segment: s.segment, calls: s.calls, applied: applied(s.segment) }));
     return JSON.stringify(stored);
 }
 
@@ -230,9 +240,8 @@ async function finalizeLostBroadcast(
     if (tipMs === null || job.errorCode === REJECTED_ATTEMPT_BOOKKEEPING_PENDING || jobKindTraits(job.kind).workflowParent) return 0;
     const submission: PendingSubmission | null | undefined = await db.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(job)));
     const coordinates = parseSubmitIntent(submission?.submitIntentData);
-    const reservation = coordinates.deployReservation ?? null;
-    const maintenance = coordinates.maintenanceReservation ?? null;
-    const recorded = typeof coordinates.ttl === 'string' ? Date.parse(coordinates.ttl) : NaN;
+    const reservation = coordinates.deployReservation;
+    const recorded = coordinates.ttl ? Date.parse(coordinates.ttl) : NaN;
     const submittedAt = Date.parse(String(submission?.submittedAt ?? job.submittedAt ?? ''));
     const ttlMs = Number.isFinite(recorded) ? recorded : Number.isFinite(submittedAt) ? submittedAt + LEGACY_BROADCAST_TTL_MS : NaN;
     if (!Number.isFinite(ttlMs)) return 0;
@@ -240,7 +249,7 @@ async function finalizeLostBroadcast(
     if (tipMs <= ttlMs + margin) return 0;
     const now = new Date().toISOString();
     const ttlIso = new Date(ttlMs).toISOString();
-    const message = `Transaction ${job.txId ?? job.txHash} was broadcast but never included: the indexer tip (${new Date(tipMs).toISOString()}) is past its validity window (ttl ${ttlIso}${Number.isFinite(recorded) ? '' : ', assumed from the submit time'}) and the indexer does not know it. Nothing of it is on chain; a new attempt needs a new idempotencyKey.`;
+    const message = `Transaction ${job.txId ?? job.txHash} was broadcast but never included: the indexer tip (${new Date(tipMs).toISOString()}) is past its validity window (ttl ${ttlIso}${Number.isFinite(recorded) ? '' : ', assumed from the submit time'}) and the indexer does not know it. Nothing of it is on chain; ${fromStatus === 'succeeded' ? 'the job keeps its idempotencyKey, so a new attempt needs a new one' : 'its idempotencyKey is free for a new attempt'}.`;
     const earlier = job.errorCode ? ` Earlier: ${job.errorCode}${job.errorMessage ? `: ${String(job.errorMessage).slice(0, 1000)}` : ''}` : '';
     return withLockContentionRetry(`finalizeLostBroadcast(${job.ID})`, () => db.tx(async (tx) => {
         if (await lockReorgGeneration(tx) !== generation) return 0;
@@ -252,28 +261,48 @@ async function finalizeLostBroadcast(
                 .where({ ID: job.ID, status: 'reconciliation_required' })));
         let rowClosed = 0;
         if (affected === 1 && submission?.ID) {
+            // An `included` row is closed too: the block that held the transaction is gone.
             rowClosed = affectedRows(await tx.run(UPDATE.entity(PendingSubmissions).set({
                 status: 'failed', finalizedAt: now, errorCode: BROADCAST_NOT_INCLUDED,
                 errorMessage: `not included before ttl ${ttlIso}`
-            }).where({ ID: submission.ID, status: 'pending' })));
+            }).where({ ID: submission.ID, status: { in: ['pending', 'included'] } })));
         }
-        // Refund the reserved deploy exactly once. Only the row closed here can still hold it.
-        if (rowClosed === 1 && reservation?.grantId && Number.isInteger(reservation.count) && (reservation.count as number) > 0) {
-            await tx.run(deployRefund(reservation.grantId, reservation.count as number));
-        }
-        if (rowClosed === 1 && maintenance?.grantId && Number.isInteger(maintenance.count) && (maintenance.count as number) > 0) {
-            await tx.run(maintenanceRefund(maintenance.grantId, maintenance.count as number));
-        }
+        if (rowClosed === 1) await refundReservations(tx, coordinates);
         const parked = fromStatus === 'reconciliation_required' ? `parked as ${job.errorCode ?? 'unknown'}, the job failed with ${BROADCAST_NOT_INCLUDED}. ` : '';
-        if (affected === 1) cds.log('nightgate').warn(`${job.kind} job ${job.ID}: ${parked}${message}${rowClosed === 1 && reservation?.count ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${String(reservation.grantId).slice(0, 8)})` : ''}`);
+        if (affected === 1) cds.log('nightgate').warn(`${job.kind} job ${job.ID}: ${parked}${message}${rowClosed === 1 && reservation ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${reservation.grantId.slice(0, 8)})` : ''}`);
         return affected;
     }));
 }
 
-/**
- * Finishes a job and its attempt row in one transaction. A job settled after a lost send gets the same result as a normal run. A `succeeded` job only moves chainStatus forward.
- */
-async function finalizeIdentifierKeyedJob(
+/** Books the deploys and maintenance updates of an attempt back on its grant. Only the transaction that closes the open row may call it, so it runs once. */
+async function refundReservations(tx: DbRunner, coordinates: SubmitIntentCoordinates): Promise<void> {
+    const { deployReservation, maintenanceReservation } = coordinates;
+    if (deployReservation) await tx.run(deployRefund(deployReservation.grantId, deployReservation.count));
+    if (maintenanceReservation) await tx.run(maintenanceRefund(maintenanceReservation.grantId, maintenanceReservation.count));
+}
+
+/** What a finalizer gets to rebuild a landed job: the job's coordinates, its attempt row and the indexer's answer. */
+export function reconciliationEvidenceOf(
+    job: Pick<BackgroundJob, 'submissionId' | 'txId' | 'txHash'>,
+    submission: Pick<PendingSubmission, 'ID' | 'contractAddress' | 'finalizedAt' | 'submitIntentData'> | null | undefined,
+    outcome: Pick<ChainOutcome, 'blockHeight' | 'txHash'>
+): ReconciliationEvidence {
+    const coordinates = parseSubmitIntent(submission?.submitIntentData);
+    return {
+        submissionId: submission?.ID ?? job.submissionId ?? null,
+        txId: job.txId ?? null,
+        txHash: outcome.txHash ?? job.txHash ?? null,
+        contractAddress: coordinates.contractAddress ?? submission?.contractAddress ?? null,
+        circuits: coordinates.circuits ?? [],
+        finalizedAt: submission?.finalizedAt ?? null,
+        blockHeight: outcome.blockHeight,
+        coordinates
+    };
+}
+
+// Finishes a job and its attempt row in one transaction. A `succeeded` job only moves chainStatus forward.
+// A job settled after a lost send gets its result from the kind's finalizer, built as in a normal run.
+async function finalizeJobFromChain(
     db: DbService, job: BackgroundJob, outcome: ChainOutcome,
     opts: { fromStatus: 'reconciliation_required' | 'in_flight' | 'succeeded'; chainStatusWas?: string | null; generation: number }
 ): Promise<number> {
@@ -281,67 +310,41 @@ async function finalizeIdentifierKeyedJob(
     const evidence = chainEvidencePatch(outcome);
     const now = new Date().toISOString();
     const submission: PendingSubmission | null | undefined = await db.run(SELECT.one.from(PendingSubmissions).where(attemptRowOf(job)));
-    const coordinates = parseSubmitIntent(submission?.submitIntentData);
-    // A sponsor job runs under the sponsor's session. Any other job without a recorded sponsor paid for itself and names none.
-    const sponsorJob = ['sponsorFinalized', 'sponsorUnbound'].includes(JOB_KINDS[job.kind ?? '']?.executor ?? '');
-    const feeSponsor = coordinates.feeSponsor ?? (sponsorJob ? job.sessionId : undefined);
-    const txHash = outcome.txHash ?? job.txHash ?? null;
-    const canonicalResult = {
-        txId: job.txId ?? null,
-        txHash,
-        circuits: Array.isArray(coordinates.circuits) && coordinates.circuits.length ? coordinates.circuits : (submission?.circuit ? [submission.circuit] : []),
-        contractAddress: coordinates.contractAddress ?? submission?.contractAddress ?? '',
-        ...(coordinates.note ? { note: coordinates.note } : {}),
-        ...(feeSponsor ? { feeSponsor } : {}),
-        reconciled: true
-    };
     const terminal = opts.fromStatus === 'reconciliation_required' || opts.fromStatus === 'in_flight';
-    const runsFinalizer = opts.fromStatus === 'reconciliation_required' && status === 'success';
-    const reconciliationEvidence: ReconciliationEvidence = {
-        submissionId: submission?.ID ?? job.submissionId ?? null,
-        txId: job.txId ?? null,
-        txHash,
-        contractAddress: submission?.contractAddress ?? null,
-        finalizedAt: submission?.finalizedAt ?? null,
-        blockHeight: outcome.blockHeight
-    };
+    // The executor did not finish, so its table writes and its result come from the finalizer.
+    const runsFinalizer = terminal && status === 'success';
+    const reconciliationEvidence = reconciliationEvidenceOf(job, submission, outcome);
     const segments = chainSegmentsOf(submission?.submitIntentData, outcome);
-    const jobPatchFor = (finalizedResult: unknown): Record<string, unknown> => ({
+    const jobPatchFor = (finalizedResult: unknown): Partial<BackgroundJob> => ({
         ...(terminal
             ? (status === 'success'
                 ? { status: 'succeeded', chainStatus: 'success', chainFinalizedAt: now, errorCode: null, errorMessage: null, finishedAt: now, result: safeStringify(finalizedResult) }
                 : { status: 'failed', chainStatus: 'failure', chainFinalizedAt: now, finishedAt: now,
-                    errorCode: 'CHAIN_EXECUTION_FAILED', errorMessage: `Transaction ${job.txId ?? job.txHash} is on-chain but its contract call did not apply (ledger result failure)` })
+                    errorCode: 'CHAIN_EXECUTION_FAILED', errorMessage: `Transaction ${job.txId ?? job.txHash} is on-chain but ${notApplied(outcome)}` })
             : { chainStatus: status, chainFinalizedAt: now }),
         ...evidence,
         ...(segments ? { chainSegments: segments } : {}),
-        ...(opts.fromStatus === 'in_flight' ? { leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null } : {})
+        ...(opts.fromStatus === 'in_flight' ? { leaseOwner: null, heartbeatAt: null } : {})
     });
     const jobWhere: Record<string, unknown> = opts.fromStatus === 'reconciliation_required'
         ? { ID: job.ID, status: 'reconciliation_required' }
         : opts.fromStatus === 'in_flight'
-            ? { ID: job.ID, leaseOwner: getRuntimeWorkerId(), status: { in: ['running', 'external_execution', 'submitted'] } }
+            ? { ID: job.ID, leaseOwner: runtimeInstanceId(), status: { in: ['running', 'external_execution', 'submitted'] } }
             : { ID: job.ID, status: 'succeeded', chainStatus: opts.chainStatusWas ?? null };
-    const subPatch: Record<string, unknown> = {
-        status: status === 'success' ? 'finalized' : 'failed',
-        finalizedAt: now,
-        ...evidence,
-        ...(status === 'failure' ? { errorCode: 'CHAIN_EXECUTION_FAILED', errorMessage: 'contract call did not apply (ledger result failure)' } : {})
-    };
     let deferred: Array<() => Promise<void>> = [];
-    const affected = await withLockContentionRetry(`finalizeIdentifierKeyedJob(${job.ID})`, () => db.tx(async (tx) => {
+    const affected = await withLockContentionRetry(`finalizeJobFromChain(${job.ID})`, () => db.tx(async (tx) => {
         deferred = [];
         // A chain rollback since the lookup means the outcome may be from the old fork.
         if (await lockReorgGeneration(tx) !== opts.generation) return 0;
         // The job kind's result writer shares this transaction. If it throws, the job stays parked.
-        let finalizedResult: unknown = canonicalResult;
+        let finalizedResult: unknown;
         if (runsFinalizer) {
             const fromFinalizer = await runReconciliationFinalizer(job, reconciliationEvidence, tx, work => { deferred.push(work); });
-            if (fromFinalizer !== undefined) finalizedResult = { ...canonicalResult, ...(fromFinalizer as object) };
+            finalizedResult = { ...fromFinalizer, reconciled: true };
         }
         const changed = affectedRows(await tx.run(UPDATE.entity(BackgroundJobs).set(jobPatchFor(finalizedResult)).where(jobWhere)));
         if (changed === 1 && submission?.ID) {
-            await tx.run(UPDATE.entity(PendingSubmissions).set(subPatch).where({ ID: submission.ID }));
+            await tx.run(closeAttemptOn({ ID: submission.ID }, outcome, now));
         }
         return changed;
     }));
@@ -369,8 +372,7 @@ export async function settleRejectedSponsorAttempts(existingDb?: DbService): Pro
                 ? await db.run(SELECT.one.from(PendingSubmissions).where({ ID: job.submissionId }))
                 : (job.txId ? await db.run(SELECT.one.from(PendingSubmissions).where({ txId: job.txId, status: 'pending' })) : null);
             const coordinates = parseSubmitIntent(submission?.submitIntentData);
-            const reservation = coordinates.deployReservation ?? null;
-            const maintenance = coordinates.maintenanceReservation ?? null;
+            const reservation = coordinates.deployReservation;
             const now = new Date().toISOString();
             const affected = await withLockContentionRetry(`settleRejectedSponsorAttempt(${job.ID})`, () => db.tx(async (tx) => {
                 let rowClosed = 0;
@@ -381,17 +383,11 @@ export async function settleRejectedSponsorAttempts(existingDb?: DbService): Pro
                             .where({ ID: submission.ID, status: 'pending' })
                     ));
                 }
-                // Only a row closed here can still hold the reserved deploy or update.
-                if (rowClosed === 1 && reservation?.grantId && Number.isInteger(reservation.count) && (reservation.count as number) > 0) {
-                    await tx.run(deployRefund(reservation.grantId, reservation.count as number));
-                }
-                if (rowClosed === 1 && maintenance?.grantId && Number.isInteger(maintenance.count) && (maintenance.count as number) > 0) {
-                    await tx.run(maintenanceRefund(maintenance.grantId, maintenance.count as number));
-                }
+                if (rowClosed === 1) await refundReservations(tx, coordinates);
                 return affectedRows(await tx.run(
                     UPDATE.entity(BackgroundJobs)
                         .set({
-                            status: 'failed', txId: null, chainStatus: null, finishedAt: now,
+                            status: 'failed', txId: null, txHash: null, chainStatus: null, finishedAt: now,
                             errorCode: 'SPONSOR_ATTEMPT_REJECTED',
                             errorMessage: `The sponsoring attempt was rejected before inclusion (nothing is on chain) and its bookkeeping was settled by the reconciler. ${String(job.errorMessage ?? '').slice(0, 1500)}`
                         })
@@ -400,7 +396,7 @@ export async function settleRejectedSponsorAttempts(existingDb?: DbService): Pro
             }));
             if (affected === 1) {
                 settled++;
-                cds.log('nightgate').info(`settled the rejected sponsoring attempt of job ${job.ID}${reservation?.count ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${String(reservation.grantId).slice(0, 8)}…)` : ''}`);
+                cds.log('nightgate').info(`settled the rejected sponsoring attempt of job ${job.ID}${reservation ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${reservation.grantId.slice(0, 8)}…)` : ''}`);
             }
         } catch (err) {
             cds.log('nightgate').warn(`could not settle the rejected sponsoring attempt of job ${job.ID} this tick: ${errorMessage(err)}`);
@@ -460,14 +456,12 @@ export async function reconcileBackgroundJobs(existingDb?: DbRunner): Promise<nu
     let resolved = 0;
 
     for (const job of page.rows) {
-        const children = await db.run(
-            SELECT.from(BackgroundJobs).where({ parentJobId: job.ID })
-        ) as BackgroundJob[];
+        const children = await db.run(SELECT.from(BackgroundJobs).where({ parentJobId: job.ID }));
         if (children.length > 0 && children.every(child => child.status === 'succeeded')) {
             const requeued = affectedRows(await withLockContentionRetry(`requeueReconciledParent(${job.ID})`, () => db.run(
                 UPDATE.entity(BackgroundJobs).set({
                     status: 'pending', errorCode: null, errorMessage: null,
-                    startedAt: null, leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null
+                    startedAt: null, leaseOwner: null, heartbeatAt: null
                 }).where({ ID: job.ID, status: 'reconciliation_required' })
             )));
             resolved += requeued;
@@ -502,11 +496,11 @@ export async function refreshSucceededChainOutcomes(existingDb?: DbRunner): Prom
         status: 'succeeded', kind: { in: kindsWithTrait('workflowParent') }, chainStatus: 'pending'
     }, parentPendingCursor);
     parentPendingCursor = pendingParents.cursor;
-    const legacyParents = await scanBackgroundJobPage(db, {
+    const unsetParents = await scanBackgroundJobPage(db, {
         status: 'succeeded', kind: { in: kindsWithTrait('workflowParent') }, chainStatus: null
-    }, parentLegacyCursor);
-    parentLegacyCursor = legacyParents.cursor;
-    const parents = [...pendingParents.rows, ...legacyParents.rows];
+    }, parentUnsetCursor);
+    parentUnsetCursor = unsetParents.cursor;
+    const parents = [...pendingParents.rows, ...unsetParents.rows];
     for (const parent of parents) {
         const children = await db.run(SELECT.from(BackgroundJobs).where({ parentJobId: parent.ID }));
         if (children.length === 0) continue;
@@ -537,10 +531,10 @@ export async function confirmChainOutcomesViaIndexer(existingDb?: DbService): Pr
         status: 'succeeded', chainStatus: 'pending'
     }, confirmerPendingCursor, true);
     confirmerPendingCursor = pendingPage.cursor;
-    const legacyPage = await scanBackgroundJobPage(db, {
+    const unsetPage = await scanBackgroundJobPage(db, {
         status: 'succeeded', chainStatus: null
-    }, confirmerLegacyCursor, true);
-    confirmerLegacyCursor = legacyPage.cursor;
+    }, confirmerUnsetCursor, true);
+    confirmerUnsetCursor = unsetPage.cursor;
     // Every parked job with a hash is settled here, because only the indexer can prove the outcome.
     const reconcilePage = await scanBackgroundJobPage(db, {
         status: 'reconciliation_required'
@@ -573,7 +567,7 @@ export async function confirmChainOutcomesViaIndexer(existingDb?: DbService): Pr
         }
         confirmBackoff.delete(job.ID);
         try {
-            const settled = await finalizeIdentifierKeyedJob(db, job, outcome, { fromStatus: 'reconciliation_required', generation });
+            const settled = await finalizeJobFromChain(db, job, outcome, { fromStatus: 'reconciliation_required', generation });
             updated += settled;
             if (settled === 1) {
                 cds.log('nightgate').info(`${job.kind} job ${job.ID}: parked as ${job.errorCode ?? 'unknown'}, transaction ${job.txId ?? job.txHash} is in block ${outcome.blockHeight}, the job ${outcome.status === 'success' ? 'succeeded' : 'failed with CHAIN_EXECUTION_FAILED'}`);
@@ -583,7 +577,7 @@ export async function confirmChainOutcomesViaIndexer(existingDb?: DbService): Pr
             cds.log('nightgate').debug(`Crawler-free reconciliation of ${job.kind} job ${job.ID} deferred: ${errorMessage(err)}`);
         }
     }
-    const jobs = takeDueJobs([...pendingPage.rows, ...legacyPage.rows]
+    const jobs = takeDueJobs([...pendingPage.rows, ...unsetPage.rows]
         .filter(job => !jobKindTraits(job.kind).workflowParent), Date.now());
     generation = await readReorgGeneration(db);
     let staleGeneration = 0;
@@ -608,13 +602,14 @@ export async function confirmChainOutcomesViaIndexer(existingDb?: DbService): Pr
             }
             return;
         }
+        const found = outcome;
         confirmBackoff.delete(job.ID);
         // Update only if chainStatus is still the value read. `IN (...)` would never match a NULL.
         try {
             if (jobKindTraits(job.kind).identifierKeyed) {
                 // Not `updated += await f()`. That reads `updated` before the await
                 // and loses parallel increments.
-                const n = await finalizeIdentifierKeyedJob(db, job, outcome, { fromStatus: 'succeeded', chainStatusWas: job.chainStatus ?? null, generation });
+                const n = await finalizeJobFromChain(db, job, outcome, { fromStatus: 'succeeded', chainStatusWas: job.chainStatus ?? null, generation });
                 updated += n;
             } else {
                 const now = new Date().toISOString();
@@ -628,23 +623,14 @@ export async function confirmChainOutcomesViaIndexer(existingDb?: DbService): Pr
                     if (await lockReorgGeneration(tx) !== generation) { staleGeneration++; return 0; }
                     const affected = affectedRows(await tx.run(
                         UPDATE.entity(BackgroundJobs).set({
-                            chainStatus: outcome!.status,
+                            chainStatus: found.status,
                             chainFinalizedAt: now,
                             ...evidence,
                             ...(segments ? { chainSegments: segments } : {})
                         }).where({ ID: job.ID, status: 'succeeded', chainStatus: job.chainStatus ?? null })
                     ));
                     if (affected === 1) {
-                        await tx.run(
-                            UPDATE.entity(PendingSubmissions).set({
-                                status: outcome!.status === 'success' ? 'finalized' : 'failed',
-                                finalizedAt: now,
-                                ...evidence,
-                                ...(outcome!.status === 'failure' ? { errorCode: 'CHAIN_EXECUTION_FAILED', errorMessage: 'contract call did not apply (ledger result failure)' } : {})
-                            }).where(job.submissionId
-                                ? { ID: job.submissionId, status: { in: ['pending', 'included'] } }
-                                : { txId: job.txId, status: { in: ['pending', 'included'] } })
-                        );
+                        await tx.run(closeAttemptOn(attemptRowOf(job), found, now));
                     }
                     return affected;
                 }));
@@ -697,15 +683,15 @@ export async function markChainFailureAfterBroadcast(jobId: string, current: Bac
         return;
     }
     try {
-        const affected = await finalizeIdentifierKeyedJob(db, current, outcome, { fromStatus: 'in_flight', generation });
+        const affected = await finalizeJobFromChain(db, current, outcome, { fromStatus: 'in_flight', generation });
         if (affected !== 1) {
             await markReconciliationRequired(jobId, { code: 'CHAIN_EXECUTION_FAILED_UNCONFIRMED', message: `Transaction ${current.txId ?? current.txHash}: terminal chain-failure write refused (lease or reorg generation changed); the reconciliation pass finalizes it` });
             return;
         }
     } catch (writeErr) {
         cds.log('nightgate').error(
-            `markChainFailureAfterBroadcast(${jobId}): could not persist the terminal status after ${LOCK_CONTENTION_ATTEMPTS} attempts; ` +
-            `job row stays non-terminal until restart recovery (identifier ${current.txId ?? current.txHash}).`,
+            `markChainFailureAfterBroadcast(${jobId}): could not persist the terminal status${afterLockAttempts(writeErr)}; ` +
+            `the job row keeps its status until the lease reclaimer or a restart settles it (identifier ${current.txId ?? current.txHash}).`,
             writeErr
         );
     }
@@ -716,9 +702,10 @@ export function __resetReconciliationForTests(): void {
     confirmerReconcileCursor = undefined;
     reconciliationCursor = undefined;
     parentPendingCursor = undefined;
-    parentLegacyCursor = undefined;
+    parentUnsetCursor = undefined;
     confirmerPendingCursor = undefined;
-    confirmerLegacyCursor = undefined;
+    confirmerUnsetCursor = undefined;
+    settleRejectedCursor = undefined;
     chainOutcomeConfirmer = null;
     chainConfirmActive = false;
     confirmBackoff.clear();

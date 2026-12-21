@@ -1,5 +1,5 @@
 // All settings with their type, default and limits. The environment wins over the camelCase CAP config key, which wins over the default.
-// An invalid value or one below `min` logs a warning and uses the default. A value above `max` is capped.
+// An invalid value or one below `min` logs a warning and uses the default. A value above `max` is capped, and every duration at the longest timer delay.
 // This module does not import `@sap/cds`, because the worker loads it too.
 
 export type ConfigKind = 'int' | 'ms' | 'bool' | 'string' | 'enum' | 'list' | 'url' | 'path' | 'secret';
@@ -47,8 +47,15 @@ export function capConfigValue(overrides: Record<string, unknown> | null | undef
     return at;
 }
 
-export const CONFIG_TABLE: readonly ConfigSpec[] = [
-    { key: 'NIGHTGATE_NETWORK', kind: 'enum', values: ['preview', 'preprod', 'mainnet', 'stagenet', 'undeployed'], doc: 'Override `network`' },
+export const VALID_NIGHTGATE_NETWORKS = ['preview', 'preprod', 'mainnet', 'stagenet', 'undeployed'] as const;
+export const VALID_GRANTEE_BINDINGS = ['wallet', 'did', 'custom'] as const;
+
+/** The longest delay a Node timer takes. A longer one fires after 1 ms.
+ *  The upper limit of every `ms` setting without a `max` of its own. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+const TABLE = [
+    { key: 'NIGHTGATE_NETWORK', kind: 'enum', values: VALID_NIGHTGATE_NETWORKS, doc: 'Override `network`' },
     { key: 'NIGHTGATE_NODE_URL', kind: 'url', doc: 'Override `nodeUrl`' },
     { key: 'NIGHTGATE_ALLOW_MAINNET_SUBMISSION', kind: 'bool', doc: '`true` lets actions that submit a transaction run on mainnet, where they spend real NIGHT and DUST. Off by default, so a server pointed at mainnet only indexes and reads until the operator turns it on; such an action answers 403 until then.' },
     { key: 'NIGHTGATE_CRAWLER_NODE_URL', capKey: 'crawler.nodeUrl', kind: 'url', doc: 'Override `crawler.nodeUrl`' },
@@ -56,13 +63,13 @@ export const CONFIG_TABLE: readonly ConfigSpec[] = [
     { key: 'NIGHTGATE_INDEXER_WS_URL', kind: 'url', doc: 'Override `indexerWsUrl`; optional, derived from the HTTP URL when unset' },
     { key: 'NIGHTGATE_PROOF_SERVER_URL', kind: 'url', doc: 'Override `proofServerUrl`' },
     { key: 'NIGHTGATE_PROVING_MODE', kind: 'enum', values: ['server', 'wasm'], worker: true, doc: 'Proving mode `wasm` (in-process) or `server` (proof server). Unset: `server` when a proof server is configured, `wasm` otherwise. `initialize()` pins the effective value into the env for the worker.' },
-    { key: 'NIGHTGATE_PROOF_TIMEOUT_MS', kind: 'ms', default: 300000, min: 1, worker: true, doc: 'Override `proofTimeoutMs`; pinned into the env at startup for the wallet worker. The proof-server container has its own job TTL (`MIDNIGHT_PROOF_SERVER_JOB_TIMEOUT`, default 600 s): raise both, or a finished-but-expired job answers 5xx and midnight-js re-proves.' },
+    { key: 'NIGHTGATE_PROOF_TIMEOUT_MS', kind: 'ms', default: 300000, min: 1, worker: true, doc: 'Override `proofTimeoutMs`: deadline of one proof server request, its retries included. The proof-server container has its own job TTL (`MIDNIGHT_PROOF_SERVER_JOB_TIMEOUT`, default 600 s): raise both, or a finished-but-expired job answers 5xx and midnight-js re-proves.' },
     { key: 'NIGHTGATE_ZK_CONFIG_PUBLIC_URL', kind: 'url', doc: 'Public base URL advertised by `/contract-manifest` for the `/zk-config/...` routes (behind a reverse proxy); unset = relative URLs, resolved by the client against the origin it fetched the manifest from' },
     { key: 'NIGHTGATE_ZK_ASSET_URL', kind: 'string', doc: 'A `/zk-config` base the server fetches missing prover keys from (`<url>/<contract>/keys/<circuit>.prover`, verified against `keys/manifest.json`); `none`/`off` disables the fetch. Unset: the release assets named by the installed lineage package (`contract.json#zkAssetUrl`), no source for a foreign artifact. Offline installs run `scripts/fetch-contract-keys.mjs` once.' },
     { key: 'NIGHTGATE_CONTRACTS_DIR', kind: 'string', doc: "Root directories (path-delimiter separated) a runtime `registerContract` (admin) may point into; default: the working directory's `contracts/`. Importing an artifact executes its module, so paths outside are refused. The supported way to keep a consumer's artifacts outside the package: point it at that directory. The artifact's `@midnight-ntwrk/compact-runtime` import resolves from NIGHTGATE's own node_modules (worker snapshots and the registration probe), so the directory needs no node_modules of its own." },
-    { key: 'NIGHTGATE_GRANTEE_BINDING', kind: 'enum', values: ['wallet', 'did', 'custom'], doc: 'Override `granteeBinding` (`wallet` / `did` / `custom`)' },
+    { key: 'NIGHTGATE_GRANTEE_BINDING', kind: 'enum', values: VALID_GRANTEE_BINDINGS, doc: 'Override `granteeBinding` (`wallet` / `did` / `custom`)' },
     { key: 'NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION', kind: 'bool', doc: 'Override `allowSelfServiceGranteeRegistration` (`false` / `0` / `no` / `off` disables)' },
-    { key: 'NIGHTGATE_SESSION_TTL_MS', kind: 'ms', default: 86400000, min: 60000, doc: 'How long a wallet session lives after `connectWallet`; default 24 h. A session listed as fee sponsor does not expire.' },
+    { key: 'NIGHTGATE_SESSION_TTL_MS', kind: 'ms', default: 86400000, min: 60000, max: 31536000000, doc: 'How long a wallet session lives after `connectWallet`; default 24 h, at most 365 days. A session listed as fee sponsor does not expire.' },
     { key: 'NIGHTGATE_CLOSE_SESSIONS_ON_RESTART', kind: 'bool', doc: 'Override `closeSessionsOnRestart` (default on): `false` keeps the previous process\'s wallet sessions open across a restart' },
     { key: 'NIGHTGATE_INSTANCE_ID', kind: 'string', doc: 'Stable operator-provided instance identifier; otherwise CF instance GUID, hostname, or a generated UUID' },
     { key: 'NIGHTGATE_REPLICA_COUNT', kind: 'int', min: 1, doc: 'Actual process/replica count. Must be `1`; takes precedence over CDS `replicaCount`' },
@@ -70,12 +77,12 @@ export const CONFIG_TABLE: readonly ConfigSpec[] = [
     { key: 'NIGHTGATE_TRUST_PROXY', kind: 'int', default: 0, min: 0, doc: 'Number of reverse proxies in front of the server. The caller address for rate limits and the login throttle is then read from `X-Forwarded-For`, that many entries from the right; default `0` uses the address of the connection. Set it only when every request passes exactly these proxies, because a caller that reaches the server directly could name any address.' },
     { key: 'NIGHTGATE_DEBUG_WALLET_SYNC', kind: 'bool', default: false, doc: '`true` logs wallet sync-state persistence at debug level' },
     { key: 'NIGHTGATE_CRAWLER_ENABLED', capKey: 'crawler.enabled', kind: 'bool', doc: 'Override `crawler.enabled`: `false` / `0` / `no` / `off` disables the crawler at boot' },
-    { key: 'NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', formerKey: 'NIGHTGATE_FETCH_CONCURRENCY', capKey: 'crawler.fetchConcurrency', kind: 'int', min: 1, doc: 'Override `crawler.fetchConcurrency`' },
-    { key: 'NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', formerKey: 'NIGHTGATE_RPC_BATCH_SIZE', capKey: 'crawler.rpcBatchSize', kind: 'int', min: 1, doc: 'Override `crawler.rpcBatchSize`' },
+    { key: 'NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', formerKey: 'NIGHTGATE_FETCH_CONCURRENCY', capKey: 'crawler.fetchConcurrency', kind: 'int', min: 1, doc: 'Override `crawler.fetchConcurrency`.' },
+    { key: 'NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', formerKey: 'NIGHTGATE_RPC_BATCH_SIZE', capKey: 'crawler.rpcBatchSize', kind: 'int', min: 1, doc: 'Override `crawler.rpcBatchSize`.' },
     { key: 'NIGHTGATE_CRAWLER_START_HEIGHT', capKey: 'crawler.startHeight', kind: 'int', min: 2, doc: 'Override `crawler.startHeight`: first height to index while the index is EMPTY (the block below it is indexed as the parentless anchor). Unset means 2: block 0 has no events and cannot be stored, so block 1 is the first one. Ignored once the index holds blocks, so a restart resumes at the cursor.' },
     { key: 'NIGHTGATE_CRAWLER_MAX_BPS', capKey: 'crawler.maxBlocksPerSecond', kind: 'int', min: 1, doc: 'Override `crawler.maxBlocksPerSecond`: catch-up rate cap, so block ingestion can share a host with the submission side. Unset = unlimited.' },
     { key: 'NIGHTGATE_CRAWLER_FAULT_GUARD', kind: 'bool', doc: '`false` lets a node transport fault shut the server down again, as CAP does by default. On by default: the crawler retries such a fault on its own, and taking the process down costs every sponsor facade its warm-up. Absorbed faults are counted in `getMetrics()`.' },
-    { key: 'NIGHTGATE_CRAWLER_DECODE_PAYLOADS', capKey: 'crawler.decodePayloads', kind: 'bool', doc: 'Override `crawler.decodePayloads`: decode stored ledger payloads in a pass behind the indexed tip (circuit names, transaction identifiers, zswap and DUST counts). Off by default; the decode runs in wasm on the main thread.' },
+    { key: 'NIGHTGATE_CRAWLER_DECODE_PAYLOADS', capKey: 'crawler.decodePayloads', kind: 'bool', doc: 'Override `crawler.decodePayloads`: decode stored ledger payloads in a pass behind the indexed tip (circuit names, transaction identifiers, zswap and DUST counts). Off by default; the decode runs in the decode worker.' },
     { key: 'NIGHTGATE_CRAWLER_INDEXER_SUPPLEMENT', capKey: 'crawler.indexerSupplement', kind: 'bool', doc: 'Override `crawler.indexerSupplement`: fill what a block does not carry (segments, contract state and balances, ledger-event streams, the DUST registration flag) from the Midnight indexer, in a pass behind the indexed tip. Off by default; it makes the index depend on a second source.' },
     { key: 'NIGHTGATE_CRAWLER_INDEXER_URL', capKey: 'crawler.indexerUrl', kind: 'url', doc: 'Override `crawler.indexerUrl`: the GraphQL endpoint the supplement pass reads. Default: the submission side\'s indexer (`NIGHTGATE_INDEXER_HTTP_URL`). A private indexer here keeps the pass off the public one, whose edge blocks the whole host IP under load, sponsor facades included.' },
     { key: 'NIGHTGATE_CRAWLER_CONTRACT_STATE_HISTORY', capKey: 'crawler.contractStateHistory', kind: 'enum', values: ['none', 'watched', 'all'], doc: 'Override `crawler.contractStateHistory` (default `none`): which contract actions keep their full state from the supplement. Every action keeps a sha256 and the size, the newest state per contract is in `ContractStates`, and every deploy keeps its full state in each mode; `watched` keeps the full state of the contracts in `NIGHTGATE_CRAWLER_CONTRACT_STATE_WATCH`, `all` of every action (hundreds of KB each). Older states come from the indexer through `ContractStates/stateAt`.' },
@@ -103,7 +110,7 @@ export const CONFIG_TABLE: readonly ConfigSpec[] = [
     { key: 'NIGHTGATE_SYNC_PROGRESS_STALE_S', kind: 'int', default: 60, min: 1, doc: '`getWalletSyncProgress` reports `stale: true` once its snapshot is older than this, or than two `NIGHTGATE_PROGRESS_WATCH_MS` when that is longer; default `60`. A syncing wallet pushes a snapshot about every 15 s, a caught-up one every `NIGHTGATE_PROGRESS_WATCH_MS`.' },
     { key: 'NIGHTGATE_WALLET_READ_SYNC_TIMEOUT_MS', kind: 'ms', default: 10000, min: 0, doc: 'Bounded sync gate for facade-backed read actions (`getWalletBalance`, fee estimates): a catching-up facade answers 503 `WALLET_SYNCING` after this instead of parking the request; default `10000`, `0` waits indefinitely.' },
     { key: 'NIGHTGATE_BALANCE_SYNC_TIMEOUT_MS', kind: 'ms', default: 180000, min: 1, worker: true, doc: 'Worker-side wait for a genuine wallet sync before balancing a transaction; default `180000`.' },
-    { key: 'NIGHTGATE_SYNC_TIP_GAP', kind: 'int', default: 8, min: 0, worker: true, doc: 'Blocks behind the indexer tip a wallet may be and still count as synced; default `8`.' },
+    { key: 'NIGHTGATE_SYNC_TIP_GAP', kind: 'int', default: 8, min: 0, worker: true, doc: 'Ledger events a wallet may be behind the newest event of its indexer stream and still count as synced; default `8`.' },
     { key: 'NIGHTGATE_SYNC_FRESHNESS_MS', kind: 'ms', default: 300000, min: 1, worker: true, doc: "How old the indexer's latest block may be for a wallet to count as synced (guards against a lagging self-hosted indexer, error 117); default `300000`." },
     { key: 'NIGHTGATE_STREAM_TIP_GRACE_MS', kind: 'ms', default: 180000, min: 0, worker: true, doc: 'A failed read of the ledger-event stream tip (one-shot indexer subscription, 10 s) reuses the last successful read within this window; an unknown tip fails the sync gate for that tick. Default `180000` (three progress-watch ticks), `0` = off.' },
     { key: 'NIGHTGATE_INDEXER_TIP_GRACE_MS', kind: 'ms', default: 180000, min: 0, worker: true, doc: "A failed read of the indexer's newest block (HTTP query, then the `blocks` subscription, 15 s + 10 s) reuses the last successful read within this window; its block timestamp still ages against `NIGHTGATE_SYNC_FRESHNESS_MS`, and an unknown tip fails the sync gate for that tick. Default `180000` (three progress-watch ticks), `0` = off." },
@@ -117,7 +124,7 @@ export const CONFIG_TABLE: readonly ConfigSpec[] = [
     { key: 'NIGHTGATE_READINESS_DB_TIMEOUT_MS', kind: 'ms', default: 2000, min: 100, doc: 'How long `getReadiness()` waits for its database read before reporting `database: false`; default `2000`. The probe answers in bounded time even when the pool is exhausted.' },
     { key: 'NIGHTGATE_EVENT_LOOP_LAG_WARN_MS', kind: 'ms', default: 500, min: 0, doc: 'Event-loop delay (p99 over the last 30 s) above which the main thread logs its lag and the database pool wait depth; default `500`, `0` = never log. The gauges in `getMetrics()` are always present.' },
     { key: 'NIGHTGATE_SAVE_INTERVAL_MS', kind: 'ms', default: 60000, min: 10000, worker: true, doc: 'Wallet-state save tick of the worker; default `60000`, floor 10 s.' },
-    { key: 'NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', kind: 'bool', default: false, worker: true, doc: '`true` saves the dust snapshot with foreign generation leaves collapsed (restore in seconds instead of minutes); falls back to the full snapshot when the collapsed one does not restore to the same roots, balance and UTXOs. The restore check runs in a helper thread of the wallet worker. Default `false`.' },
+    { key: 'NIGHTGATE_DUST_SNAPSHOT_COLLAPSE', kind: 'bool', default: false, worker: true, doc: '`true` saves the dust snapshot with foreign generation leaves collapsed (restore in seconds instead of minutes); falls back to the full snapshot when the collapsed one does not restore to the same roots, balance and UTXOs; the save at stop leaves the dust part out instead, so the last confirmed one stands. The restore check runs in a helper thread of the wallet worker. Default `false`.' },
     { key: 'NIGHTGATE_DUST_COLLAPSE_BUDGET_MS', kind: 'ms', default: 120000, min: 1000, worker: true, doc: 'How long the restore check of one collapsed dust snapshot may run in the helper thread, counted from its start; past it the save tick writes the full snapshot once and the helper is restarted, checks waiting behind it are not charged. Default `120000`.' },
     { key: 'NIGHTGATE_RESTORE_SAVE_ACK_TIMEOUT_MS', kind: 'ms', default: 30000, min: 1, worker: true, doc: 'How long a facade restore waits for the acknowledgement of its immediate re-save; default `30000`.' },
     { key: 'NIGHTGATE_DUST_COLD_START', kind: 'bool', default: false, worker: true, diagnostic: true, doc: '`true` starts the dust sub-wallet from the secret key instead of the persisted state.' },
@@ -126,7 +133,7 @@ export const CONFIG_TABLE: readonly ConfigSpec[] = [
     { key: 'NIGHTGATE_DEPLOY_RATE_LIMIT', kind: 'int', default: 5, min: 1, doc: 'Rate class `deploy`, `deployContract` calls per hour per session; default `5`.' },
     { key: 'NIGHTGATE_SPONSOR_RATE_LIMIT', kind: 'int', default: 120, min: 1, doc: 'Rate class `sponsor`, calls per hour per principal that the pool or a pinned sponsor pays for: `sponsorFinalized`, `sponsorUnbound`, `sponsorSwap`, `sponsorTransfer`, `mintFactoryToken`; default `120`.' },
     { key: 'NIGHTGATE_COMPUTE_RATE_LIMIT', kind: 'int', default: 120, min: 1, doc: 'Rate class `compute`, calls per hour per principal that compute or write without a transaction: `prepareDocumentProof`, `prepareMembershipSet`, `claimDisclosure`, `grantDisclosureToHolders`, `revokeHolderDisclosure`, `postSwapOffer`, `retireSwapOffer`, `reindexDisclosures` (per contract); default `120`.' },
-    { key: 'NIGHTGATE_READ_RATE_LIMIT', kind: 'int', default: 60, min: 1, doc: 'Rate class `read`, calls per minute per principal: `listSwapOffers`, `getSwapOffer`, `getBoardStatus`, `getReceiptKey`, `verifyDocument`, `verifyPredicateAttestation`, `getRuntimeInfo`, `getWalletBalance`, `getWalletSyncProgress`, `getSponsorPoolStatus`, `estimateSendTokenFee`, `getGrantUsage`, and the open probes `getHealth` and `getSyncStatus` per client address; default `60`.' },
+    { key: 'NIGHTGATE_READ_RATE_LIMIT', kind: 'int', default: 60, min: 1, doc: 'Rate class `read`, calls per minute per principal: `listSwapOffers`, `getSwapOffer`, `getBoardStatus`, `getReceiptKey`, `deriveTokenType`, `verifyDocument`, `verifyPredicateAttestation`, `getRuntimeInfo`, `getWalletBalance`, `getWalletSyncProgress`, `getSponsorPoolStatus`, `estimateSendTokenFee`, `getGrantUsage`, and the open probes `getHealth` and `getSyncStatus` per client address; default `60`.' },
     { key: 'NIGHTGATE_QUERY_RATE_LIMIT', kind: 'int', default: 600, min: 1, doc: 'Rate class `query`, reads per minute per principal: every entity read, the bound read functions, `getJobStatus` and the analytics functions. Each part of a `$batch` counts on its own; default `600`.' },
     { key: 'NIGHTGATE_QUERY_TIMEOUT_MS', kind: 'ms', default: 15000, min: 0, doc: 'PostgreSQL stops a statement of an entity read or a read function after this time, and the read answers 504 `QUERY_TIMEOUT`; default `15000`, `0` = no limit. SQLite has no such limit.' },
     { key: 'NIGHTGATE_QUERY_CONCURRENCY', kind: 'int', default: 4, min: 1, doc: 'Most entity reads and read functions one principal may run at the same time; one more answers 429. `getJobStatus` does not count. Default `4`.' },
@@ -183,11 +190,19 @@ export const CONFIG_TABLE: readonly ConfigSpec[] = [
     { key: 'NIGHTGATE_SPONSOR_COOLDOWN_MS', kind: 'ms', default: 120000, min: 0, doc: 'Bench time of a sponsor after a retryable failure; default `120000`.' },
     { key: 'NIGHTGATE_SPONSOR_DUST_RETRIES', kind: 'int', default: 4, min: 0, doc: 'Rebuild-retries of a sponsored transaction on a dust race, on the same sponsor, before the next sponsor takes over; default `4`.' },
     { key: 'NIGHTGATE_SPONSOR_DUST_BACKOFF_MS', kind: 'ms', default: 5000, min: 0, doc: 'Pause before such a rebuild; default `5000`.' },
-    { key: 'ENCRYPTION_KEY', kind: 'secret', doc: 'At-rest secret (32+ byte hex) for viewing keys, seed keys and encrypted job commands; key id `1` of the ring. Without any key a random per-process dev key is used (rows do not survive a restart); **required** in production. Env only, no CAP mapping.' },
-    { key: 'ENCRYPTION_KEYS', kind: 'secret', doc: 'Key ring `id=secret,id=secret` (ids `[A-Za-z0-9_-]{1,16}`); `ENCRYPTION_KEY` joins it as id `1`. Every secret is HKDF-stretched; new ciphertexts are `v3:<keyId>:...` envelopes (per-row data key wrapped by the ring key; key id, column and row bound as AAD). Older `v2` and legacy `iv:tag:data` values stay readable, the legacy ones under id `1`. Env only, no CAP mapping.' },
+    { key: 'ENCRYPTION_KEY', kind: 'secret', doc: 'At-rest secret (at least 32 characters) for viewing keys, seed keys and encrypted job commands; key id `1` of the ring. Without any key a random per-process dev key is used (rows do not survive a restart); **required** in production. Env only, no CAP mapping.' },
+    { key: 'ENCRYPTION_KEYS', kind: 'secret', doc: 'Key ring `id=secret,id=secret` (ids `[A-Za-z0-9_-]{1,16}`); `ENCRYPTION_KEY` joins it as id `1`. Every secret is HKDF-stretched; new ciphertexts are `v3:<keyId>:...` envelopes (per-row data key wrapped by the ring key; key id, column and row bound as AAD). Env only, no CAP mapping.' },
     { key: 'NIGHTGATE_RECEIPT_SIGNING_KEY', kind: 'secret', doc: 'Ed25519 seed (64 hex) the instance signs job receipts with (`getJobStatus.receipt`, public key under `getReceiptKey`). Unset: derived from the active encryption key, so it changes with a key rotation. Env only, no CAP mapping.' },
     { key: 'ENCRYPTION_KEY_ACTIVE', kind: 'string', doc: 'Id of the ring key new ciphertexts are written under (required with more than one key). Startup refuses a database whose ciphertexts name a key id outside the ring; `scripts/rewrap-encryption-keys.mjs` moves rows to the active key (see docs/operations.md, key rotation). Env only, no CAP mapping.' }
-];
+] as const satisfies readonly ConfigSpec[];
+
+export const CONFIG_TABLE: readonly ConfigSpec[] = TABLE;
+
+type EnumValues = { [S in Extract<(typeof TABLE)[number], { kind: 'enum' }> as S['key']]: S['values'][number] };
+/** A setting with a fixed list of values. */
+export type EnumConfigKey = keyof EnumValues;
+/** The values of an `enum` setting as the table spells them. */
+export type EnumConfigValue<K extends EnumConfigKey> = EnumValues[K];
 
 const BY_KEY: ReadonlyMap<string, ConfigSpec> = new Map(CONFIG_TABLE.map(s => [s.key, s]));
 
@@ -195,6 +210,18 @@ export function configSpec(key: string): ConfigSpec {
     const spec = BY_KEY.get(key);
     if (!spec) throw new Error(`config: '${key}' is not declared in CONFIG_TABLE`);
     return spec;
+}
+
+/** `raw` as the table spells it when it is one of the values of `key`, ignoring case. */
+export function enumConfigValue<K extends EnumConfigKey>(key: K, raw: string): EnumConfigValue<K> | undefined {
+    const word = raw.trim().toLowerCase();
+    const values: readonly string[] = configSpec(key).values ?? [];
+    const hit = values.find(v => v.toLowerCase() === word);
+    return hit !== undefined && isEnumConfigValue(key, hit) ? hit : undefined;
+}
+
+function isEnumConfigValue<K extends EnumConfigKey>(key: K, value: string): value is EnumConfigValue<K> {
+    return (configSpec(key).values ?? []).includes(value);
 }
 
 /** Secrets and the key ring settings are only read from the environment, never from the CAP config. */
@@ -206,6 +233,8 @@ export interface ParsedConfigValue {
     value: ConfigValue;
     /** Set when the value was rejected or capped. */
     warning?: string;
+    /** Why the value was rejected. The next source applies then. */
+    rejected?: string;
 }
 
 const TRUE_WORDS = new Set(['true', '1', 'yes', 'on']);
@@ -218,6 +247,7 @@ export function parseConfigValue(spec: ConfigSpec, raw: unknown): ParsedConfigVa
     const text = typeof raw === 'string' ? raw.trim() : raw;
     const fallback = (why: string): ParsedConfigValue => ({
         value: spec.default,
+        rejected: why,
         warning: `${spec.key}: ${why}; using ${spec.default === undefined ? 'no value' : `the default ${JSON.stringify(spec.default)}`}`
     });
     switch (spec.kind) {
@@ -227,8 +257,9 @@ export function parseConfigValue(spec: ConfigSpec, raw: unknown): ParsedConfigVa
             if (!Number.isInteger(n)) return fallback(`'${String(raw)}' is not an integer`);
             const v = n;
             if (spec.min !== undefined && v < spec.min) return fallback(`${v} is below the minimum ${spec.min}`);
-            if (spec.max !== undefined && v > spec.max) {
-                return { value: spec.max, warning: `${spec.key}: ${v} is above the maximum ${spec.max}; clamped to ${spec.max}` };
+            const max = spec.max ?? (spec.kind === 'ms' ? MAX_TIMER_MS : undefined);
+            if (max !== undefined && v > max) {
+                return { value: max, warning: `${spec.key}: ${v} is above the maximum ${max}; clamped to ${max}` };
             }
             return { value: v };
         }
@@ -279,12 +310,12 @@ export function resolveOne(
     overrides?: Record<string, unknown> | null
 ): ParsedConfigValue {
     const given = (v: unknown): boolean => v !== undefined && v !== null && String(v).trim() !== '';
-    if (given(env[spec.key])) return parseConfigValue(spec, env[spec.key]);
-    if (overrides && !isEnvOnlyKey(spec.key)) {
-        const fromCap = capConfigValue(overrides, capConfigKey(spec));
-        if (given(fromCap)) return parseConfigValue(spec, fromCap);
-    }
-    return { value: spec.default };
+    const capRaw = overrides && !isEnvOnlyKey(spec.key) ? capConfigValue(overrides, capConfigKey(spec)) : undefined;
+    const fromCap = given(capRaw) ? parseConfigValue(spec, capRaw) : undefined;
+    if (!given(env[spec.key])) return fromCap ?? { value: spec.default };
+    const fromEnv = parseConfigValue(spec, env[spec.key]);
+    if (!fromEnv.rejected || !fromCap || fromCap.rejected) return fromEnv;
+    return { value: fromCap.value, warning: `${spec.key}: ${fromEnv.rejected}; using cds.requires.nightgate.${capConfigKey(spec)}` };
 }
 
 /** The settings table in docs/reference.md is generated from these rows. */

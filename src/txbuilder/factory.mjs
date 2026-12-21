@@ -1,6 +1,5 @@
 // Helpers to mint tokens with the token factory contract from your own process.
 // Adds the issuer secret derived from a seed to the helpers of @odatano/contract-kit.
-// SPDX-License-Identifier: Apache-2.0
 import { createRequire } from 'node:module';
 import { deriveTokenFactoryIssuerSecret } from '@odatano/contract-kit';
 export { deriveTokenFactoryIssuerSecret, tokenName, nameOf, issuerKeyOf, domainOf, tokenTypeOf, prepareMint, prepareBurn, tokenFactoryWitnesses, TOKEN_FACTORY_CIRCUITS } from '@odatano/contract-kit';

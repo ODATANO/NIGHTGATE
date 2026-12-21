@@ -1,9 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
 import type { Request } from '@sap/cds';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-/** Longest hold of a long-polling call, in ms. */
-export const LONG_POLL_MAX_MS = 25_000;
 const STEP_MS = 500;
 
 /** The waiting calls of one kind. Past `max`, a new call answers at once. */

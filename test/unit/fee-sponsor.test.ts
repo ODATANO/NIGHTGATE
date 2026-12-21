@@ -1,15 +1,5 @@
-/**
- * Tests for srv/submission/fee-sponsor.ts, the guard and resolution layer of
- * per-transaction fee sponsoring.
- *
- * Verifies:
- *   - platform-sponsor list parsing (env wins over config, comma separated)
- *   - same-user scoping: a non-platform sponsor lookup is scoped to the
- *     requesting user (foreign session ids read back as not-found)
- *   - platform sponsors skip the user scope (cross-user sponsoring)
- *   - signing-capability and expiry guards with distinct statuses
- *   - facade ensure passes the sponsor's seed and passphrase through
- */
+/** srv/submission/fee-sponsor.ts: the lookup of a sponsor session, scoped to the caller unless the sponsor is a platform one, its
+ *  expiry and signing checks, the facade it gets, and the warm-up of the pool at start and after a worker exits. */
 
 import crypto from 'crypto';
 
@@ -39,6 +29,7 @@ import {
     FeeSponsorError
 } from '../../srv/submission/fee-sponsor';
 import { __resetSponsorAccountsForTests } from '../../srv/submission/sponsor-sync-gate';
+import { assignDedicatedWorker } from '../../srv/midnight/wallet-worker-client';
 import { readPrewarmState } from '../../srv/utils/runtime-state';
 import { deriveAccountId, deriveStoragePassword } from '../../srv/submission/wallet-material-factory';
 import { encrypt } from '../../srv/utils/crypto';
@@ -76,7 +67,6 @@ function whereOf(db: ReturnType<typeof makeDb>): string {
 }
 
 afterEach(() => {
-    delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
     getOrBuildWalletFacadeMock.mockClear();
 });
 
@@ -118,7 +108,7 @@ describe('resolveFeeSponsor', () => {
     });
 
     it('allows a platform-listed sponsor across users (no user scope in the lookup)', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-session-1');
         const db = makeDb(sponsorRow({ userId: 'platform-operator' }));
         const sponsor = await resolveFeeSponsor({
             db,
@@ -141,7 +131,7 @@ describe('resolveFeeSponsor', () => {
     });
 
     it('a CONFIGURED platform sponsor does not expire (infrastructure, not a caller session)', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-session-1');
         const db = makeDb(sponsorRow({ userId: 'platform-operator', expiresAt: new Date(Date.now() - 60_000).toISOString() }));
         const sponsor = await resolveFeeSponsor({ db, sponsorSessionId: 'sponsor-session-1', requestingUserId: 'anyone', encryptionKey: TEST_KEY });
         expect(sponsor.accountId).toBe(deriveAccountId(VIEWING_KEY));
@@ -209,9 +199,23 @@ describe('ensureFeeSponsorFacade', () => {
     });
 });
 
+describe('ensureFeeSponsorFacade worker choice', () => {
+
+    it('gives a worker of its own to a pool sponsor only', async () => {
+        const cfg = { networkId: 'preview' as const, indexerHttpUrl: 'http://i', indexerWsUrl: 'ws://i', proofServerUrl: 'http://p', relayUrl: 'ws://r' };
+        const sponsor = (sponsorSessionId: string) => ({ sponsorSessionId, accountId: `acct-${sponsorSessionId}`, seedHex: SEED_HEX, syncStatePassphrase: 'p', accountIndex: 0 });
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'pool-1');
+        vi.mocked(assignDedicatedWorker).mockClear();
+        await ensureFeeSponsorFacade(sponsor('pinned-1'), cfg);
+        expect(assignDedicatedWorker).not.toHaveBeenCalled();
+        await ensureFeeSponsorFacade(sponsor('pool-1'), cfg);
+        expect(assignDedicatedWorker).toHaveBeenCalledWith('acct-pool-1');
+    });
+});
+
 describe('prewarmFeeSponsorPool (boot)', () => {
     it('warms every configured pool sponsor one after another and skips (logs) the ones that fail', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1,sponsor-session-2';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-session-1,sponsor-session-2');
         const order: string[] = [];
         const db = {
             run: vi.fn(async (q: any): Promise<any> => {
@@ -241,7 +245,7 @@ describe('prewarmFeeSponsorPool (boot)', () => {
     });
 
     it('a sponsor still behind at the sync budget is logged and the loop moves on; budget 0 skips the wait', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-session-1');
         const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         getOrBuildWalletFacadeMock.mockImplementation(async () => ({}));
         walletWaitForSyncedStateMock.mockImplementation(async () => { throw new Error('wallet sync stalled: no progress for 12 min'); });
@@ -256,7 +260,7 @@ describe('prewarmFeeSponsorPool (boot)', () => {
     });
 
     it('publishes its progress for readiness: running while sponsors warm, finished with the counts afterwards', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-session-1');
         const db = { run: vi.fn(async (): Promise<any> => sponsorRow({ sessionId: 'sponsor-session-1' })) };
         const seen: boolean[] = [];
         getOrBuildWalletFacadeMock.mockImplementation(async () => { seen.push(readPrewarmState().running); return {}; });
@@ -291,7 +295,7 @@ describe('rewarmSponsorsAfterWorkerExit', () => {
     beforeEach(() => {
         vi.useFakeTimers();
         __resetSponsorAccountsForTests();
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sponsor-session-1';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sponsor-session-1');
         getOrBuildWalletFacadeMock.mockImplementation(async () => ({}));
         walletWaitForSyncedStateMock.mockImplementation(async () => ({ synced: true }));
     });

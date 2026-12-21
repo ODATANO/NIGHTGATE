@@ -36,7 +36,7 @@ describe('crawler lifecycle wrapper', () => {
     it('disconnects provider when crawler startup fails', async () => {
         mockStart.mockRejectedValueOnce(new Error('startup failed'));
 
-        await expect(startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' } as any)).rejects.toThrow('startup failed');
+        await expect(startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' })).rejects.toThrow('startup failed');
 
         expect(mockDisconnect).toHaveBeenCalledTimes(1);
     });
@@ -45,7 +45,7 @@ describe('crawler lifecycle wrapper', () => {
         mockStart.mockResolvedValueOnce(undefined);
         mockStop.mockResolvedValueOnce(undefined);
 
-        await expect(startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' } as any)).resolves.toBeUndefined();
+        await expect(startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' })).resolves.toBeUndefined();
         await expect(stopCrawler()).resolves.toBeUndefined();
 
         expect(mockStop).toHaveBeenCalledTimes(1);
@@ -54,12 +54,12 @@ describe('crawler lifecycle wrapper', () => {
 
     it('watches the node head from a successful start until the stop', async () => {
         mockStart.mockRejectedValueOnce(new Error('startup failed'));
-        await expect(startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' } as any)).rejects.toThrow('startup failed');
+        await expect(startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' })).rejects.toThrow('startup failed');
         expect(readNodeHead()).toBeNull();
 
         mockStart.mockResolvedValueOnce(undefined);
         mockStop.mockResolvedValueOnce(undefined);
-        await startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' } as any);
+        await startCrawler({ enabled: true, nodeUrl: 'ws://localhost:9944' });
         expect(readNodeHead()).toMatchObject({ askedAt: null, height: null });
 
         await stopCrawler();

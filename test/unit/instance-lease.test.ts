@@ -1,29 +1,27 @@
-/**
- * The background-work lease against a real CAP database: two holders stand for
- * two processes on one database.
- */
-import { test, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+/** The lease for background work on a real CAP database. Two holders stand for two processes on one database. */
+import { describe, test, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import cds from '@sap/cds';
+import { InstanceLeases } from '#cds-models/midnight';
+import type { DbRunner } from '../../srv/utils/db-types';
 import { runtimeUnavailableReason } from '../../srv/utils/runtime-gate';
 import { reportBroadcastOn } from '../../srv/submission/job-execution-context';
 import {
     setActiveLease, assertLeaseHeld, isBackgroundFenced, fenceBackgroundWork, __resetInstanceLeaseForTests,
     tryAcquireInstanceLease, acquireInstanceLease, renewInstanceLease, releaseInstanceLease,
-    startInstanceLeaseHeartbeat, InstanceLeaseHeldError
+    startInstanceLeaseHeartbeat, InstanceLeaseHeldError, newLeaseHolder
 } from '../../srv/utils/instance-lease';
 
 cds.test(__dirname + '/../..');
 
-const T = 'midnight.InstanceLeases';
 const ROLE = 'background';
 const TTL = 60_000;
-let db: any;
+let db: cds.DatabaseService;
 
-beforeAll(async () => { db = await cds.connect.to('db'); });
-beforeEach(async () => { await db.run(cds.ql.DELETE.from(T)); __resetInstanceLeaseForTests(); });
+beforeAll(async () => { await cds.connect.to('db'); db = cds.db; });
+beforeEach(async () => { await db.run(cds.ql.DELETE.from(InstanceLeases)); __resetInstanceLeaseForTests(); });
 afterEach(() => __resetInstanceLeaseForTests());
 
-const holderOf = async () => (await db.run(cds.ql.SELECT.one.from(T).where({ role: ROLE })))?.instanceId;
+const holderOf = async () => (await db.run(cds.ql.SELECT.one.from(InstanceLeases).where({ role: ROLE })))?.instanceId;
 
 test('the first process takes the free lease, a second one sees the live holder', async () => {
     expect(await tryAcquireInstanceLease(db, ROLE, 'host-a/1', TTL)).toEqual({ acquired: true });
@@ -32,9 +30,23 @@ test('the first process takes the free lease, a second one sees the live holder'
     expect(await holderOf()).toBe('host-a/1');
 });
 
-test('the holder re-acquires its own lease (restart with the same id)', async () => {
+test('the holder keeps its own lease when it asks again', async () => {
     await tryAcquireInstanceLease(db, ROLE, 'host-a/1', TTL);
     expect(await tryAcquireInstanceLease(db, ROLE, 'host-a/1', TTL)).toEqual({ acquired: true });
+});
+
+test('two starts under one instance id are two holders: the second sees the first and cannot renew its lease', async () => {
+    const first = newLeaseHolder('host-a');
+    const second = newLeaseHolder('host-a');
+    expect(first).toMatch(new RegExp(`^host-a/${process.pid}/[0-9a-f]{16}$`));
+    expect(second).not.toBe(first);
+    expect(await tryAcquireInstanceLease(db, ROLE, first, TTL)).toEqual({ acquired: true });
+    expect(await tryAcquireInstanceLease(db, ROLE, second, TTL)).toMatchObject({ acquired: false, holder: first });
+    expect(await renewInstanceLease(db, ROLE, second)).toBe(false);
+});
+
+test('a holder name fits the column, whatever the length of the instance id', () => {
+    expect(newLeaseHolder('x'.repeat(400)).length).toBeLessThanOrEqual(200);
 });
 
 test('an expired lease is taken over, and the old holder learns it on its next renewal', async () => {
@@ -67,37 +79,46 @@ test('releasing never removes another holder\'s lease', async () => {
     expect(await holderOf()).toBe('host-a/1');
 });
 
-test('acquire waits for a killed holder\'s lease to expire, then takes it', async () => {
-    // Heartbeat 200 of 300 ms ago: expires within the wait.
-    const shortTtl = 300;
-    await tryAcquireInstanceLease(db, ROLE, 'killed/9', shortTtl, Date.now() - 200);
-    const waits: number[] = [];
-    await acquireInstanceLease(db, ROLE, 'host-b/2', shortTtl, { pollMs: 50, onWait: (_h, ms) => waits.push(ms) });
-    expect(await holderOf()).toBe('host-b/2');
-    expect(waits.length).toBeGreaterThan(0);
-});
+// The clock and the heartbeat timer are fake. A waiting acquire moves the clock on by one step each time it waits.
+describe('waiting for a lease', () => {
+    const TTL_MS = 300;
+    const STEP_MS = 100;
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] }); });
+    afterEach(() => { vi.useRealTimers(); });
 
-test('acquire refuses when the holder keeps renewing', async () => {
-    const shortTtl = 300;
-    await tryAcquireInstanceLease(db, ROLE, 'host-a/1', shortTtl);
-    const stop = startInstanceLeaseHeartbeat(db, ROLE, 'host-a/1', 50, () => undefined, () => undefined);
-    try {
-        await expect(acquireInstanceLease(db, ROLE, 'host-b/2', shortTtl, { pollMs: 50 }))
-            .rejects.toBeInstanceOf(InstanceLeaseHeldError);
-    } finally {
+    test('acquire waits for a killed holder\'s lease to expire, then takes it', async () => {
+        await tryAcquireInstanceLease(db, ROLE, 'killed/9', TTL_MS, Date.now() - 200);
+        const waits: number[] = [];
+        await acquireInstanceLease(db, ROLE, 'host-b/2', TTL_MS, { pollMs: 5, onWait: (_h, ms) => { waits.push(ms); vi.advanceTimersByTime(STEP_MS); } });
+        expect(await holderOf()).toBe('host-b/2');
+        expect(waits).toEqual([300, 200]);
+    });
+
+    test('acquire refuses when the holder keeps renewing', async () => {
+        // The holder's last heartbeat is older than the wait, so without renewals the lease would expire within it.
+        await tryAcquireInstanceLease(db, ROLE, 'host-a/1', TTL_MS, Date.now() - 50);
+        const stop = startInstanceLeaseHeartbeat(db, ROLE, 'host-a/1', 50, () => undefined, () => undefined);
+        try {
+            await expect(acquireInstanceLease(db, ROLE, 'host-b/2', TTL_MS, { pollMs: 5, onWait: () => vi.advanceTimersByTime(STEP_MS) }))
+                .rejects.toBeInstanceOf(InstanceLeaseHeldError);
+        } finally {
+            stop();
+        }
+        expect(await holderOf()).toBe('host-a/1');
+    });
+
+    test('the heartbeat reports a takeover once and stops', async () => {
+        await tryAcquireInstanceLease(db, ROLE, 'host-a/1', TTL);
+        let lost = 0;
+        const stop = startInstanceLeaseHeartbeat(db, ROLE, 'host-a/1', 30, () => { lost++; }, () => undefined);
+        await db.run(cds.ql.UPDATE.entity(InstanceLeases).set({ instanceId: 'host-b/2' }).where({ role: ROLE }));
+        await vi.advanceTimersByTimeAsync(30);
+        await vi.waitFor(() => expect(lost).toBe(1));
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(300);
+        expect(lost).toBe(1);
         stop();
-    }
-    expect(await holderOf()).toBe('host-a/1');
-});
-
-test('the heartbeat reports a takeover once and stops', async () => {
-    await tryAcquireInstanceLease(db, ROLE, 'host-a/1', TTL);
-    let lost = 0;
-    const stop = startInstanceLeaseHeartbeat(db, ROLE, 'host-a/1', 30, () => { lost++; }, () => undefined);
-    await db.run(cds.ql.UPDATE.entity(T).set({ instanceId: 'host-b/2' }).where({ role: ROLE }));
-    await new Promise(r => setTimeout(r, 200));
-    stop();
-    expect(lost).toBe(1);
+    });
 });
 
 describe('insert failures', () => {
@@ -105,12 +126,12 @@ describe('insert failures', () => {
     const stub = (insertError: () => Error) => {
         const calls = { insert: 0 };
         const db = {
-            run: async (q: any): Promise<any> => {
-                if (q?.INSERT) { calls.insert++; throw insertError(); }
-                if (q?.SELECT) return undefined;
+            run: async (q: { INSERT?: unknown; SELECT?: unknown }) => {
+                if (q.INSERT) { calls.insert++; throw insertError(); }
+                if (q.SELECT) return undefined;
                 return 0;
             }
-        };
+        } as unknown as DbRunner;
         return { db, calls };
     };
 

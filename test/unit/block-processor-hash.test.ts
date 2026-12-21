@@ -1,20 +1,11 @@
-/**
- * Tests for BlockProcessor block parsing:
- * - blake2b-256 extrinsic hashing
- * - On-chain timestamp from Timestamp pallet
- * - protocolVersion from RuntimeVersion
- */
+/** BlockProcessor parsing: extrinsic hashes and types, outcomes, timestamps, runtime metadata and versions, public helpers. */
 
 const selectColumnsWhereSpy = vi.hoisted(() => (vi.fn()));
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
-        log: (() => {
-            const _c: Record<string, any> = {};
-            return (name: string) => (_c[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })(),
+        log: mockedCdsLog(),
         env: {
             requires: {
                 nightgate: {
@@ -60,14 +51,9 @@ vi.mock('@sap/cds', () => {
 });
 
 import cds from '@sap/cds';
-import { blake2b } from '@noble/hashes/blake2b';
-import { bytesToHex } from '@noble/hashes/utils';
 import { BlockProcessor } from '../../srv/crawler/BlockProcessor';
 import { isTransientError } from '../../srv/utils/retry';
-
-function buildUnsignedExtrinsic(palletIndex: number, callIndex: number): string {
-    return '0x' + Buffer.from([0x0c, 0x04, palletIndex, callIndex]).toString('hex');
-}
+import { compact, timestampHex, unsignedExtrinsic } from '../fixtures/node-encoding';
 
 // ============================================================================
 // blake2b-256 Extrinsic Hashing
@@ -88,10 +74,8 @@ describe('hashExtrinsic: blake2b-256', () => {
         expect(withPrefix).toBe(withoutPrefix);
     });
 
-    it('produces correct blake2b-256 for known input', () => {
-        // blake2b-256 of empty bytes = known constant
-        const emptyHash = (processor as any).hashExtrinsic('0x');
-        expect(emptyHash).toBe(bytesToHex(blake2b(Buffer.alloc(0), { dkLen: 32 })));
+    it('produces the published blake2b-256 of empty input', () => {
+        expect((processor as any).hashExtrinsic('0x')).toBe('0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8');
     });
 });
 
@@ -107,13 +91,13 @@ describe('classifyExtrinsic and mapPalletCall', () => {
     });
 
     it('maps Contracts calls to specific tx types', () => {
-        expect((processor as any).classifyExtrinsic(buildUnsignedExtrinsic(10, 0)).txType).toBe('contract_call');
-        expect((processor as any).classifyExtrinsic(buildUnsignedExtrinsic(10, 1)).txType).toBe('contract_deploy');
-        expect((processor as any).classifyExtrinsic(buildUnsignedExtrinsic(10, 2)).txType).toBe('contract_update');
+        expect((processor as any).classifyExtrinsic(unsignedExtrinsic(10, 0)).txType).toBe('contract_call');
+        expect((processor as any).classifyExtrinsic(unsignedExtrinsic(10, 1)).txType).toBe('contract_deploy');
+        expect((processor as any).classifyExtrinsic(unsignedExtrinsic(10, 2)).txType).toBe('contract_update');
     });
 
     it('uses pallet overrides from config for classification', () => {
-        expect((processor as any).classifyExtrinsic(buildUnsignedExtrinsic(15, 0))).toMatchObject({
+        expect((processor as any).classifyExtrinsic(unsignedExtrinsic(15, 0))).toMatchObject({
             txType: 'shielded_transfer',
             isShielded: true,
             isSystem: false
@@ -136,7 +120,7 @@ describe('classifyExtrinsic and mapPalletCall', () => {
 });
 
 // ============================================================================
-// On-chain Timestamp Parsing
+// Extrinsic outcomes from System.Events
 // ============================================================================
 
 describe('System.Events outcome decoding', () => {
@@ -174,6 +158,10 @@ describe('System.Events outcome decoding', () => {
     });
 });
 
+// ============================================================================
+// Block timestamp
+// ============================================================================
+
 describe('block timestamp: SCALE u64 LE parsing', () => {
     const provider = {
         getStorage: vi.fn()
@@ -200,11 +188,7 @@ describe('block timestamp: SCALE u64 LE parsing', () => {
 
     it('handles typical Substrate timestamp (ms precision)', async () => {
         // 1577836800000 ms = 1577836800 s (2020-01-01 00:00:00 UTC)
-        const ms = BigInt(1577836800000);
-        const buf = Buffer.alloc(8);
-        buf.writeBigUInt64LE(ms);
-        const hex = '0x' + buf.toString('hex');
-        provider.getStorage.mockResolvedValueOnce(hex);
+        provider.getStorage.mockResolvedValueOnce(timestampHex(1_577_836_800_000n));
         await expect((processor as any).getBlockTimestampHex('0xblock').then((hex: string | null) => (processor as any).parseTimestampHex(hex))).resolves.toBe(1577836800);
     });
 
@@ -221,21 +205,20 @@ describe('block timestamp: SCALE u64 LE parsing', () => {
     });
 
     it('resolveTimestamp takes the Timestamp.set inherent when the storage is gone, and refuses without either', () => {
-        // extrinsic 0 = Timestamp.set(Compact<u64> ms): unsigned v4 extrinsic
-        // [compact len][0x04][pallet 1][call 0][compact ms]
-        const ms = 1_700_000_000_000n;
-        // compact encoding of a u64 > 2^30: big-integer mode, 6 bytes needed
-        const bytes: number[] = [];
-        let v = ms; const payload: number[] = [];
-        while (v > 0n) { payload.push(Number(v & 0xffn)); v >>= 8n; }
-        bytes.push(((payload.length - 4) << 2) | 0b11, ...payload);
-        const body = [0x04, 0x01, 0x00, ...bytes];
-        const len = body.length; // < 64: single-byte compact
-        const hex = '0x' + Buffer.from([len << 2, ...body]).toString('hex');
+        // Extrinsic 0 is Timestamp.set (pallet 1, call 0) with the milliseconds as a compact number.
+        const hex = unsignedExtrinsic(1, 0, [...compact(1_700_000_000_000n)]);
         expect((processor as any).resolveTimestamp(null, [hex], 'height 9')).toBe(1_700_000_000);
         expect(() => (processor as any).resolveTimestamp(null, ['0x' + 'aa'.repeat(20)], 'height 9')).toThrow(/No timestamp for height 9/);
         expect(() => (processor as any).resolveTimestamp(null, [], 'height 9')).toThrow(/No timestamp/);
     });
+});
+
+// ============================================================================
+// Runtime metadata and spec version
+// ============================================================================
+
+describe('pallet map and spec version of a runtime', () => {
+    const processor = new BlockProcessor({} as any);
 
     it('resolves the pallet map from runtime metadata by NAME (renumbered pallets cannot become unknown silently)', () => {
         const warnSpy = vi.spyOn(cds.log('nightgate:crawler'), 'warn').mockImplementation(() => {});
@@ -259,13 +242,13 @@ describe('block timestamp: SCALE u64 LE parsing', () => {
         }
     });
 
-    it('specVersionFromBatch: 0 is a version, null / empty / false are not (they would alias runtime 0)', () => {
-        expect((processor as any).specVersionFromBatch({ specVersion: 0 }, 'h')).toBe(0);
-        expect((processor as any).specVersionFromBatch({ specVersion: '12' }, 'h')).toBe(12);
+    it('validSpecVersion: 0 is a version, null / empty / false are not (they would alias runtime 0)', () => {
+        expect((processor as any).validSpecVersion({ specVersion: 0 }, 'h')).toBe(0);
+        expect((processor as any).validSpecVersion({ specVersion: '12' }, 'h')).toBe(12);
         for (const bad of [null, '', false, undefined, -1, 1.5, 'abc']) {
-            expect(() => (processor as any).specVersionFromBatch({ specVersion: bad }, 'height 9'), String(bad)).toThrow(/No runtime version/);
+            expect(() => (processor as any).validSpecVersion({ specVersion: bad }, 'height 9'), String(bad)).toThrow(/No runtime version/);
         }
-        expect(() => (processor as any).specVersionFromBatch(null, 'height 9')).toThrow(/No runtime version/);
+        expect(() => (processor as any).validSpecVersion(null, 'height 9')).toThrow(/No runtime version/);
     });
 
     it('refuses a metadata without a readable pallet list instead of guessing the default indices', () => {
@@ -285,30 +268,17 @@ describe('getProtocolVersion: RuntimeVersion per-block query', () => {
         vi.clearAllMocks();
     });
 
-    it('queries the runtime version per block hash (no skip-cache)', async () => {
+    it('asks the node at each block hash, so a block after an upgrade reports the new version', async () => {
         const provider = {
             getRuntimeVersion: vi.fn()
+                .mockResolvedValueOnce({ specVersion: 5 })
+                .mockResolvedValueOnce({ specVersion: 6 })
         } as any;
         const processor = new BlockProcessor(provider);
-
-        provider.getRuntimeVersion.mockResolvedValue({ specVersion: 42 });
-
-        await expect((processor as any).getProtocolVersion('0xabc')).resolves.toBe(42);
-        await expect((processor as any).getProtocolVersion('0xdef')).resolves.toBe(42);
-        expect(provider.getRuntimeVersion).toHaveBeenCalledTimes(2);
-    });
-
-    it('reflects runtime upgrades on later blocks instead of serving a stale cache', async () => {
-        const provider = {
-            getRuntimeVersion: vi.fn()
-        } as any;
-        const processor = new BlockProcessor(provider);
-        provider.getRuntimeVersion
-            .mockResolvedValueOnce({ specVersion: 5 })
-            .mockResolvedValueOnce({ specVersion: 6 });
 
         await expect((processor as any).getProtocolVersion('0xpre-upgrade')).resolves.toBe(5);
         await expect((processor as any).getProtocolVersion('0xpost-upgrade')).resolves.toBe(6);
+        expect(provider.getRuntimeVersion.mock.calls).toEqual([['0xpre-upgrade'], ['0xpost-upgrade']]);
     });
 
     it('never falls back to a previously fetched version: a failed or empty answer refuses the block (transient)', async () => {
@@ -338,7 +308,6 @@ describe('BlockProcessor public helpers', () => {
             blockHeight: 7,
             blockHash: '0xblockhash',
             transactionCount: 0,
-            contractActionCount: 0,
             processingTimeMs: 1
         });
 
@@ -357,7 +326,6 @@ describe('BlockProcessor public helpers', () => {
             blockHeight: 7,
             blockHash: '0xblockhash',
             transactionCount: 0,
-            contractActionCount: 0,
             processingTimeMs: 1
         });
 

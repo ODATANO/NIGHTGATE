@@ -1,10 +1,9 @@
 // Public counts for the offer board and the sponsor pool, without ids or amounts.
 // Sponsor readiness comes from reports the worker already sends, so no worker call is needed.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 import { SwapOffers, BackgroundJobs } from '#cds-models/midnight';
 import { countOf, type DbRunner } from '../utils/db-types';
-import { getConfiguredFeeSponsorSessions } from './fee-sponsor';
+import { getConfiguredFeeSponsorSessions } from '../utils/session-expiry';
 import { getNightgateConfig } from '../utils/nightgate-config';
 import { loadSigningSessionAccountId } from '../sessions/wallet-session-lifecycle';
 import { walletGetSyncProgress } from '../midnight/wallet-worker-client';

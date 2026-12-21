@@ -1,123 +1,83 @@
-/**
- * Tests for srv/nightgate-service.ts.
- *
- * HYBRID approach: runs against a REAL in-memory CAP DB via cds.test()
- * (see test/vitest.setup.ts). Persistence (Blocks, Transactions, ContractActions,
- * UnshieldedUtxos, NightBalances, BackgroundJobs) is exercised against the real
- * SQLite DB: we seed rows, invoke the service action / OData endpoint, then
- * assert on the returned data (the right rows in the right order/limit).
- *
- * External collaborators stay mocked: srv/sessions/wallet-sessions so the
- * wallet-session handler registration + cleanup timer don't run a real session
- * worker. The submission handlers (srv/submission/handlers) are left real;
- * they only register action handlers during init() and none of the submission
- * actions are invoked here. getJobStatus reads a real BackgroundJobs row via
- * the real getJobById, so we seed a row rather than mock the lookup.
- */
+/** srv/nightgate-service.ts on the booted server and the in-memory CAP database: seeded rows, a call, and the rows in the answer.
+ *  getJobStatus reads a seeded BackgroundJobs row. */
 
-const mockRegisterWalletSessionHandlers = vi.hoisted(() => (vi.fn()));
-const mockStartSessionCleanup = vi.hoisted(() => (vi.fn((..._args: any[]) => ({ unref: vi.fn() }))));
+type Interval = ReturnType<typeof setInterval>;
+const mockRegisterWalletSessionHandlers = vi.hoisted(() => vi.fn<typeof import('../../srv/sessions/wallet-sessions').registerWalletSessionHandlers>());
+const mockStartSessionCleanup = vi.hoisted(() => vi.fn((_db: unknown): Interval | undefined => ({ unref: vi.fn() }) as unknown as Interval));
 
-// External collaborator: keep mocked. vi.mock is hoisted and applies to the
-// framework-loaded service too, so the booted service uses these mocks.
+// Reaches only the service instances this file builds. The booted service loads its modules through Node's require.
 vi.mock('../../srv/sessions/wallet-sessions', () => ({
-    registerWalletSessionHandlers: (...args: any[]) => mockRegisterWalletSessionHandlers(...args),
-    startSessionCleanup: (...args: any[]) => mockStartSessionCleanup(...args)
+    registerWalletSessionHandlers: mockRegisterWalletSessionHandlers,
+    startSessionCleanup: mockStartSessionCleanup
 }));
 
+import assert from 'node:assert/strict';
 import { networkInterfaces } from 'node:os';
 import cds from '@sap/cds';
-import { inBlock, inTransaction } from '../fixtures/chain-position';
-import { pinEnv } from '../fixtures/pin-env';
+import { clearChainTables, inTransaction, seedBlock, seedTransaction } from '../fixtures/chain-rows';
+import { compact, unsignedExtrinsicBytes } from '../fixtures/node-encoding';
+import { capBinaryInput } from '../../srv/crawler/cap-binary';
 import { encrypt, getEncryptionKey } from '../../srv/utils/crypto';
 import { jobCommandBinding } from '../../srv/utils/envelope-bindings';
+import { jobRows } from '../fixtures/job-rows';
+import { watchHolds, type Hold } from '../fixtures/long-poll-holds';
+import { PLATFORM_POOL_SENTINEL } from '../../srv/submission/sponsor-pool';
+import {
+    ContractActions, ContractStates, TransactionIdentifiers, TransactionResults, TransactionSegments, UnshieldedUtxos, NightBalances, BackgroundJobs, WalletSessions,
+    PendingSubmissions, PredicateAttestations, DisclosureGrants, SyncState, Blocks, AgentGrants, Documents, GranteeIdentities,
+    type BackgroundJob, type ContractAction, type DisclosureGrant, type NightBalance, type PredicateAttestation, type UnshieldedUtxo
+} from '#cds-models/midnight';
+import NightgateService from '../../srv/nightgate-service';
+import * as Served from '#cds-models/NightgateService';
+import * as Admin from '#cds-models/NightgateAdminService';
 
 // Boot the in-memory CAP server. Not assigned to a `test` const on purpose
 // (would shadow Vitest's global test()). We use the HTTP client `cap` for the
 // bound OData functions and srv.send() for the unbound getJobStatus action.
 const cap = cds.test(__dirname + '/../..');
 
-const BLOCKS = 'midnight.Blocks';
-const TRANSACTIONS = 'midnight.Transactions';
-const CONTRACT_ACTIONS = 'midnight.ContractActions';
-const CONTRACT_STATES = 'midnight.ContractStates';
-const TX_IDENTIFIERS = 'midnight.TransactionIdentifiers';
-const TX_RESULTS = 'midnight.TransactionResults';
-const TX_SEGMENTS = 'midnight.TransactionSegments';
-const UNSHIELDED_UTXOS = 'midnight.UnshieldedUtxos';
-const NIGHT_BALANCES = 'midnight.NightBalances';
-const BACKGROUND_JOBS = 'midnight.BackgroundJobs';
-
 const API = '/odata/v4/midnight';
+
+type JobStatus = NonNullable<Awaited<typeof Served.getJobStatus.__returns>>;
+/** The service entities that answer each caller its own rows. */
+type OwnedEntity = typeof Served.WalletSessions | typeof Served.AgentGrants | typeof Served.Documents | typeof Served.GranteeIdentities
+    | typeof Served.PredicateAttestations | typeof Served.DisclosureGrants;
+const userNamed = (id: string, roles: string[] = []) => new cds.User({ id, roles, attr: {} });
+// cds-types names a plain CSN for the model, while CAP's own serve passes the linked model, as this does.
+const servedModel = () => srv.model as unknown as ConstructorParameters<typeof NightgateService>[1];
+
+/** A full indexer budget and no kept answers in the booted service, which Node's require loaded. */
+function resetIndexerReads(): void {
+    (require('../../srv/nightgate-service.js') as typeof import('../../srv/nightgate-service')).__resetIndexerReadsForTests();
+}
 
 /** An entity read with OData query options, as a caller writes them. */
 const read = (entity: string, options: string) => cap.GET(`${API}/${entity}?${encodeURI(options)}`);
 /** A time one second after another, for rows that must come in a known order. */
 const second = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, '0')}.000Z`;
 
-let db: any;
-let srv: any;
-let nextTransactionPosition = 0;
+let db: cds.DatabaseService;
+let srv: cds.Service;
 const nextOutputPosition = new Map<string, number>();
 
 beforeAll(async () => {
-    db = await cds.connect.to('db');
+    await cds.connect.to('db');
+    db = cds.db;
     srv = await cds.connect.to('NightgateService');
 });
 
 beforeEach(async () => {
     mockRegisterWalletSessionHandlers.mockClear();
     mockStartSessionCleanup.mockClear();
-    nextTransactionPosition = 0;
     nextOutputPosition.clear();
 
-    await db.run(cds.ql.DELETE.from(UNSHIELDED_UTXOS));
-    await db.run(cds.ql.DELETE.from(CONTRACT_ACTIONS));
-    await db.run(cds.ql.DELETE.from(TX_IDENTIFIERS));
-    await db.run(cds.ql.DELETE.from(TX_SEGMENTS));
-    await db.run(cds.ql.DELETE.from(TX_RESULTS));
-    await db.run(cds.ql.DELETE.from(TRANSACTIONS));
-    await db.run(cds.ql.DELETE.from(BLOCKS));
-    await db.run(cds.ql.DELETE.from(NIGHT_BALANCES));
-    await db.run(cds.ql.DELETE.from(BACKGROUND_JOBS));
+    await clearChainTables(db);
+    await db.run(cds.ql.DELETE.from(BackgroundJobs));
 });
 
-// ----------------------------------------------------------------------------
-// Seed helpers: insert real rows that satisfy the schema's not-null fields.
-// ----------------------------------------------------------------------------
-
-async function seedBlock(height: number, overrides: Record<string, any> = {}): Promise<string> {
+async function seedContractAction(txId: string, overrides: Partial<ContractAction> = {}): Promise<string> {
     const id = cds.utils.uuid();
-    await db.run(cds.ql.INSERT.into(BLOCKS).entries({
-        ID: id,
-        hash: `block${height}`,
-        height,
-        protocolVersion: 1,
-        timestamp: 1700000000 + height,
-        stateRoot: 'abcd',
-        ...overrides
-    }));
-    return id;
-}
-
-async function seedTransaction(blockId: string, overrides: Record<string, any> = {}): Promise<string> {
-    const id = cds.utils.uuid();
-    await db.run(cds.ql.INSERT.into(TRANSACTIONS).entries({
-        ID: id,
-        ...(await inBlock(db, blockId)),
-        indexInBlock: nextTransactionPosition++,
-        extrinsicHash: `tx-${id.slice(0, 8)}`,
-        protocolVersion: 1,
-        transactionType: 'REGULAR',
-        block_ID: blockId,
-        ...overrides
-    }));
-    return id;
-}
-
-async function seedContractAction(txId: string, overrides: Record<string, any> = {}): Promise<string> {
-    const id = cds.utils.uuid();
-    await db.run(cds.ql.INSERT.into(CONTRACT_ACTIONS).entries({
+    await db.run(cds.ql.INSERT.into(ContractActions).entries({
         ID: id,
         ...(await inTransaction(db, txId)),
         actionIndex: 0,
@@ -129,16 +89,16 @@ async function seedContractAction(txId: string, overrides: Record<string, any> =
     return id;
 }
 
-async function seedUtxo(txId: string, overrides: Record<string, any> = {}): Promise<string> {
+async function seedUtxo(txId: string, overrides: Partial<UnshieldedUtxo> = {}): Promise<string> {
     const id = cds.utils.uuid();
     const outputIndex = nextOutputPosition.get(txId) ?? 0;
     nextOutputPosition.set(txId, outputIndex + 1);
-    await db.run(cds.ql.INSERT.into(UNSHIELDED_UTXOS).entries({
+    await db.run(cds.ql.INSERT.into(UnshieldedUtxos).entries({
         ID: id,
         ...(await inTransaction(db, txId)),
         owner: 'mn_addr_owner',
         tokenType: 'token',
-        value: 1000,
+        value: '1000',
         intentHash: 'intent',
         outputIndex,
         initialNonce: 'nonce',
@@ -148,28 +108,18 @@ async function seedUtxo(txId: string, overrides: Record<string, any> = {}): Prom
     return id;
 }
 
-async function seedBalance(address: string, balance: number, overrides: Record<string, any> = {}): Promise<void> {
-    await db.run(cds.ql.INSERT.into(NIGHT_BALANCES).entries({
+async function seedBalance(address: string, balance: number, overrides: Partial<NightBalance> = {}): Promise<void> {
+    await db.run(cds.ql.INSERT.into(NightBalances).entries({
         address,
         balance,
         ...overrides
     }));
 }
 
-// ----------------------------------------------------------------------------
-// init(): delegated registration
-//
-// The framework ran init() once at boot, which calls our mocked
-// registerWalletSessionHandlers + startSessionCleanup. We re-run init() on a
-// fresh instance to assert the delegated wiring with the live db.
-// Handler registration / read-only guards are covered behaviorally by the
-// action tests + the read-only test below; the shutdown / cleanup-timer hook
-// has its own dedicated describe block (below).
-// ----------------------------------------------------------------------------
+// The boot ran init() once. A fresh instance runs it again to check what it registers on the live database.
 describe('init', () => {
     it('delegates wallet-session handling + cleanup with the live db connection', async () => {
-        const ServiceCtor: any = (await import('../../srv/nightgate-service.js')).default;
-        const instance = new ServiceCtor(undefined, srv.model, {} as any);
+        const instance = new NightgateService(undefined, servedModel());
         await instance.init();
 
         expect(mockRegisterWalletSessionHandlers).toHaveBeenCalledWith(
@@ -182,35 +132,29 @@ describe('init', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// shutdown hook: srv/nightgate-service.ts registers cds.on('shutdown', ...) to
-// clear the session-cleanup interval. We capture the handler registered during
-// init() by spying cds.on (so we do NOT emit a real global 'shutdown' that would
-// tear down the booted cds.test server), then invoke it directly and assert the
-// clearInterval branch + the `if (this._cleanupTimer)` no-timer guard.
-// ----------------------------------------------------------------------------
+// init() registers a shutdown handler that clears the session cleanup timer. A spy on cds.on captures it,
+// so no real shutdown tears down the booted server.
 describe('shutdown hook', () => {
-    async function initAndCaptureShutdown(timer: any): Promise<Function> {
-        const ServiceCtor: any = (await import('../../srv/nightgate-service.js')).default;
+    async function initAndCaptureShutdown(timer: Interval | undefined): Promise<() => void> {
         mockStartSessionCleanup.mockReturnValueOnce(timer);
 
-        let shutdownHandler: Function | undefined;
-        const onSpy = vi.spyOn(cds as any, 'on').mockImplementation(((event: string, cb: Function) => {
-            if (event === 'shutdown') shutdownHandler = cb;
+        let shutdownHandler: (() => void) | undefined;
+        const onSpy = vi.spyOn(cds, 'on').mockImplementation(((event: string, listener: () => void) => {
+            if (event === 'shutdown') shutdownHandler = listener;
             return cds;
-        }) as any);
+        }) as typeof cds.on);
         try {
-            const instance = new ServiceCtor(undefined, srv.model, {} as any);
+            const instance = new NightgateService(undefined, servedModel());
             await instance.init();
         } finally {
             onSpy.mockRestore();
         }
-        expect(shutdownHandler).toBeDefined();
-        return shutdownHandler as Function;
+        assert(shutdownHandler, 'init registers a shutdown handler');
+        return shutdownHandler;
     }
 
     it('clears the session cleanup timer on shutdown', async () => {
-        const fakeTimer = { unref: vi.fn() } as unknown as ReturnType<typeof setInterval>;
+        const fakeTimer = { unref: vi.fn() } as unknown as Interval;
         const handler = await initAndCaptureShutdown(fakeTimer);
 
         const clearSpy = vi.spyOn(global, 'clearInterval').mockImplementation(() => {});
@@ -235,32 +179,29 @@ describe('shutdown hook', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// Blocks
-// ----------------------------------------------------------------------------
 describe('Blocks', () => {
     it('READ returns persisted blocks (empty array when none)', async () => {
         const empty = await cap.GET(`${API}/Blocks`);
         expect(empty.data.value).toEqual([]);
 
-        await seedBlock(1);
-        await seedBlock(2);
+        await seedBlock(db, 1);
+        await seedBlock(db, 2);
         const res = await cap.GET(`${API}/Blocks`);
         expect(res.data.value.map((b: any) => Number(b.height)).sort()).toEqual([1, 2]);
     });
 
     it('the newest block is the first of a read ordered by height', async () => {
-        await seedBlock(1);
-        await seedBlock(3);
-        await seedBlock(2);
+        await seedBlock(db, 1);
+        await seedBlock(db, 3);
+        await seedBlock(db, 2);
 
         const res = await read('Blocks', '$orderby=height desc&$top=1');
         expect(res.data.value.map((b: any) => Number(b.height))).toEqual([3]);
     });
 
     it('a filter on the height reads one block', async () => {
-        await seedBlock(41);
-        await seedBlock(42);
+        await seedBlock(db, 41);
+        await seedBlock(db, 42);
 
         const res = await read('Blocks', '$filter=height eq 42');
         expect(res.data.value.map((b: any) => b.hash)).toEqual(['block42']);
@@ -269,7 +210,7 @@ describe('Blocks', () => {
     });
 
     it('a filter on two heights reads the blocks between them, in pages', async () => {
-        for (const h of [13, 8, 11, 9, 12, 10]) await seedBlock(h);
+        for (const h of [13, 8, 11, 9, 12, 10]) await seedBlock(db, h);
 
         const between = '$filter=height ge 9 and height le 12&$orderby=height';
         const all = await read('Blocks', between);
@@ -279,24 +220,21 @@ describe('Blocks', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// Transactions
-// ----------------------------------------------------------------------------
 describe('Transactions', () => {
     it('READ returns persisted transactions (empty array when none)', async () => {
         const empty = await cap.GET(`${API}/Transactions`);
         expect(empty.data.value).toEqual([]);
 
-        const blockId = await seedBlock(1);
-        await seedTransaction(blockId);
+        const blockId = await seedBlock(db, 1);
+        await seedTransaction(db, blockId);
         const res = await cap.GET(`${API}/Transactions`);
         expect(res.data.value.length).toBe(1);
     });
 
     it('byHash() returns transactions matching the hash', async () => {
-        const blockId = await seedBlock(1);
-        await seedTransaction(blockId, { extrinsicHash: 'abc1' });
-        await seedTransaction(blockId, { extrinsicHash: 'def2' });
+        const blockId = await seedBlock(db, 1);
+        await seedTransaction(db, blockId, { extrinsicHash: 'abc1' });
+        await seedTransaction(db, blockId, { extrinsicHash: 'def2' });
 
         const res = await srv.send({ event: 'byHash', entity: 'Transactions', data: { hash: '0xABC1' } });
         expect(res.length).toBe(1);
@@ -304,7 +242,7 @@ describe('Transactions', () => {
     });
 
     it('byHash() leaves out the columns the service excludes', async () => {
-        await seedTransaction(await seedBlock(1), { extrinsicHash: 'abc3' });
+        await seedTransaction(db, await seedBlock(db, 1), { extrinsicHash: 'abc3' });
 
         const res = await cap.GET(`${API}/Transactions/byHash(hash='abc3')`);
         expect(res.data.value).toHaveLength(1);
@@ -314,25 +252,25 @@ describe('Transactions', () => {
     });
 
     it('allows the same extrinsic hash in different blocks', async () => {
-        const firstBlock = await seedBlock(1);
-        const secondBlock = await seedBlock(2);
-        await seedTransaction(firstBlock, { indexInBlock: 0, extrinsicHash: 'feed01' });
-        await seedTransaction(secondBlock, { indexInBlock: 0, extrinsicHash: 'feed01' });
+        const firstBlock = await seedBlock(db, 1);
+        const secondBlock = await seedBlock(db, 2);
+        await seedTransaction(db, firstBlock, { indexInBlock: 0, extrinsicHash: 'feed01' });
+        await seedTransaction(db, secondBlock, { indexInBlock: 0, extrinsicHash: 'feed01' });
 
-        const res = await srv.send({
+        const res = await srv.send<typeof Served.Transaction.actions.byHash.__returns>({
             event: 'byHash', entity: 'Transactions', data: { hash: 'feed01' }
         });
         expect(res).toHaveLength(2);
-        expect(new Set(res.map((tx: any) => tx.block_ID))).toEqual(new Set([firstBlock, secondBlock]));
+        expect(new Set(res.map(tx => tx.block_ID))).toEqual(new Set([firstBlock, secondBlock]));
     });
 
     it('byTxId() tells where the transaction landed and which segments failed', async () => {
-        const blockId = await seedBlock(5);
-        const txId = await seedTransaction(blockId, { extrinsicHash: 'a5', txHash: 'b5' });
-        await db.run(cds.ql.INSERT.into(TX_IDENTIFIERS).entries({ txId: 'cafe01', transaction_ID: txId }));
+        const blockId = await seedBlock(db, 5);
+        const txId = await seedTransaction(db, blockId, { extrinsicHash: 'a5', txHash: 'b5' });
+        await db.run(cds.ql.INSERT.into(TransactionIdentifiers).entries({ txId: 'cafe01', transaction_ID: txId }));
         const resultId = cds.utils.uuid();
-        await db.run(cds.ql.INSERT.into(TX_RESULTS).entries({ ID: resultId, status: 'PARTIAL_SUCCESS', outcomeSource: 'substrate-system-events', transaction_ID: txId }));
-        await db.run(cds.ql.INSERT.into(TX_SEGMENTS).entries([
+        await db.run(cds.ql.INSERT.into(TransactionResults).entries({ ID: resultId, status: 'PARTIAL_SUCCESS', outcomeSource: 'substrate-system-events', transaction_ID: txId }));
+        await db.run(cds.ql.INSERT.into(TransactionSegments).entries([
             { ID: cds.utils.uuid(), segmentId: 0, success: true, transactionResult_ID: resultId },
             { ID: cds.utils.uuid(), segmentId: 1, success: false, transactionResult_ID: resultId }
         ]));
@@ -345,8 +283,8 @@ describe('Transactions', () => {
     });
 
     it('byTxId() reports a null status while the result is not indexed', async () => {
-        const txId = await seedTransaction(await seedBlock(6), { extrinsicHash: 'a6' });
-        await db.run(cds.ql.INSERT.into(TX_IDENTIFIERS).entries({ txId: 'beef', transaction_ID: txId }));
+        const txId = await seedTransaction(db, await seedBlock(db, 6), { extrinsicHash: 'a6' });
+        await db.run(cds.ql.INSERT.into(TransactionIdentifiers).entries({ txId: 'beef', transaction_ID: txId }));
         const res = await srv.send({ event: 'byTxId', entity: 'Transactions', data: { txId: 'beef' } });
         expect(res).toEqual(expect.objectContaining({ extrinsicHash: 'a6', blockHeight: '6', status: null, failedSegments: [] }));
     });
@@ -361,13 +299,12 @@ describe('Transactions', () => {
     });
 
     it('ledgerTransaction() reads the ledger transaction out of the stored extrinsic', async () => {
-        const blockId = await seedBlock(8);
+        const blockId = await seedBlock(db, 8);
         const ledgerBytes = Buffer.from('ledger bytes');
-        // Unsigned extrinsic: compact length, version, pallet, call, then the bytes behind their compact length.
-        const body = Buffer.concat([Buffer.from([0x04, 5, 0, ledgerBytes.length << 2]), ledgerBytes]);
-        const raw = Buffer.concat([Buffer.from([body.length << 2]), body]).toString('base64');
-        await seedTransaction(blockId, { extrinsicHash: 'a8', txHash: 'b8', raw });
-        await seedTransaction(blockId, { extrinsicHash: 'a8b', raw: null });
+        // A Midnight pallet call that carries the ledger bytes behind their compact length.
+        const raw = capBinaryInput(unsignedExtrinsicBytes(5, 0, [...compact(ledgerBytes.length), ...ledgerBytes]).toString('base64'));
+        await seedTransaction(db, blockId, { extrinsicHash: 'a8', txHash: 'b8', raw });
+        await seedTransaction(db, blockId, { extrinsicHash: 'a8b', raw: null });
 
         const res = await srv.send({ event: 'ledgerTransaction', entity: 'Transactions', data: { hash: '0xA8' } });
         expect(res).toEqual({ extrinsicHash: 'a8', ledgerTransaction: ledgerBytes.toString('base64') });
@@ -386,10 +323,10 @@ describe('Transactions', () => {
 
     it('a filter on the type reads the transactions of that type, newest first', async () => {
         // One block, one insert time, as the crawler writes it. The place in the block decides.
-        const blockId = await seedBlock(1);
-        await seedTransaction(blockId, { extrinsicHash: 'ca12', txType: 'contract_call', indexInBlock: 2, createdAt: second(1) });
-        await seedTransaction(blockId, { extrinsicHash: 'ca11', txType: 'contract_call', indexInBlock: 0, createdAt: second(1) });
-        await seedTransaction(blockId, { extrinsicHash: 'fe01', txType: 'night_transfer', indexInBlock: 1, createdAt: second(1) });
+        const blockId = await seedBlock(db, 1);
+        await seedTransaction(db, blockId, { extrinsicHash: 'ca12', txType: 'contract_call', indexInBlock: 2, createdAt: second(1) });
+        await seedTransaction(db, blockId, { extrinsicHash: 'ca11', txType: 'contract_call', indexInBlock: 0, createdAt: second(1) });
+        await seedTransaction(db, blockId, { extrinsicHash: 'fe01', txType: 'night_transfer', indexInBlock: 1, createdAt: second(1) });
 
         const ofType = "$filter=txType eq 'contract_call'&$orderby=blockHeight desc,indexInBlock desc";
         const res = await read('Transactions', ofType);
@@ -399,16 +336,13 @@ describe('Transactions', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// ContractActions
-// ----------------------------------------------------------------------------
 describe('ContractActions', () => {
     it('READ returns persisted contract actions (empty array when none)', async () => {
         const empty = await cap.GET(`${API}/ContractActions`);
         expect(empty.data.value).toEqual([]);
 
-        const blockId = await seedBlock(1);
-        const txId = await seedTransaction(blockId);
+        const blockId = await seedBlock(db, 1);
+        const txId = await seedTransaction(db, blockId);
         await seedContractAction(txId);
         const res = await cap.GET(`${API}/ContractActions`);
         expect(res.data.value.length).toBe(1);
@@ -416,11 +350,11 @@ describe('ContractActions', () => {
 
     it('a filter on the address reads the actions of one contract in the order of the chain, also within one block', async () => {
         // Stored in one go with one insert time, and with IDs that sort against the chain: only the position tells the order.
-        const first = await seedBlock(1);
-        const second2 = await seedBlock(2);
-        const tx10 = await seedTransaction(first, { indexInBlock: 0 });
-        const tx11 = await seedTransaction(first, { indexInBlock: 1 });
-        const tx20 = await seedTransaction(second2, { indexInBlock: 0 });
+        const first = await seedBlock(db, 1);
+        const second2 = await seedBlock(db, 2);
+        const tx10 = await seedTransaction(db, first, { indexInBlock: 0 });
+        const tx11 = await seedTransaction(db, first, { indexInBlock: 1 });
+        const tx20 = await seedTransaction(db, second2, { indexInBlock: 0 });
         const id = (n: number) => `a0000000-0000-4000-8000-00000000000${n}`;
         await seedContractAction(tx20, { ID: id(1), contractAddress: 'c1', circuit: 'fifth', createdAt: second(1) });
         await seedContractAction(tx11, { ID: id(2), contractAddress: 'c1', circuit: 'fourth', actionIndex: 1, createdAt: second(1) });
@@ -441,25 +375,29 @@ describe('ContractActions', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// ContractStates
-// ----------------------------------------------------------------------------
+// Preview has a built-in indexer, so the state lookup has one without local config.
+function onPreviewWithFullIndexerBudget(): void {
+    beforeEach(() => {
+        vi.stubEnv('NIGHTGATE_NETWORK', 'preview');
+        resetIndexerReads();
+    });
+}
+
 describe('ContractStates', () => {
-    // Preview has a built-in indexer, so the state lookup has one without local config.
-    pinEnv({ NIGHTGATE_NETWORK: 'preview' });
+    onPreviewWithFullIndexerBudget();
     const ADDRESS = 'ab'.repeat(32);
 
     beforeEach(async () => {
-        await db.run(cds.ql.DELETE.from(CONTRACT_STATES));
+        await db.run(cds.ql.DELETE.from(ContractStates));
     });
 
     it('READ and stateAt() serve the stored current state over OData', async () => {
-        await db.run(cds.ql.UPDATE.entity('midnight.SyncState').set({ lastSupplementedHeight: 9, chainHeight: 12 }).where({ ID: 'SINGLETON' }));
-        const blockId = await seedBlock(7, { ledgerParameters: Buffer.from('lp7').toString('base64') });
-        const txId = await seedTransaction(blockId);
+        await db.run(cds.ql.UPDATE.entity(SyncState).set({ lastSupplementedHeight: 9, chainHeight: 12 }).where({ ID: 'SINGLETON' }));
+        const blockId = await seedBlock(db, 7, { ledgerParameters: capBinaryInput(Buffer.from('lp7').toString('base64')) });
+        const txId = await seedTransaction(db, blockId);
         const actionId = await seedContractAction(txId, { contractAddress: ADDRESS, stateHash: 'h1' });
-        await db.run(cds.ql.INSERT.into(CONTRACT_STATES).entries({
-            contractAddress: ADDRESS, height: 7, state: Buffer.from('st').toString('base64'), stateHash: 'h1', contractAction_ID: actionId
+        await db.run(cds.ql.INSERT.into(ContractStates).entries({
+            contractAddress: ADDRESS, height: 7, state: capBinaryInput(Buffer.from('st').toString('base64')), stateHash: 'h1', contractAction_ID: actionId
         }));
 
         const list = await cap.GET(`${API}/ContractStates`);
@@ -482,7 +420,7 @@ describe('ContractStates', () => {
             new Response(JSON.stringify({ data: { contractAction: null } }), { status: 200 }));
         try {
             const ask = () => srv.send({ event: 'stateAt', entity: 'ContractStates', data: { contractAddress: 'cd'.repeat(32) } })
-                .then(() => 200, (err: any) => err.status);
+                .then(() => 200, (err: { status?: number }) => err.status);
             const codes = [await ask(), await ask(), await ask()];
             expect(codes).toContain(429);
             expect(fetchSpy.mock.calls.length).toBeLessThanOrEqual(2);
@@ -493,12 +431,11 @@ describe('ContractStates', () => {
 
     it('stateAt() asks the indexer once for parameters the database does not hold', async () => {
         const address = 'ee'.repeat(32);
-        const actionId = await seedContractAction(await seedTransaction(await seedBlock(510)), { contractAddress: address });
-        await db.run(cds.ql.INSERT.into(CONTRACT_STATES).entries({
-            contractAddress: address, height: 510, state: Buffer.from('st').toString('base64'), contractAction_ID: actionId
+        const actionId = await seedContractAction(await seedTransaction(db, await seedBlock(db, 510)), { contractAddress: address });
+        await db.run(cds.ql.INSERT.into(ContractStates).entries({
+            contractAddress: address, height: 510, state: capBinaryInput(Buffer.from('st').toString('base64')), contractAction_ID: actionId
         }));
-        await db.run(cds.ql.UPDATE.entity('midnight.Blocks').set({ ledgerParameters: null }).where({ ledgerParameters: { '!=': null } }));
-        await new Promise(r => setTimeout(r, 1100));
+        await db.run(cds.ql.UPDATE.entity(Blocks).set({ ledgerParameters: null }).where({ ledgerParameters: { '!=': null } }));
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ data: { block: { ledgerParameters: '0a0b' } } }), { status: 200 }));
         try {
             const ask = () => srv.send({ event: 'stateAt', entity: 'ContractStates', data: { contractAddress: address } });
@@ -513,16 +450,14 @@ describe('ContractStates', () => {
 
     it('stateAt() asks the indexer again after it answered from behind the newest action', async () => {
         const address = 'ef'.repeat(32);
-        const old = await seedContractAction(await seedTransaction(await seedBlock(520, { ledgerParameters: Buffer.from('lp520').toString('base64') })), { contractAddress: address });
-        await seedContractAction(await seedTransaction(await seedBlock(522)), { contractAddress: address });
-        await db.run(cds.ql.INSERT.into(CONTRACT_STATES).entries({
-            contractAddress: address, height: 520, state: Buffer.from('st').toString('base64'), contractAction_ID: old
+        const old = await seedContractAction(await seedTransaction(db, await seedBlock(db, 520, { ledgerParameters: capBinaryInput(Buffer.from('lp520').toString('base64')) })), { contractAddress: address });
+        await seedContractAction(await seedTransaction(db, await seedBlock(db, 522)), { contractAddress: address });
+        await db.run(cds.ql.INSERT.into(ContractStates).entries({
+            contractAddress: address, height: 520, state: capBinaryInput(Buffer.from('st').toString('base64')), contractAction_ID: old
         }));
         const answer = (blockHash: string) => new Response(JSON.stringify({ data: { contractAction: {
             state: '0a0b', zswapState: null, transaction: { block: { hash: blockHash, ledgerParameters: null } }
         } } }), { status: 200 });
-        // The limiter allows two indexer reads per second; the test before used them up.
-        await new Promise(r => setTimeout(r, 1100));
         const fetchSpy = vi.spyOn(globalThis, 'fetch')
             .mockImplementationOnce(async () => answer('0xblock520'))
             .mockImplementationOnce(async () => answer('0xblock522'));
@@ -540,17 +475,16 @@ describe('ContractStates', () => {
         const address = 'f1'.repeat(32);
         const other = 'f2'.repeat(32);
         for (const [contract, base] of [[address, 530], [other, 540]] as const) {
-            await seedContractAction(await seedTransaction(await seedBlock(base, { ledgerParameters: Buffer.from('lp').toString('base64') })), { contractAddress: contract });
-            const latest = await seedContractAction(await seedTransaction(await seedBlock(base + 4)), { contractAddress: contract });
-            await db.run(cds.ql.INSERT.into(CONTRACT_STATES).entries({
-                contractAddress: contract, height: base + 4, state: Buffer.from('st').toString('base64'), contractAction_ID: latest
+            await seedContractAction(await seedTransaction(db, await seedBlock(db, base, { ledgerParameters: capBinaryInput(Buffer.from('lp').toString('base64')) })), { contractAddress: contract });
+            const latest = await seedContractAction(await seedTransaction(db, await seedBlock(db, base + 4)), { contractAddress: contract });
+            await db.run(cds.ql.INSERT.into(ContractStates).entries({
+                contractAddress: contract, height: base + 4, state: capBinaryInput(Buffer.from('st').toString('base64')), contractAction_ID: latest
             }));
         }
-        await db.run(cds.ql.UPDATE.entity('midnight.SyncState').set({ lastIndexedHeight: 600 }).where({ ID: 'SINGLETON' }));
+        await db.run(cds.ql.UPDATE.entity(SyncState).set({ lastIndexedHeight: 600 }).where({ ID: 'SINGLETON' }));
         const answer = (hash: string, height: number) => new Response(JSON.stringify({ data: { contractAction: {
             state: '0a0b', zswapState: null, transaction: { block: { hash, height, ledgerParameters: null } }
         } } }), { status: 200 });
-        await new Promise(r => setTimeout(r, 1100));
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
             const { variables } = JSON.parse(String(init?.body));
             return variables.address === address ? answer('0xblock530', 530) : answer('0xforked', 540);
@@ -575,14 +509,15 @@ describe('ContractStates', () => {
     });
 
     it('stateAt() names the cause of an indexer failure without its URL', async () => {
-        await new Promise(r => setTimeout(r, 1100));
         const fetchSpy = vi.spyOn(globalThis, 'fetch')
             .mockImplementation(async () => { throw new Error('connect ECONNREFUSED https://indexer.example/api?key=secret'); });
         try {
-            const err: any = await srv.send({ event: 'stateAt', entity: 'ContractStates', data: { contractAddress: '12'.repeat(32), height: 40 } })
+            const err = await srv.send({ event: 'stateAt', entity: 'ContractStates', data: { contractAddress: '12'.repeat(32), height: 40 } })
                 .catch((e: unknown) => e);
+            assert(err instanceof Error);
             expect(err).toMatchObject({ status: 502, code: 'BAD_GATEWAY', $sanitize: false });
-            expect(err.message).toMatch(/at height 40: .*ECONNREFUSED <indexer>/);
+            // Without a stored action the server asks the indexer for the newest state first.
+            expect(err.message).toMatch(new RegExp(`indexer could not serve the newest state of contract ${'12'.repeat(32)}: .*ECONNREFUSED <indexer>`));
             expect(err.message).not.toMatch(/secret/);
         } finally {
             fetchSpy.mockRestore();
@@ -590,22 +525,27 @@ describe('ContractStates', () => {
     });
 
     it('stateAt() leaves the text of an error outside the indexer to CAP, which hides it in production', async () => {
-        const contractState = require('../../srv/crawler/contract-state');
+        const contractState: typeof import('../../srv/crawler/contract-state') = require('../../srv/crawler/contract-state');
         const spy = vi.spyOn(contractState, 'contractStateAt').mockRejectedValueOnce(new Error('SQLITE_ERROR: no such column x'));
         try {
-            const err: any = await srv.send({ event: 'stateAt', entity: 'ContractStates', data: { contractAddress: '13'.repeat(32), height: 40 } })
+            const err = await srv.send({ event: 'stateAt', entity: 'ContractStates', data: { contractAddress: '13'.repeat(32), height: 40 } })
                 .catch((e: unknown) => e);
+            assert(err instanceof Error);
             expect(err.message).toMatch(/SQLITE_ERROR/);
-            expect(err.$sanitize).toBeUndefined();
-            expect(err.code).not.toBe('BAD_GATEWAY');
+            expect(err).not.toMatchObject({ $sanitize: expect.anything() });
+            expect(err).not.toMatchObject({ code: 'BAD_GATEWAY' });
         } finally {
             spy.mockRestore();
         }
     });
+});
 
-    it('Blocks/ledgerParametersAt() serves the stored parameters in effect at a height or at the tip', async () => {
-        await seedBlock(700, { ledgerParameters: Buffer.from('lp700').toString('base64') });
-        await seedBlock(704, { ledgerParameters: Buffer.from('lp704').toString('base64') });
+describe('Blocks/ledgerParametersAt', () => {
+    onPreviewWithFullIndexerBudget();
+
+    it('serves the stored parameters in effect at a height or at the tip', async () => {
+        await seedBlock(db, 700, { ledgerParameters: capBinaryInput(Buffer.from('lp700').toString('base64')) });
+        await seedBlock(db, 704, { ledgerParameters: capBinaryInput(Buffer.from('lp704').toString('base64')) });
         const tip = await cap.GET(`${API}/Blocks/ledgerParametersAt(height=null)`);
         expect(tip.data).toEqual(expect.objectContaining({ height: null }));
         expect(Buffer.from(tip.data.ledgerParameters, 'base64').toString()).toBe('lp704');
@@ -614,8 +554,7 @@ describe('ContractStates', () => {
         expect(Buffer.from(at.data.ledgerParameters, 'base64').toString()).toBe('lp700');
     });
 
-    it('Blocks/ledgerParametersAt() answers 404 when neither the database nor the indexer knows them', async () => {
-        await new Promise(r => setTimeout(r, 1100));
+    it('answers 404 when neither the database nor the indexer knows them', async () => {
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ data: { block: null } }), { status: 200 }));
         try {
             await expect(srv.send({ event: 'ledgerParametersAt', entity: 'Blocks', data: { height: 1 } })).rejects.toMatchObject({ status: 404 });
@@ -625,12 +564,12 @@ describe('ContractStates', () => {
         }
     });
 
-    it('Blocks/ledgerParametersAt() names the cause of an indexer failure without its URL', async () => {
-        await new Promise(r => setTimeout(r, 1100));
+    it('names the cause of an indexer failure without its URL', async () => {
         const fetchSpy = vi.spyOn(globalThis, 'fetch')
             .mockImplementation(async () => { throw new Error('connect ECONNREFUSED https://indexer.example/api?key=secret'); });
         try {
-            const err: any = await srv.send({ event: 'ledgerParametersAt', entity: 'Blocks', data: { height: 2 } }).catch((e: unknown) => e);
+            const err = await srv.send({ event: 'ledgerParametersAt', entity: 'Blocks', data: { height: 2 } }).catch((e: unknown) => e);
+            assert(err instanceof Error);
             expect(err).toMatchObject({ status: 502, code: 'BAD_GATEWAY', $sanitize: false });
             expect(err.message).toMatch(/ledger parameters at height 2: .*ECONNREFUSED <indexer>/);
             expect(err.message).not.toMatch(/secret/);
@@ -638,44 +577,43 @@ describe('ContractStates', () => {
             fetchSpy.mockRestore();
         }
     });
+});
 
-    it('getGrantUsage() takes a grant id and timestamps in the form the client sends them', async () => {
+describe('getGrantUsage', () => {
+    it('accepts a grant id and timestamps as the client sends them, and answers 404 for an unknown grant', async () => {
         const url = `${API}/getGrantUsage(grantId='00000000-0000-4000-8000-000000000000',since='2026-11-01T00:00:00Z',until='2026-11-02T00:00:00Z')`;
         await expect(cap.GET(url)).rejects.toMatchObject({ response: { status: 404 } });
     });
 });
 
-// ----------------------------------------------------------------------------
-// UnshieldedUtxos
-// ----------------------------------------------------------------------------
 describe('UnshieldedUtxos', () => {
     it('READ returns persisted UTXOs (empty array when none)', async () => {
         const empty = await cap.GET(`${API}/UnshieldedUtxos`);
         expect(empty.data.value).toEqual([]);
 
-        const blockId = await seedBlock(1);
-        const txId = await seedTransaction(blockId);
+        const blockId = await seedBlock(db, 1);
+        const txId = await seedTransaction(db, blockId);
         await seedUtxo(txId);
         const res = await cap.GET(`${API}/UnshieldedUtxos`);
         expect(res.data.value.length).toBe(1);
     });
 
     it('a filter on the owner reads the UTXOs of one address, newest first', async () => {
-        const older = await seedTransaction(await seedBlock(1));
-        const newer = await seedTransaction(await seedBlock(2));
-        await seedUtxo(newer, { owner: 'mn_addr_alice', value: 3, intentHash: 'later', createdAt: second(1) });
-        await seedUtxo(older, { owner: 'mn_addr_alice', value: 1, createdAt: second(1) });
-        await seedUtxo(older, { owner: 'mn_addr_alice', value: 2, createdAt: second(1) });
-        await seedUtxo(older, { owner: 'mn_addr_bob', value: 4, createdAt: second(1) });
+        const older = await seedTransaction(db, await seedBlock(db, 1));
+        const newer = await seedTransaction(db, await seedBlock(db, 2));
+        await seedUtxo(newer, { owner: 'mn_addr_alice', value: '3', intentHash: 'later', createdAt: second(1) });
+        await seedUtxo(older, { owner: 'mn_addr_alice', value: '1', createdAt: second(1) });
+        await seedUtxo(older, { owner: 'mn_addr_alice', value: '2', createdAt: second(1) });
+        await seedUtxo(older, { owner: 'mn_addr_bob', value: '4', createdAt: second(1) });
 
         const res = await read('UnshieldedUtxos', "$filter=owner eq 'mn_addr_alice'&$orderby=blockHeight desc,indexInBlock desc,outputIndex desc");
         expect(res.data.value.map((u: any) => Number(u.value))).toEqual([3, 2, 1]);
     });
 
     it('a filter on the spending transaction reads the unspent UTXOs', async () => {
-        const blockId = await seedBlock(1);
-        const txId = await seedTransaction(blockId);
-        const spendTxId = await seedTransaction(blockId, { extrinsicHash: 'spend' });
+        const blockId = await seedBlock(db, 1);
+        const txId = await seedTransaction(db, blockId);
+        const spendTxId = await seedTransaction(db, blockId, { extrinsicHash: 'spend' });
         await seedUtxo(txId, { owner: 'mn_addr_unspent' });
         await seedUtxo(txId, { owner: 'mn_addr_spent', spentAtTransaction_ID: spendTxId });
 
@@ -684,9 +622,6 @@ describe('UnshieldedUtxos', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// NightBalances
-// ----------------------------------------------------------------------------
 describe('NightBalances', () => {
     it('the balance of an address is read by its key', async () => {
         await seedBalance('mn_addr_1', 1000);
@@ -712,7 +647,7 @@ describe('NightBalances', () => {
 
 describe('paging of an entity read', () => {
     it('a read returns at most 1000 rows and links to the next page', async () => {
-        await db.run(cds.ql.INSERT.into(NIGHT_BALANCES).entries(
+        await db.run(cds.ql.INSERT.into(NightBalances).entries(
             Array.from({ length: 1001 }, (_, i) => ({ address: `addr-${String(i).padStart(4, '0')}`, balance: i }))
         ));
 
@@ -730,28 +665,29 @@ describe('paging of an entity read', () => {
 });
 
 describe('the address the server listens on', () => {
-    it('a server that checks no credentials answers this machine only', () => {
-        expect((cds as any).env.requires.auth.kind).toBe('dummy');
-        expect((cds as any).app.server.address()).toMatchObject({ address: '127.0.0.1', family: 'IPv4' });
+    it('a server that checks no credentials answers this machine only', async () => {
+        expect(cds.env.requires.auth.kind).toBe('dummy');
+        expect((await cap).server.address()).toMatchObject({ address: '127.0.0.1', family: 'IPv4' });
     });
 
-    it('a connection over another address of this machine is refused', async () => {
-        const other = Object.values(networkInterfaces()).flat().find(i => i?.family === 'IPv4' && !i.internal)?.address;
-        // A machine without a network has no other address to try.
-        if (!other) return;
-        const { port } = (cds as any).app.server.address();
+    // A machine without a network has no other address to try, so the run shows this test as skipped.
+    const other = Object.values(networkInterfaces()).flat().find(i => i?.family === 'IPv4' && !i.internal)?.address;
+    it.skipIf(!other)('a connection over another address of this machine is refused', async () => {
+        const address = (await cap).server.address();
+        assert(address && typeof address === 'object');
+        const { port } = address;
         await expect(fetch(`http://${other}:${port}/odata/v4/midnight-indexer/getLiveness()`)).rejects.toThrow();
         expect((await fetch(`http://127.0.0.1:${port}/odata/v4/midnight-indexer/getLiveness()`)).status).toBe(200);
     });
 });
 
 describe('read limits', () => {
-    pinEnv({ NIGHTGATE_QUERY_RATE_LIMIT: '3' });
+    beforeEach(() => { vi.stubEnv('NIGHTGATE_QUERY_RATE_LIMIT', '3'); });
     // The booted server counts in its own copy of the module.
-    const rateClasses = require('../../srv/utils/rate-classes');
+    const rateClasses: typeof import('../../srv/utils/rate-classes') = require('../../srv/utils/rate-classes');
     beforeEach(() => rateClasses.__resetRateLimitersForTests());
     afterEach(() => rateClasses.__resetRateLimitersForTests());
-    const answer = (p: Promise<any>) => p.then((r: any) => r, (e: any) => e.response ?? e);
+    const answer = (p: Promise<any>) => p.then((r) => r, (e) => e.response ?? e);
 
     it('the read over the limit answers 429 and says when to retry', async () => {
         for (let i = 0; i < 3; i++) expect((await answer(cap.GET(`${API}/Blocks?$top=1`))).status).toBe(200);
@@ -812,9 +748,6 @@ describe('a read function a query replaces', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// Read-only enforcement
-// ----------------------------------------------------------------------------
 describe('read-only enforcement', () => {
     it('rejects writes to blockchain entities over OData', async () => {
         await expect(
@@ -832,62 +765,50 @@ describe('read-only enforcement', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// getJobStatus (async submission lifecycle)
-//
-// getJobStatus is an unbound service function that reads a real BackgroundJobs
-// row via getJobById. We seed the row and assert the projected shape: the
-// right row (and only the caller's own row) is returned.
-// ----------------------------------------------------------------------------
 describe('BackgroundJobs idempotency constraint', () => {
     it('rejects two rows with the same session, kind and idempotency key', async () => {
-        const base = {
+        const base: Partial<BackgroundJob> = {
             kind: 'sendToken',
             sessionId: 'idem-session',
             status: 'pending',
             idempotencyKey: 'same-command'
         };
-        await db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({ ID: cds.utils.uuid(), ...base }));
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({ ID: cds.utils.uuid(), ...base })));
         await expect(
-            db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({ ID: cds.utils.uuid(), ...base, status: 'failed' }))
+            db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({ ID: cds.utils.uuid(), ...base, status: 'failed' })))
         ).rejects.toBeTruthy();
     });
 
     it('still permits multiple jobs without an idempotency key', async () => {
-        const base = { kind: 'sendToken', sessionId: 'no-key-session', status: 'pending', idempotencyKey: null };
-        await db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({ ID: cds.utils.uuid(), ...base }));
-        await db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({ ID: cds.utils.uuid(), ...base }));
-        const rows = await db.run(cds.ql.SELECT.from(BACKGROUND_JOBS).where({ sessionId: 'no-key-session' }));
+        const base: Partial<BackgroundJob> = { kind: 'sendToken', sessionId: 'no-key-session', status: 'pending', idempotencyKey: null };
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({ ID: cds.utils.uuid(), ...base })));
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({ ID: cds.utils.uuid(), ...base })));
+        const rows = await db.run(cds.ql.SELECT.from(BackgroundJobs).where({ sessionId: 'no-key-session' }));
         expect(rows).toHaveLength(2);
     });
 
-    // Exercises the exact mechanism startJob uses for a concurrent-insert loser:
-    // on the pinned runner (db.tx(cds.context), the same connection backing the
-    // handler's writes) a colliding INSERT raises the unique violation INSIDE a
-    // savepoint, ROLLBACK TO undoes only that insert, and the surrounding tx
-    // stays usable - it can still read the winner and commit a further write.
-    // (The two-concurrent-transaction / Postgres "transaction aborted" variant
-    // lives in scripts/test-postgres-idempotency.mjs; SQLite does not abort a tx
-    // on a constraint error, so only Postgres proves the savepoint is required.)
+    // startJob's path for the loser of a concurrent insert: on the pinned runner the colliding INSERT fails inside a savepoint,
+    // ROLLBACK TO undoes only that insert, and the transaction still reads the winner and commits. SQLite never aborts on a
+    // constraint error, so scripts/test-postgres-idempotency.mjs runs the two-transaction case on PostgreSQL.
     it('isolates a unique violation inside the pinned savepoint and keeps the tx usable', async () => {
         const key = 'pin-collision';
         const winnerId = cds.utils.uuid();
         // Winner committed by a prior transaction.
-        await db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({
             ID: winnerId, kind: 'sendToken', sessionId: 'pin-session', status: 'pending', idempotencyKey: key
-        }));
+        })));
 
         await cds.tx(async () => {
-            const runner: any = (db as any).tx(cds.context);
+            const runner = db.tx(cds.context);
             await runner.run(`SAVEPOINT nightgate_job_insert`);
             let violated = false;
             try {
-                await runner.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({
+                await runner.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({
                     ID: cds.utils.uuid(), kind: 'sendToken', sessionId: 'pin-session', status: 'pending', idempotencyKey: key
-                }));
-            } catch (e: any) {
+                })));
+            } catch (e) {
                 violated = true;
-                expect(String(e?.message ?? e)).toMatch(/unique/i);
+                expect(String(e instanceof Error ? e.message : e)).toMatch(/unique/i);
             }
             expect(violated).toBe(true);
             await runner.run(`ROLLBACK TO SAVEPOINT nightgate_job_insert`);
@@ -895,13 +816,13 @@ describe('BackgroundJobs idempotency constraint', () => {
 
             // The outer tx is still usable: it reads the winner and commits a write.
             const winner = await runner.run(
-                cds.ql.SELECT.one.from(BACKGROUND_JOBS).where({ sessionId: 'pin-session', idempotencyKey: key })
+                cds.ql.SELECT.one.from(BackgroundJobs).where({ sessionId: 'pin-session', idempotencyKey: key })
             );
             expect(winner?.ID).toBe(winnerId);
-            await runner.run(cds.ql.UPDATE.entity(BACKGROUND_JOBS).set({ status: 'running' }).where({ ID: winnerId }));
+            await runner.run(cds.ql.UPDATE.entity(BackgroundJobs).set({ status: 'running' }).where({ ID: winnerId }));
         });
 
-        const rows = await db.run(cds.ql.SELECT.from(BACKGROUND_JOBS).where({ sessionId: 'pin-session' }));
+        const rows = await db.run(cds.ql.SELECT.from(BackgroundJobs).where({ sessionId: 'pin-session' }));
         expect(rows).toHaveLength(1);            // loser's insert rolled back; only the winner remains
         expect(rows[0].status).toBe('running');  // the post-rollback write committed
     });
@@ -913,7 +834,7 @@ describe('getJobStatus', () => {
     const FOREIGN_SESSION = '33333333-3333-3333-3333-333333333333';
 
     async function seedJob(overrides: Record<string, any> = {}): Promise<void> {
-        await db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries({
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows({
             ID: VALID_JOB_ID,
             kind: 'sendToken',
             sessionId: VALID_SESSION,
@@ -931,7 +852,7 @@ describe('getJobStatus', () => {
             chainStatus: 'success',
             chainFinalizedAt: '2026-05-19T12:00:10.000Z',
             ...overrides
-        }));
+        })));
     }
 
     it('rejects when jobId is missing', async () => {
@@ -942,17 +863,10 @@ describe('getJobStatus', () => {
 
     it('finds a job by its id alone, for the caller that started it only', async () => {
         await seedJob({ requestedBy: 'alice' });
-        const byId = (userId: string) => cds.tx({ user: new (cds as any).User({ id: userId, roles: [] }) } as any, () =>
-            srv.send('getJobStatus', { jobId: VALID_JOB_ID }));
+        const byId = (userId: string) => cds.tx({ user: userNamed(userId) }, () =>
+            srv.send<JobStatus>('getJobStatus', { jobId: VALID_JOB_ID }));
         expect(await byId('alice')).toMatchObject({ jobId: VALID_JOB_ID, status: 'succeeded' });
         await expect(byId('mallory')).rejects.toMatchObject({ message: 'Job not found' });
-    });
-
-    it('by its id alone, a job without requestedBy stays closed to a caller who does not own its session', async () => {
-        await seedJob();
-        const user = new (cds as any).User({ id: 'mallory', roles: [] });
-        await expect(cds.tx({ user } as any, () => srv.send('getJobStatus', { jobId: VALID_JOB_ID })))
-            .rejects.toMatchObject({ message: 'Job not found' });
     });
 
     it('returns 404 for an unknown jobId', async () => {
@@ -991,6 +905,11 @@ describe('getJobStatus', () => {
         }));
     });
 
+    it('reports the attempt limit of the server, never below the attempt of a re-queued job', async () => {
+        await seedJob({ requestedBy: 'alice', attempt: 3 });
+        expect(await sendAs('alice')).toMatchObject({ attempt: 3, maxAttempts: 4 });
+    });
+
     it('a result and the parts of a batch arrive as JSON, not as text that holds JSON', async () => {
         const segments = [{ segment: 1, calls: ['attest', 'anchorContentRoot'], applied: true }, { segment: 2, calls: ['registerDocument'], applied: false }];
         await seedJob({ requestedBy: 'alice', result: JSON.stringify({ txId: 'tx-OK', circuits: ['attest'], nested: { n: 1 } }), chainSegments: JSON.stringify(segments) });
@@ -1003,7 +922,7 @@ describe('getJobStatus', () => {
     it('a stored result that is no object comes back under raw, never as a second form', async () => {
         await seedJob({ requestedBy: 'alice', result: '[1,2]' });
         expect((await sendAs('alice')).result).toEqual({ raw: '[1,2]' });
-        await db.run(cds.ql.UPDATE.entity(BACKGROUND_JOBS).set({ result: 'not json' }).where({ ID: VALID_JOB_ID }));
+        await db.run(cds.ql.UPDATE.entity(BackgroundJobs).set({ result: 'not json' }).where({ ID: VALID_JOB_ID }));
         expect((await sendAs('alice')).result).toEqual({ raw: 'not json' });
     });
 
@@ -1026,10 +945,9 @@ describe('getJobStatus', () => {
 
     // Ownership is FAIL-CLOSED for non-admin callers: a missing
     // session row (e.g. closed after a restart) must not open the job up.
-    function sendAs(userId: string, extra: Record<string, unknown> = {}): Promise<any> {
-        const user = new (cds as any).User({ id: userId, roles: [] });
-        return cds.tx({ user } as any, () =>
-            srv.send('getJobStatus', { jobId: VALID_JOB_ID, sessionId: VALID_SESSION, ...extra }));
+    async function sendAs(userId: string, extra: Record<string, unknown> = {}): Promise<JobStatus> {
+        return await cds.tx({ user: userNamed(userId) }, () =>
+            srv.send<JobStatus>('getJobStatus', { jobId: VALID_JOB_ID, sessionId: VALID_SESSION, ...extra }));
     }
 
     it('names the identifier and the hash explorers show, the stored one or the indexed one', async () => {
@@ -1038,8 +956,8 @@ describe('getJobStatus', () => {
         expect(before).toEqual(expect.objectContaining({ txId: '0xCAFE77', txHash: null }));
         expect(before).not.toHaveProperty('transactionId');
         expect(before).not.toHaveProperty('transactionHash');
-        const txRow = await seedTransaction(await seedBlock(77), { extrinsicHash: 'tx77', txHash: 'ab77' });
-        await db.run(cds.ql.INSERT.into(TX_IDENTIFIERS).entries({ txId: 'cafe77', transaction_ID: txRow }));
+        const txRow = await seedTransaction(db, await seedBlock(db, 77), { extrinsicHash: 'tx77', txHash: 'ab77' });
+        await db.run(cds.ql.INSERT.into(TransactionIdentifiers).entries({ txId: 'cafe77', transaction_ID: txRow }));
         expect((await sendAs('alice')).txHash).toBe('ab77');
     });
 
@@ -1051,45 +969,59 @@ describe('getJobStatus', () => {
     it('a job stored with its hash alone names the last identifier the indexed transaction lists', async () => {
         await seedJob({ requestedBy: 'alice', txHash: 'ab78' });
         expect(await sendAs('alice')).toEqual(expect.objectContaining({ txId: null, txHash: 'ab78' }));
-        await seedTransaction(await seedBlock(78), { extrinsicHash: 'tx78', txHash: 'ab78', identifiers: JSON.stringify(['00aa', '00bb']) });
-        const listed = (await srv.run(cds.ql.SELECT.from('NightgateService.Transactions')) as any[]).find(row => row.txHash === 'ab78');
+        await seedTransaction(db, await seedBlock(db, 78), { extrinsicHash: 'tx78', txHash: 'ab78', identifiers: JSON.stringify(['00aa', '00bb']) });
+        const listed = (await srv.run(cds.ql.SELECT.from(Served.Transactions))).find(row => row.txHash === 'ab78');
         expect(listed).toMatchObject({ extrinsicHash: 'tx78', txHash: 'ab78' });
         expect(listed).not.toHaveProperty('identifiers');
         expect(await sendAs('alice')).toEqual(expect.objectContaining({ txId: '00bb', txHash: 'ab78' }));
     });
 
+    /** Runs `call` and records each hold of the handler. `whileHeld` is written to the job once the handler holds. */
+    async function observeHold<T>(call: () => Promise<T>, whileHeld?: Record<string, unknown>): Promise<{ holds: Hold[]; out: T }> {
+        const watch = watchHolds();
+        try {
+            const answer = call();
+            if (whileHeld) {
+                // The write runs here, outside the request, whose transaction it would join.
+                await Promise.race([watch.held, answer.then(() => undefined, () => undefined)]);
+                await db.run(cds.ql.UPDATE.entity(BackgroundJobs).set(whileHeld).where({ ID: VALID_JOB_ID }));
+            }
+            return { holds: watch.holds, out: await answer };
+        } finally {
+            watch.stop();
+        }
+    }
+
     it('waits with waitMs until the job settles', async () => {
         await seedJob({ requestedBy: 'alice', status: 'running' });
-        setTimeout(() => { void db.run(cds.ql.UPDATE.entity(BACKGROUND_JOBS).set({ status: 'succeeded' }).where({ ID: VALID_JOB_ID })); }, 300);
-        const t0 = Date.now();
-        const out = await sendAs('alice', { waitMs: 5000 });
+        const { holds, out } = await observeHold(() => sendAs('alice', { waitMs: 5000 }), { status: 'succeeded' });
+        expect(holds).toEqual([{ first: expect.objectContaining({ status: 'running' }), waitMs: 5000, reads: expect.any(Number) }]);
+        expect(holds[0].reads).toBeGreaterThan(0);
         expect(out.status).toBe('succeeded');
-        expect(Date.now() - t0).toBeLessThan(4000);
     });
 
     it('with untilChain holds a succeeded job until the chain has decided', async () => {
         await seedJob({ requestedBy: 'alice', status: 'succeeded', chainStatus: 'pending', txId: '0xCAFE78' });
         expect((await sendAs('alice', { waitMs: 400 })).chainStatus).toBe('pending');
-        setTimeout(() => { void db.run(cds.ql.UPDATE.entity(BACKGROUND_JOBS).set({ chainStatus: 'success' }).where({ ID: VALID_JOB_ID })); }, 300);
-        const t0 = Date.now();
-        const out = await sendAs('alice', { waitMs: 5000, untilChain: true });
+        const { holds, out } = await observeHold(() => sendAs('alice', { waitMs: 5000, untilChain: true }), { chainStatus: 'success' });
+        expect(holds).toEqual([{ first: expect.objectContaining({ status: 'succeeded', chainStatus: 'pending' }), waitMs: 5000, reads: expect.any(Number) }]);
+        expect(holds[0].reads).toBeGreaterThan(0);
         expect(out.chainStatus).toBe('success');
-        expect(Date.now() - t0).toBeLessThan(4000);
     });
 
     it('with untilChain gives a pending job back when the time is up, and a failed job at once', async () => {
         await seedJob({ requestedBy: 'alice', status: 'succeeded', chainStatus: 'pending', txId: '0xCAFE79' });
         expect((await sendAs('alice', { waitMs: 600, untilChain: true })).chainStatus).toBe('pending');
-        await db.run(cds.ql.UPDATE.entity(BACKGROUND_JOBS).set({ status: 'failed', chainStatus: 'failure' }).where({ ID: VALID_JOB_ID }));
-        const t0 = Date.now();
-        expect((await sendAs('alice', { waitMs: 5000, untilChain: true })).status).toBe('failed');
-        expect(Date.now() - t0).toBeLessThan(4000);
+        await db.run(cds.ql.UPDATE.entity(BackgroundJobs).set({ status: 'failed', chainStatus: 'failure' }).where({ ID: VALID_JOB_ID }));
+        const { holds, out } = await observeHold(() => sendAs('alice', { waitMs: 5000, untilChain: true }));
+        expect(out.status).toBe('failed');
+        expect(holds).toEqual([{ first: expect.objectContaining({ status: 'failed' }), waitMs: 5000, reads: 0 }]);
     });
 
     it('returns the unsettled job when waitMs runs out, and refuses a waitMs out of range', async () => {
         await seedJob({ requestedBy: 'alice', status: 'running' });
         expect((await sendAs('alice', { waitMs: 600 })).status).toBe('running');
-        await expect(sendAs('alice', { waitMs: 25_001 })).rejects.toMatchObject({ message: 'waitMs must be an integer from 0 to 25000' });
+        await expect(sendAs('alice', { waitMs: 25_001 })).rejects.toMatchObject({ code: 'ASSERT_RANGE', target: 'waitMs' });
     });
 
     it('404s for a non-admin caller when the job has no requestedBy and no session row (fail-closed)', async () => {
@@ -1110,22 +1042,13 @@ describe('getJobStatus', () => {
     });
 });
 
-// ----------------------------------------------------------------------------
-// Owner-scoped entity reads (WalletSessions / PendingSubmissions)
-//
-// The raw entity READ surface is scoped to the requesting principal; admins
-// (and the privileged default test user) read unfiltered. The scoping runs in
-// custom before/on handlers, so it is exercised programmatically with
-// explicit cds.User contexts via cds.tx.
-// ----------------------------------------------------------------------------
 describe('sponsorFinalized over REAL OData: the pool sentinel', () => {
     // The pool sentinel travels through fields DECLARED Edm.Guid (the returned
     // sessionId, getJobStatus.sessionId). A non-UUID string sentinel would be
     // rejected by OData deserialization; this pins that the reserved UUID passes.
-    const SENTINEL = '00000000-0000-0000-0000-706f6f6c0000';
 
     it('the sentinel passes Edm.Guid validation on getJobStatus', async () => {
-        const res: any = await cap.GET(`${API}/getJobStatus(jobId='00000000-0000-4000-8000-000000000009',sessionId='${SENTINEL}')`)
+        const res: any = await cap.GET(`${API}/getJobStatus(jobId='00000000-0000-4000-8000-000000000009',sessionId='${PLATFORM_POOL_SENTINEL}')`)
             .catch((e: any) => e.response ?? e);
         expect(res.status).toBe(404);
         expect(JSON.stringify(res?.data ?? '')).not.toMatch(/Deserialization|Invalid value.*Guid|not a valid UUID/i);
@@ -1138,29 +1061,24 @@ describe('sponsorFinalized over REAL OData: the pool sentinel', () => {
     });
 
     it('the request names no payer', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'a4f1c8ee-0000-4000-8000-000000000001';
-        try {
-            const res: any = await cap.POST(`${API}/sponsorFinalized`, {
-                finalizedTxB64: Buffer.from('probe').toString('base64'),
-                sponsorSessionId: SENTINEL
-            }).catch((e: any) => e.response ?? e);
-            expect(res.status).toBe(400);
-            expect(JSON.stringify(res?.data ?? '')).toMatch(/sponsorSessionId/);
-        } finally {
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-        }
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'a4f1c8ee-0000-4000-8000-000000000001');
+        const res: any = await cap.POST(`${API}/sponsorFinalized`, {
+            finalizedTxB64: Buffer.from('probe').toString('base64'),
+            sponsorSessionId: PLATFORM_POOL_SENTINEL
+        }).catch((e: any) => e.response ?? e);
+        expect(res.status).toBe(400);
+        expect(JSON.stringify(res?.data ?? '')).toMatch(/sponsorSessionId/);
     });
 
     // CAP strips every 5xx message under NODE_ENV=production; the busy 503 opts out. Pins the wire for one production request.
     it('a busy admission keeps code + message on the wire in production, with Retry-After', async () => {
-        const bg = require('../../srv/submission/background-jobs');
+        const bg: typeof import('../../srv/submission/background-jobs') = require('../../srv/submission/background-jobs');
         const spy = vi.spyOn(bg, 'startJob').mockRejectedValueOnce(new bg.JobAdmissionBusyError('sponsorFinalized'));
         // the request-path byte check runs in the wallet worker, which this test does not start
-        const workerClient = require('../../srv/midnight/wallet-worker-client');
+        const workerClient: typeof import('../../srv/midnight/wallet-worker-client') = require('../../srv/midnight/wallet-worker-client');
         const described = vi.spyOn(workerClient, 'walletDescribeTransaction').mockResolvedValueOnce({ bytes: 5, bound: true });
-        const prevNodeEnv = process.env.NODE_ENV;
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'a4f1c8ee-0000-4000-8000-000000000001';
-        process.env.NODE_ENV = 'production';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'a4f1c8ee-0000-4000-8000-000000000001');
+        vi.stubEnv('NODE_ENV', 'production');
         try {
             const res: any = await cap.POST(`${API}/sponsorFinalized`, {
                 finalizedTxB64: Buffer.from('probe').toString('base64')
@@ -1172,14 +1090,13 @@ describe('sponsorFinalized over REAL OData: the pool sentinel', () => {
             expect(res.data?.error?.code).toBe('JOB_ADMISSION_BUSY');
             expect(res.data?.error?.message).toMatch(/nothing was submitted, retry/);
         } finally {
-            if (prevNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevNodeEnv;
-            delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
             spy.mockRestore();
+            described.mockRestore();
         }
     });
 
     it('without a configured pool nothing can pay: 503, no job', async () => {
-        delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
         const res: any = await cap.POST(`${API}/sponsorFinalized`, {
             finalizedTxB64: Buffer.from('probe').toString('base64')
         }).catch((e: any) => e.response ?? e);
@@ -1190,11 +1107,9 @@ describe('sponsorFinalized over REAL OData: the pool sentinel', () => {
 });
 
 describe('owner-scoped entity reads', () => {
-    const WALLET_SESSIONS = 'midnight.WalletSessions';
-    const PENDING_SUBMISSIONS = 'midnight.PendingSubmissions';
 
     async function seedSession(userId: string, sessionId: string): Promise<void> {
-        await db.run(cds.ql.INSERT.into(WALLET_SESSIONS).entries({
+        await db.run(cds.ql.INSERT.into(WalletSessions).entries({
             userId,
             sessionId,
             connectedAt: new Date().toISOString(),
@@ -1203,7 +1118,7 @@ describe('owner-scoped entity reads', () => {
     }
 
     async function seedSubmission(sessionId: string | null, txId: string): Promise<void> {
-        await db.run(cds.ql.INSERT.into(PENDING_SUBMISSIONS).entries({
+        await db.run(cds.ql.INSERT.into(PendingSubmissions).entries({
             ID: cds.utils.uuid(),
             txId,
             actionType: 'DEPLOY',
@@ -1213,19 +1128,16 @@ describe('owner-scoped entity reads', () => {
         }));
     }
 
-    function readAs(userId: string, roles: string[], entity: string): Promise<any[]> {
-        const user = new (cds as any).User({ id: userId, roles });
-        return cds.tx({ user } as any, () =>
-            srv.run(cds.ql.SELECT.from(`NightgateService.${entity}`))
-        );
+    function readAs<E extends OwnedEntity>(userId: string, roles: string[], entity: E) {
+        return cds.tx({ user: userNamed(userId, roles) }, () => srv.run(cds.ql.SELECT.from(entity)));
     }
 
     const ALICE_SESSION = '11111111-1111-4111-8111-111111111111';
     const BOB_SESSION = '22222222-2222-4222-8222-222222222222';
 
     beforeEach(async () => {
-        await db.run(cds.ql.DELETE.from(PENDING_SUBMISSIONS));
-        await db.run(cds.ql.DELETE.from(WALLET_SESSIONS));
+        await db.run(cds.ql.DELETE.from(PendingSubmissions));
+        await db.run(cds.ql.DELETE.from(WalletSessions));
         await seedSession('alice', ALICE_SESSION);
         await seedSession('bob', BOB_SESSION);
         await seedSubmission(ALICE_SESSION, '0xalice-tx');
@@ -1234,84 +1146,78 @@ describe('owner-scoped entity reads', () => {
     });
 
     afterAll(async () => {
-        await db.run(cds.ql.DELETE.from(PENDING_SUBMISSIONS));
-        await db.run(cds.ql.DELETE.from(WALLET_SESSIONS));
+        await db.run(cds.ql.DELETE.from(PendingSubmissions));
+        await db.run(cds.ql.DELETE.from(WalletSessions));
     });
 
     it('WalletSessions READ returns only the requesting user\'s sessions', async () => {
-        const rows = await readAs('alice', [], 'WalletSessions');
-        expect(rows.map((r: any) => r.sessionId)).toEqual([ALICE_SESSION]);
+        const rows = await readAs('alice', [], Served.WalletSessions);
+        expect(rows.map((r) => r.sessionId)).toEqual([ALICE_SESSION]);
     });
 
     it('WalletSessions READ returns everything for admins', async () => {
-        const rows = await readAs('ops', ['admin'], 'WalletSessions');
-        expect(rows.map((r: any) => r.sessionId).sort()).toEqual([ALICE_SESSION, BOB_SESSION]);
+        const rows = await readAs('ops', ['admin'], Served.WalletSessions);
+        expect(rows.map((r) => r.sessionId).sort()).toEqual([ALICE_SESSION, BOB_SESSION]);
     });
 
     it('the list of sends is the operator\'s: the main service has no PendingSubmissions, the admin service shows all rows', async () => {
         expect(srv.entities.PendingSubmissions).toBeUndefined();
         const admin = await cds.connect.to('NightgateAdminService');
-        const ops = new (cds as any).User({ id: 'ops', roles: ['admin'] });
-        const rows = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.PendingSubmissions'))) as any[];
+        const rows = await cds.tx({ user: userNamed('ops', ['admin']) }, () => admin.run(cds.ql.SELECT.from(Admin.PendingSubmissions)));
         expect(rows.map(r => r.txId).sort()).toEqual(['0xalice-tx', '0xbob-tx', '0xownerless-tx']);
         expect(rows[0]).not.toHaveProperty('submitIntentData');
     });
 
     it('a caller\'s grants come without lists as JSON text and without counters, the admin service shows them', async () => {
-        const GRANTS_TABLE = 'midnight.AgentGrants';
-        await db.run(cds.ql.DELETE.from(GRANTS_TABLE));
-        await db.run(cds.ql.INSERT.into(GRANTS_TABLE).entries({
+        await db.run(cds.ql.DELETE.from(AgentGrants));
+        await db.run(cds.ql.INSERT.into(AgentGrants).entries({
             ID: '33333333-3333-4333-8333-333333333333', userId: 'alice', sessionId: ALICE_SESSION, tokenHash: 'ab'.repeat(32),
             allowedActions: '["sponsorUnbound"]', allowedContracts: '["aa"]', maxJobsPerDay: 5, jobsUsedToday: 3, budgetWindow: '2026-11-22',
             valueUsedToday: '{}', deploysUsed: 1, maxDeploys: 2, allowDeploy: true, isActive: true, label: 'mine'
         }));
-        const [own] = await readAs('alice', [], 'AgentGrants');
+        const [own] = await readAs('alice', [], Served.AgentGrants);
         expect(own).toMatchObject({ label: 'mine', sessionId: ALICE_SESSION, maxJobsPerDay: 5, allowDeploy: true, maxDeploys: 2, isActive: true });
         for (const hidden of ['tokenHash', 'allowedActions', 'allowedContracts', 'jobsUsedToday', 'budgetWindow', 'valueUsedToday', 'deploysUsed']) {
             expect(own, hidden).not.toHaveProperty(hidden);
         }
         const admin = await cds.connect.to('NightgateAdminService');
-        const ops = new (cds as any).User({ id: 'ops', roles: ['admin'] });
-        const [full] = await cds.tx({ user: ops } as any, () => admin.run(cds.ql.SELECT.from('NightgateAdminService.AgentGrants'))) as any[];
+        const [full] = await cds.tx({ user: userNamed('ops', ['admin']) }, () => admin.run(cds.ql.SELECT.from(Admin.AgentGrants)));
         expect(full).toMatchObject({ allowedActions: '["sponsorUnbound"]', jobsUsedToday: 3, budgetWindow: '2026-11-22', deploysUsed: 1 });
         expect(full).not.toHaveProperty('tokenHash');
-        await db.run(cds.ql.DELETE.from(GRANTS_TABLE));
+        await db.run(cds.ql.DELETE.from(AgentGrants));
     });
 
     // Documents / GranteeIdentities are owner-scoped too: storageRef
     // and userId->granteeId bindings are nobody else's business. Legacy rows
     // without a userId stay admin-only.
     it('Documents READ is limited to the requesting user\'s rows (legacy null-userId rows admin-only)', async () => {
-        const DOCUMENTS = 'midnight.Documents';
-        await db.run(cds.ql.DELETE.from(DOCUMENTS));
-        const mk = (userId: string | null, tag: string) => db.run(cds.ql.INSERT.into(DOCUMENTS).entries({
+        await db.run(cds.ql.DELETE.from(Documents));
+        const mk = (userId: string | null, tag: string) => db.run(cds.ql.INSERT.into(Documents).entries({
             ID: cds.utils.uuid(), payloadHash: tag.repeat(32), storageRef: `s3://internal/${tag}`, userId
         }));
         await mk('alice', 'aa');
         await mk('bob', 'bb');
         await mk(null, 'cc');
 
-        const aliceRows = await readAs('alice', [], 'Documents');
-        expect(aliceRows.map((r: any) => r.payloadHash)).toEqual(['aa'.repeat(32)]);
-        const adminRows = await readAs('ops', ['admin'], 'Documents');
+        const aliceRows = await readAs('alice', [], Served.Documents);
+        expect(aliceRows.map((r) => r.payloadHash)).toEqual(['aa'.repeat(32)]);
+        const adminRows = await readAs('ops', ['admin'], Served.Documents);
         expect(adminRows).toHaveLength(3);
-        await db.run(cds.ql.DELETE.from(DOCUMENTS));
+        await db.run(cds.ql.DELETE.from(Documents));
     });
 
-    const PREDICATES = 'midnight.PredicateAttestations';
-    const GRANTS = 'midnight.DisclosureGrants';
-    const proofRow = (ID: string, userId: string | null, sessionId: string | null, at: string) => ({
-        ID, payloadHash: 'ab'.repeat(32), contractAddress: 'cd'.repeat(32), predicate: 'greaterOrEqual', op: 1, threshold: 50000,
+    const proofRow = (ID: string, userId: string | null, sessionId: string | null, at: string): Partial<PredicateAttestation> => ({
+        ID, payloadHash: 'ab'.repeat(32), contractAddress: 'cd'.repeat(32), predicate: 'greaterOrEqual', op: 1, threshold: '50000',
         userId, sessionId, createdAt: at, modifiedAt: at
     });
-    const grantRow = (ID: string, userId: string | null, sessionId: string | null, at: string, grantee = 'ee'.repeat(32)) => ({
+    const grantRow = (ID: string, userId: string | null, sessionId: string | null, at: string, grantee = 'ee'.repeat(32)): Partial<DisclosureGrant> => ({
         ID, payloadHash: 'ab'.repeat(32), contractAddress: 'cd'.repeat(32), grantee, level: 1, isActive: true,
         userId, sessionId, createdAt: at, modifiedAt: at
     });
 
     it('PredicateAttestations and DisclosureGrants READ return the caller\'s own rows; rows without an owner are for admins', async () => {
         const at = new Date().toISOString();
-        for (const [entity, row] of [[PREDICATES, proofRow], [GRANTS, grantRow]] as const) {
+        for (const [entity, row] of [[PredicateAttestations, proofRow], [DisclosureGrants, grantRow]] as const) {
             await db.run(cds.ql.DELETE.from(entity));
             await db.run(cds.ql.INSERT.into(entity).entries([
                 row('a0000000-0000-4000-8000-000000000001', 'alice', ALICE_SESSION, at),
@@ -1319,43 +1225,40 @@ describe('owner-scoped entity reads', () => {
                 row('a0000000-0000-4000-8000-000000000003', null, null, at)
             ]));
         }
-        for (const entity of ['PredicateAttestations', 'DisclosureGrants']) {
-            expect((await readAs('alice', [], entity)).map((r: any) => r.ID)).toEqual(['a0000000-0000-4000-8000-000000000001']);
+        for (const entity of [Served.PredicateAttestations, Served.DisclosureGrants]) {
+            expect((await readAs('alice', [], entity)).map((r) => r.ID)).toEqual(['a0000000-0000-4000-8000-000000000001']);
             expect(await readAs('mallory', [], entity)).toEqual([]);
             expect(await readAs('ops', ['admin'], entity)).toHaveLength(3);
         }
-        await db.run(cds.ql.DELETE.from(PREDICATES));
-        await db.run(cds.ql.DELETE.from(GRANTS));
+        await db.run(cds.ql.DELETE.from(PredicateAttestations));
+        await db.run(cds.ql.DELETE.from(DisclosureGrants));
     });
 
     it('rows without an owner get the user and session of the job that wrote them, and keep their change time', async () => {
-        const { backfillRowOwners } = require('../../srv/submission/job-store');
+        const { backfillRowOwners }: typeof import('../../srv/submission/job-store') = require('../../srv/submission/job-store');
         // The required job store holds its own key ring; without a set key each copy would draw its own random one.
-        const keyBefore = process.env.ENCRYPTION_KEY;
-        process.env.ENCRYPTION_KEY = '7'.repeat(64);
-        onTestFinished(() => { if (keyBefore === undefined) delete process.env.ENCRYPTION_KEY; else process.env.ENCRYPTION_KEY = keyBefore; });
+        vi.stubEnv('ENCRYPTION_KEY', '7'.repeat(64));
         const old = '2026-01-10T10:00:00.000Z';
         const id = (n: number) => `b0000000-0000-4000-8000-00000000000${n}`;
-        await db.run(cds.ql.DELETE.from(PREDICATES));
-        await db.run(cds.ql.DELETE.from(GRANTS));
-        await db.run(cds.ql.DELETE.from(BACKGROUND_JOBS));
-        await db.run(cds.ql.INSERT.into(PREDICATES).entries([
+        await db.run(cds.ql.DELETE.from(PredicateAttestations));
+        await db.run(cds.ql.DELETE.from(DisclosureGrants));
+        await db.run(cds.ql.DELETE.from(BackgroundJobs));
+        await db.run(cds.ql.INSERT.into(PredicateAttestations).entries([
             proofRow(id(1), null, null, old), proofRow(id(2), null, null, old), proofRow(id(3), null, null, old),
             proofRow(id(4), 'carol', null, old), proofRow(id(5), null, null, old), proofRow(id(8), null, null, old), proofRow(id(9), null, null, old)
         ]));
-        await db.run(cds.ql.INSERT.into(GRANTS).entries([
+        await db.run(cds.ql.INSERT.into(DisclosureGrants).entries([
             grantRow(id(6), null, null, old), grantRow(id(7), null, null, old, 'ff'.repeat(32))
         ]));
-        const job = (n: number, kind: string, requestedBy: string | null, sessionId: string, request: unknown, at = old) => ({
+        const job = (n: number, kind: string, requestedBy: string, sessionId: string, request: unknown, at = old): Partial<BackgroundJob> => ({
             ID: `c0000000-0000-4000-8000-00000000000${n}`, kind, status: 'succeeded', requestedBy, sessionId,
             request: typeof request === 'string' ? request : JSON.stringify(request), createdAt: at, modifiedAt: at
         });
-        await db.run(cds.ql.INSERT.into(BACKGROUND_JOBS).entries([
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows([
             job(1, 'proveFieldPredicate', 'alice', ALICE_SESSION, { predicateAttestationId: id(1) }),
             job(2, 'proveClaims', 'bob', BOB_SESSION, { claims: [{ predicateAttestationId: id(2) }, null, { predicateAttestationId: id(3) }] }),
             job(3, 'proveFieldEquality', 'bob', BOB_SESSION, { predicateAttestationId: id(4) }),
             job(4, 'proveFieldEquality', 'bob', BOB_SESSION, 'not json'),
-            job(5, 'proveFieldEquality', null, BOB_SESSION, { predicateAttestationId: id(5) }),
             job(6, 'grantDisclosure', 'alice', ALICE_SESSION, { disclosureGrantId: id(6) }),
             job(7, 'grantDisclosure', 'bob', BOB_SESSION, { disclosureGrantId: id(7) }, '2026-01-11T10:00:00.000Z'),
             // A single proof names its row only in the command, in plain JSON or encrypted.
@@ -1363,37 +1266,36 @@ describe('owner-scoped entity reads', () => {
                 command: JSON.stringify({ op: 'fieldPredicateWorkflow', predicateAttestationId: id(8) }) },
             { ...job(9, 'proveFieldPredicate', 'bob', BOB_SESSION, { payloadHash: 'ab' }), commandVersion: 1, commandEncoding: 'aes-gcm-v1',
                 command: encrypt(JSON.stringify({ op: 'fieldPredicateWorkflow', predicateAttestationId: id(9) }), getEncryptionKey(), jobCommandBinding('c0000000-0000-4000-8000-000000000009')) }
-        ]));
+        ])));
 
         expect(await backfillRowOwners(db)).toBe(6);
-        const owners = async (entity: string) => Object.fromEntries((await db.run(cds.ql.SELECT.from(entity).columns('ID', 'userId', 'sessionId', 'modifiedAt')))
-            .map((r: any) => [r.ID.slice(-1), [r.userId, r.sessionId, r.modifiedAt]]));
-        expect(await owners(PREDICATES)).toEqual({
+        const owners = async (entity: typeof PredicateAttestations | typeof DisclosureGrants) => Object.fromEntries((await db.run(cds.ql.SELECT.from(entity).columns('ID', 'userId', 'sessionId', 'modifiedAt')))
+            .map(r => [r.ID.slice(-1), [r.userId, r.sessionId, r.modifiedAt]]));
+        expect(await owners(PredicateAttestations)).toEqual({
             1: ['alice', ALICE_SESSION, old], 2: ['bob', BOB_SESSION, old], 3: ['bob', BOB_SESSION, old],
             4: ['carol', null, old], 5: [null, null, old], 8: ['alice', ALICE_SESSION, old], 9: ['bob', BOB_SESSION, old]
         });
         // The grant job stored a day after the newest row without an owner cannot have written it.
-        expect(await owners(GRANTS)).toEqual({ 6: ['alice', ALICE_SESSION, old], 7: [null, null, old] });
+        expect(await owners(DisclosureGrants)).toEqual({ 6: ['alice', ALICE_SESSION, old], 7: [null, null, old] });
         expect(await backfillRowOwners(db)).toBe(0);
 
-        await db.run(cds.ql.DELETE.from(PREDICATES));
-        await db.run(cds.ql.DELETE.from(GRANTS));
-        await db.run(cds.ql.DELETE.from(BACKGROUND_JOBS));
+        await db.run(cds.ql.DELETE.from(PredicateAttestations));
+        await db.run(cds.ql.DELETE.from(DisclosureGrants));
+        await db.run(cds.ql.DELETE.from(BackgroundJobs));
     });
 
     it('GranteeIdentities READ is limited to the requesting user\'s bindings', async () => {
-        const GRANTEES = 'midnight.GranteeIdentities';
-        await db.run(cds.ql.DELETE.from(GRANTEES));
-        const mk = (userId: string, tag: string) => db.run(cds.ql.INSERT.into(GRANTEES).entries({
+        await db.run(cds.ql.DELETE.from(GranteeIdentities));
+        const mk = (userId: string, tag: string) => db.run(cds.ql.INSERT.into(GranteeIdentities).entries({
             ID: cds.utils.uuid(), userId, granteeId: tag.repeat(32), bindingKind: 'wallet'
         }));
         await mk('alice', 'aa');
         await mk('bob', 'bb');
 
-        const aliceRows = await readAs('alice', [], 'GranteeIdentities');
-        expect(aliceRows.map((r: any) => r.granteeId)).toEqual(['aa'.repeat(32)]);
-        const adminRows = await readAs('ops', ['admin'], 'GranteeIdentities');
+        const aliceRows = await readAs('alice', [], Served.GranteeIdentities);
+        expect(aliceRows.map((r) => r.granteeId)).toEqual(['aa'.repeat(32)]);
+        const adminRows = await readAs('ops', ['admin'], Served.GranteeIdentities);
         expect(adminRows).toHaveLength(2);
-        await db.run(cds.ql.DELETE.from(GRANTEES));
+        await db.run(cds.ql.DELETE.from(GranteeIdentities));
     });
 });

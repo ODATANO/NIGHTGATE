@@ -1,5 +1,7 @@
 /** In-memory sliding window rate limiter. */
 
+import { MARKER_PRINCIPALS } from './agent-token-transport';
+
 interface RateLimiterOptions {
     windowMs: number;
     /** A function is read on every check, so a changed setting applies without a restart. */
@@ -26,8 +28,6 @@ function groupOf(key: string): string {
     const i = key.indexOf(':');
     return i < 0 ? key : key.slice(0, i);
 }
-
-import { MARKER_PRINCIPALS } from './agent-token-transport';
 
 /** The request fields a rate-limit key is built from. A CAP request fits, and so does a plain test object. */
 export interface RateKeySource {

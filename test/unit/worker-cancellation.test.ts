@@ -1,7 +1,4 @@
-/**
- * Caller cancellation inside the wallet worker: wait points stop once the caller
- * cancelled, never after the submit intent, and never outside an RPC.
- */
+/** Cancellation in the wallet worker: wait points stop once the caller cancelled, never after the submit intent, never outside an RPC. */
 import { describe, it, expect } from 'vitest';
 import {
     runInRpcScope, throwIfRpcCancelled, rpcCancellation, markIntentAnnounced, RpcCancelledError

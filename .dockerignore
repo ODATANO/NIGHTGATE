@@ -12,8 +12,8 @@ db/walletstate-*.json
 **/*.sqlite
 **/*.sqlite-shm
 **/*.sqlite-wal
-# recursive: a real .env next to deploy templates (deploy/contabo/) must
-# never enter the context either; only the committed examples are allowed in
+# recursive: a real .env in any directory must never enter the context;
+# only the committed examples are allowed in
 **/.env
 **/.env.*
 !**/.env.example
@@ -27,18 +27,12 @@ test
 # catch logs in subdirectories, e.g. local serve logs under db/
 **/*.log
 npm-debug.log*
-# local experiments and deploy-time copies of foreign contracts (see .gitignore)
+# local experiments (see .gitignore)
 scratch
-contracts/ping
-contracts/mint
-contracts/mint2
-contracts/mint3
-contracts/mint4
 OPERATIONS.local.md
-# never part of the image: the generated client package, deployment
-# templates, CI definitions and local one-off scripts
+# never part of the image: the generated client package, CI definitions
+# and local one-off scripts
 packages
-deploy
 .github
 scripts/zz-*
 # local notes, agent files, wallet files and one-off probes (all gitignored) stay out of every image

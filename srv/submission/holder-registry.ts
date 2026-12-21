@@ -1,10 +1,9 @@
 // Reads the holder-registry contract, where a token holder registers a claim key. Showing the secret behind that key proves holding the token.
 // Decoding the state runs in wasm, so this module does not import `@sap/cds` and runs in the decode worker.
-// SPDX-License-Identifier: Apache-2.0
 import { holderClaimKey, holderEntry as kitHolderEntry, hexToBytes32 } from '@odatano/contract-kit';
 import { importArtifact } from './artifact-import';
 import { buildPublicDataProvider, queryLedger9ContractState } from '../midnight/public-data-provider';
-import { refusedByRuntime, type ContractArtifact } from './predicate-state';
+import { refusedByRuntime } from './predicate-state';
 
 export const HOLDER_REGISTRY_REF = 'holder-registry';
 export { holderClaimKey };
@@ -13,9 +12,15 @@ export interface HolderRegistryLedger {
     holders: { member(key: Uint8Array): boolean };
 }
 
+/** The parts of the compiled holder registry that the reads use. */
+interface HolderRegistryArtifact {
+    ledger: (state: unknown) => Partial<HolderRegistryLedger>;
+    pureCircuits: Parameters<typeof kitHolderEntry>[0];
+}
+
 /** The registry entry for a token type and claim key, computed by the contract's own code. */
-export function holderEntry(artifact: Pick<ContractArtifact<unknown>, 'pureCircuits'>, tokenType: string, claimKeyHex: string): string {
-    return kitHolderEntry(artifact.pureCircuits as Parameters<typeof kitHolderEntry>[0], tokenType, claimKeyHex);
+export function holderEntry(artifact: Pick<HolderRegistryArtifact, 'pureCircuits'>, tokenType: string, claimKeyHex: string): string {
+    return kitHolderEntry(artifact.pureCircuits, tokenType, claimKeyHex);
 }
 
 export interface HolderRegistrationQuery {
@@ -36,7 +41,7 @@ export interface HolderRegistration {
 /** Null when the contract has no state yet, or when the address holds another contract than a holder registry. */
 export async function readHolderRegistration(q: HolderRegistrationQuery): Promise<HolderRegistration | null> {
     const publicData = await buildPublicDataProvider(q.contractProvidersConfig);
-    const artifact = await importArtifact(q.artifactPath, q.artifactDigest) as ContractArtifact<Partial<HolderRegistryLedger>>;
+    const artifact = await importArtifact(q.artifactPath, q.artifactDigest) as HolderRegistryArtifact;
     const state = await queryLedger9ContractState(publicData, q.contractAddress);
     if (!state) return null;
     const entry = holderEntry(artifact, q.tokenType, q.claimKey);

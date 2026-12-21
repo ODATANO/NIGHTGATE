@@ -1,20 +1,5 @@
-// Anchor a document on Midnight under YOUR identity, with a sponsor paying the
-// fee. This is the whole integration: no server of your own, no indexer, no
-// proof server, no Docker, no database.
-//
-//   npm install @odatano/nightgate-tx
+// Anchors a document on Midnight under your identity. A sponsor pays the fee, and nothing else runs on your side.
 //   NIGHTGATE_URL=https://<gateway> ODATANO_KEY=oda_... VAULT=... SEED_HEX=... node anchor.mjs ./mydoc.json
-//
-// What happens:
-//   1. your seed -> your attester id, locally
-//   2. the document is hashed locally (nothing about it is sent anywhere)
-//   3. the transaction is built, PROVEN and signed locally; the chain is read through the API
-//   4. only ~5 KB of transaction goes to the sponsor, which pays the dust and submits
-//   5. the identifier resolves to the hash explorers show
-//
-// Verification needs nothing at all: the public verify route takes no key.
-//
-// SPDX-License-Identifier: Apache-2.0
 
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -39,7 +24,7 @@ if (!BASE || !KEY || !VAULT || !SEED_HEX || !file) {
 const api = KEY.startsWith('ngat_') ? { baseUrl: BASE, agentToken: KEY } : { baseUrl: BASE, token: KEY };
 const ng = connect(api);
 
-// 1 + 2: identity and document hash, both local.
+// 1 + 2: your seed gives your attester id, and the document is hashed here. Nothing about it is sent anywhere.
 const document = await readFile(file);
 const payloadHash = createHash('sha256').update(document).digest('hex');
 const metadataHash = createHash('sha256').update(JSON.stringify({ file, at: new Date().toISOString() })).digest('hex');
@@ -54,7 +39,7 @@ const builder = await createTxBuilder({
     zkConfigBaseUrl: `${BASE}/zk-config/attestation-vault-32`,
     contractClass: Contract,
     contractName: 'attestation-vault-32',
-    onProgress: e => e.phase === 'zk-assets' && console.log('fetching prover keys (first run only)...')
+    onProgress: e => e.phase === 'zk-asset' && e.fetched === 1 && console.log('fetching prover keys (first run only)...')
 });
 console.log(`attester id : ${builder.attesterId}`);
 console.log(`payload hash: ${payloadHash}`);
@@ -65,7 +50,7 @@ try {
     const { unboundTxB64, serializedBytes } = await builder.buildSponsorable({ contractAddress: VAULT, call, bind: false });
     console.log(`built locally: ${serializedBytes} bytes (nothing submitted yet)`);
 
-    // 4: hand over the bytes; sponsorUnbound starts the job and waits for its result. `chainStatus` says whether the chain confirmed it.
+    // 4: hand over about 5 KB; the sponsor pays the dust and submits. `chainStatus` of the result says whether the chain confirmed it.
     const job = await ng.sponsorUnbound({ unboundTxB64, idempotencyKey: `anchor-${payloadHash}` });
     console.log(`anchored, identifier ${job.txId}`);
 

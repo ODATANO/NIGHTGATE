@@ -1,18 +1,13 @@
-/**
- * SPDX-License-Identifier: Apache-2.0
- */
 import cds from '@sap/cds';
 import { JOB_KINDS, jobKindOp, jobKindsOf } from '../submission/job-kinds';
 import { WalletSessions, type WalletSession, type BackgroundJob } from '#cds-models/midnight';
 import { getEncryptionKey, decrypt } from '../utils/crypto';
 import { walletSessionViewingKeyBinding, walletSessionSeedBinding } from '../utils/envelope-bindings';
-import { evictWalletFacade } from '../submission/wallet-facade-builder';
+import { evictWalletFacade, getOrBuildWalletFacade } from '../submission/wallet-facade-builder';
 import { withKeyedLock } from '../utils/keyed-lock';
-import { deriveAccountId, deriveStoragePassword } from '../submission/wallet-material-factory';
-import { registerNightUtxosForDust, deregisterNightUtxosFromDust } from '../submission/dust-registration';
-import { sendToken } from '../submission/token-ops';
-import { getOrBuildWalletFacade } from '../submission/wallet-facade-builder';
-import { walletWaitForSyncedState } from '../midnight/wallet-worker-client';
+import { deriveAccountId, deriveStoragePassword, forgetSessionDerivations } from '../submission/wallet-material-factory';
+import { forgetSponsorAccounts } from '../submission/sponsor-sync-gate';
+import { walletWaitForSyncedState, walletRegisterDustGeneration, walletDeregisterDustGeneration, walletTransferToken } from '../midnight/wallet-worker-client';
 import { resolveNightgateRuntimeConfig, getNightgateConfig } from '../utils/nightgate-config';
 import { runWithoutAmbientTx } from '../submission/background-jobs';
 import { reportExternalExecution, reportBroadcastOn, reportSubmissionRejectedOn } from '../submission/job-execution-context';
@@ -21,7 +16,9 @@ import { resolveFeeSponsor, ensureFeeSponsorFacade } from '../submission/fee-spo
 import { isSessionExpired } from '../utils/session-expiry';
 import { configMs } from '../utils/config';
 import type { DbRunner, Row } from '../utils/db-types';
-import { SessionNotFoundError, errorMessage, type NightgateError } from '../utils/errors';
+import { SessionNotFoundError, errorMessage, signingKeyMissing, type NightgateError } from '../utils/errors';
+import { receiverKind } from '../utils/midnight-address';
+import type { BackgroundJobReconciliationFinalizer } from '../submission/job-registry';
 
 const { SELECT } = cds.ql;
 const log = cds.log('nightgate:sessions');
@@ -31,28 +28,39 @@ const PREWARM_SYNC_TIMEOUT_MS = configMs('NIGHTGATE_PREWARM_SYNC_TIMEOUT_MS');
 
 const PREWARM_STALL_MS = configMs('NIGHTGATE_PREWARM_STALL_MS');
 
-type WalletCommand =
+/** The command a wallet job stores. A send without an expiry stores `ttlIso` as null. */
+export type WalletCommand =
     | { op: 'prewarm' }
     | { op: 'registerDust'; dustReceiverAddress?: string }
     | { op: 'deregisterDust'; sponsorSessionId?: string }
-    | { op: 'sendToken'; receiverAddress: string; amount: string; ttlIso?: string; tokenType?: string };
+    | { op: 'sendToken'; receiverAddress: string; amount: string; ttlIso?: string | null; tokenType?: string };
+type SendTokenCommand = Extract<WalletCommand, { op: 'sendToken' }>;
 
 export const WALLET_COMMAND_KINDS: readonly string[] = jobKindsOf('wallet');
 
+const WALLET_OPS: Readonly<Record<WalletCommand['op'], true>> = { prewarm: true, registerDust: true, deregisterDust: true, sendToken: true };
+
+/** True for a stored command with a wallet `op`. A send also needs its receiver and amount as text. */
+function isWalletCommand(raw: unknown): raw is WalletCommand {
+    if (typeof raw !== 'object' || raw === null || !('op' in raw) || typeof raw.op !== 'string') return false;
+    if (!Object.prototype.hasOwnProperty.call(WALLET_OPS, raw.op)) return false;
+    if (raw.op !== 'sendToken') return true;
+    return 'receiverAddress' in raw && typeof raw.receiverAddress === 'string' && 'amount' in raw && typeof raw.amount === 'string';
+}
+
 export async function executeWalletCommand(raw: unknown, job: BackgroundJob, db: DbRunner): Promise<unknown> {
-    const command = raw as WalletCommand;
-    if (!command || typeof command.op !== 'string' || !job.sessionId || !job.requestedBy) {
+    if (!isWalletCommand(raw)) {
         throw new Error(`Invalid persisted wallet command for job ${job.ID}`);
     }
+    const command = raw;
     if (job.commandVersion !== 1 || JOB_KINDS[job.kind]?.executor !== 'wallet' || jobKindOp(job.kind) !== command.op) {
         throw new Error(`Persisted command ${job.kind} v${job.commandVersion} has incompatible operation '${command.op}'`);
     }
     const session = await db.run(
         SELECT.one.from(WalletSessions).where({ sessionId: job.sessionId, isActive: true, userId: job.requestedBy })
     );
-    if (!session) throw new SessionNotFoundError(job.sessionId);
-    if (isSessionExpired(job.sessionId, session.expiresAt)) throw new Error('Session expired');
-    if (!session.encryptedViewingKey || !session.encryptedSeedKey) throw new Error('Session no longer has signing material');
+    if (!session || !session.encryptedViewingKey || isSessionExpired(job.sessionId, session.expiresAt)) throw new SessionNotFoundError(job.sessionId);
+    if (!session.encryptedSeedKey) throw signingKeyMissing();
 
     const encKey = getEncryptionKey();
     const viewingKey = decrypt(session.encryptedViewingKey, encKey, walletSessionViewingKeyBinding(session.sessionId));
@@ -89,7 +97,7 @@ export async function executeWalletCommand(raw: unknown, job: BackgroundJob, db:
                     await reportSubmissionRejectedOn(db, { txId: rejected });
                     announced = null;
                 } catch (e) {
-                    cds.log('nightgate').warn(`rejected identifier ${rejected.slice(0, 16)} could not be taken off job ${job.ID}; it stays for reconciliation: ${errorMessage(e)}`);
+                    log.warn(`rejected identifier ${rejected.slice(0, 16)} could not be taken off job ${job.ID}; it stays for reconciliation: ${errorMessage(e)}`);
                 }
             }
             throw err;
@@ -97,11 +105,10 @@ export async function executeWalletCommand(raw: unknown, job: BackgroundJob, db:
     };
     if (command.op === 'registerDust') {
         await reportExternalExecution({});
-        const result = await withRejectBookkeeping(() => registerNightUtxosForDust({
-            cacheKey: accountId,
-            dustReceiverAddress: command.dustReceiverAddress || undefined,
-            onSubmitIntent
-        }));
+        const result = await withRejectBookkeeping(() => walletRegisterDustGeneration({
+            sessionId: accountId,
+            dustReceiverAddress: command.dustReceiverAddress || undefined
+        }, onSubmitIntent));
         return { ...result, txId: result.txId ?? '' };
     }
     if (command.op === 'deregisterDust') {
@@ -110,16 +117,32 @@ export async function executeWalletCommand(raw: unknown, job: BackgroundJob, db:
             : null;
         if (sponsor) await ensureFeeSponsorFacade(sponsor, facadeConfig);
         await reportExternalExecution({});
-        const result = await withRejectBookkeeping(() => deregisterNightUtxosFromDust({ cacheKey: accountId, sponsorCacheKey: sponsor?.accountId, onSubmitIntent }));
+        const result = await withRejectBookkeeping(() => walletDeregisterDustGeneration({ sessionId: accountId, sponsorSessionId: sponsor?.accountId }, onSubmitIntent));
         return { txId: result.txId ?? '', deregisteredCount: result.deregisteredCount, totalNightUtxos: result.totalNightUtxos, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
     }
-    if (command.op === 'sendToken') {
-        await reportExternalExecution({});
-        const result = await withRejectBookkeeping(() => sendToken({ cacheKey: accountId, receiverAddress: command.receiverAddress, amount: command.amount, ttlIso: command.ttlIso, tokenType: command.tokenType, onSubmitIntent }));
-        return { txId: result.txId, toLedger: result.toLedger, amount: result.amount, receiverAddress: result.receiverAddress };
-    }
-    throw new Error(`Unsupported wallet command operation: ${(command as { op: unknown }).op}`);
+    await reportExternalExecution({});
+    const result = await withRejectBookkeeping(() => walletTransferToken({
+        sessionId: accountId, receiverAddress: command.receiverAddress, amount: command.amount, ttlIso: command.ttlIso ?? undefined, tokenType: command.tokenType
+    }, onSubmitIntent));
+    return sentTokenResult(command, result.txId);
 }
+
+/** The result of a landed send. The kind of the address names the ledger it paid from, by the rule the worker sends by. */
+function sentTokenResult(command: SendTokenCommand, txId: string | null): Record<string, unknown> {
+    return { txId, toLedger: receiverKind(command.receiverAddress), amount: command.amount, receiverAddress: command.receiverAddress };
+}
+
+/** The result of a wallet job whose transaction is on chain while its executor did not finish. The counts the wallet takes at the send are lost then. */
+export const finalizeWalletJob: BackgroundJobReconciliationFinalizer = async (raw, job, evidence) => {
+    if (!isWalletCommand(raw)) throw new Error(`Job ${job.ID} has no wallet command to finalize`);
+    if (jobKindOp(job.kind) !== raw.op) throw new Error(`Persisted command operation '${raw.op}' is incompatible with ${job.kind}`);
+    switch (raw.op) {
+        case 'sendToken': return sentTokenResult(raw, evidence.txId);
+        case 'registerDust': return { txId: evidence.txId, txHash: evidence.txHash, changed: true };
+        case 'deregisterDust': return { txId: evidence.txId, ...(raw.sponsorSessionId ? { feeSponsor: raw.sponsorSessionId } : {}) };
+        case 'prewarm': throw new Error(`Job ${job.ID} sends no transaction, so it has nothing to finalize`);
+    }
+};
 
 /** A refused session check. With `error` it is answered as that error, else with the status and the text. */
 type SessionRefusal = { ok: false; status: number; msg: string; error?: NightgateError };
@@ -147,7 +170,10 @@ export async function checkSigningSession(
         return { ok: false, status: error.status, msg: error.message, error };
     }
     if (!session.encryptedViewingKey) return { ok: false, status: 404, msg: 'Session has no viewing key' };
-    if (!session.encryptedSeedKey) return { ok: false, status: 412, msg: 'Session has no signing key. Call connectWalletForSigning first.' };
+    if (!session.encryptedSeedKey) {
+        const error = signingKeyMissing();
+        return { ok: false, status: error.status, msg: error.message, error };
+    }
     if (!ignoreExpiry && isSessionExpired(sessionId, session.expiresAt)) {
         return { ok: false, status: 410, msg: 'Session expired' };
     }
@@ -186,18 +212,30 @@ async function hasLiveSessionForWallet(
     return rows.some((r: Pick<WalletSession, 'sessionId' | 'expiresAt' | 'userId' | 'encryptedSeedKey'>) => (r.userId === userId || !!r.encryptedSeedKey) && !isSessionExpired(r.sessionId, r.expiresAt));
 }
 
-/** Drops the wallet from memory unless another session uses it. Never throws. Call after deactivating your own rows, or two parallel disconnects both keep it. */
-export async function evictFacadeUnlessShared(
-    db: DbRunner,
-    session: { sessionId: string; encryptedViewingKey?: string | null; viewingKeyHash?: string | null; userId?: string | null },
-    context: string
+/** The columns of a closed session: inactive, with the time it was closed, without key material. */
+export function closedSession(): Pick<WalletSession, 'isActive' | 'disconnectedAt' | 'encryptedViewingKey' | 'encryptedSeedKey'> {
+    return { isActive: false, disconnectedAt: new Date().toISOString(), encryptedViewingKey: null, encryptedSeedKey: null };
+}
+
+/** Drops what memory keeps for sessions just closed: the values derived from their seeds and their sponsor account. */
+export function forgetClosedSessions(sessionIds: readonly string[]): void {
+    forgetSessionDerivations(sessionIds);
+    forgetSponsorAccounts(sessionIds);
+}
+
+/** Drops the session's wallet from memory, also when other sessions use it. Never throws.
+ *  It holds the build lock, so a build in progress cannot put the wallet back. `inUse` may keep the wallet. */
+export async function evictSessionFacade(
+    session: { sessionId: string; encryptedViewingKey?: string | null },
+    context: string,
+    inUse?: () => Promise<boolean>
 ): Promise<void> {
     try {
         if (!session.encryptedViewingKey) return;
         const viewingKey = decrypt(session.encryptedViewingKey, getEncryptionKey(), walletSessionViewingKeyBinding(session.sessionId));
         const accountId = deriveAccountId(viewingKey);
         await withKeyedLock(accountId, async () => {
-            if (session.viewingKeyHash && await hasLiveSessionForWallet(db, session.viewingKeyHash, session.userId)) {
+            if (inUse && await inUse()) {
                 log.info(`${context}: keeping facade ${accountId.slice(0, 16)} (another active session keeps this wallet)`);
                 return;
             }
@@ -208,4 +246,13 @@ export async function evictFacadeUnlessShared(
         // Best effort: a facade left loaded only costs memory until the worker restarts.
         log.warn(`${context}: facade eviction failed: ${errorMessage(err)}`);
     }
+}
+
+/** Drops the wallet from memory unless another session uses it. Never throws. Call after deactivating your own rows, or two parallel disconnects both keep it. */
+export function evictFacadeUnlessShared(
+    db: DbRunner,
+    session: { sessionId: string; encryptedViewingKey?: string | null; viewingKeyHash?: string | null; userId?: string | null },
+    context: string
+): Promise<void> {
+    return evictSessionFacade(session, context, async () => !!session.viewingKeyHash && hasLiveSessionForWallet(db, session.viewingKeyHash, session.userId));
 }

@@ -1,29 +1,25 @@
-/**
- * Disclosure to token holders over real HTTP (cds.test boot, in-memory DB):
- * an issuer binds a text to a token type, the text must hash to the payload,
- * a claim proves a registered holding on the registry contract, revocation
- * and expiry close it, and the stored text never leaves the row in the clear.
- */
+/** Disclosure to token holders over HTTP on the in-memory database: the issuer binds a text to a token type and the text must hash to
+ *  the payload. A claim proves a registered holding, revocation and expiry close it, and the stored text is never in the clear. */
+import assert from 'node:assert/strict';
 import cds from '@sap/cds';
+import { basicLogin, useBasicAuth } from '../fixtures/basic-auth';
 import crypto from 'node:crypto';
 import { blake2b } from '@noble/hashes/blake2b';
 import { bytesToHex } from '@noble/hashes/utils';
-(cds as any).env.requires.auth = {
-    kind: 'basic',
-    impl: '@odatano/cap-auth',
-    users: {
-        'issuer-lab': { password: 'lab-secret', roles: [] },
-        'reader-x': { password: 'x-secret', roles: [] }
-    }
-};
+import { AgentGrants, HolderDisclosureGrants } from '#cds-models/midnight';
+useBasicAuth({
+    'issuer-lab': { password: 'lab-secret', roles: [] },
+    'reader-x': { password: 'x-secret', roles: [] }
+});
 process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'test-encryption-key-for-holder-disclosure';
 const cap = cds.test(__dirname + '/../..');
 // The booted service runs the compiled modules: spy on what Node loaded.
-const registryModule = require('../../srv/submission/holder-registry');
-const decodeWorker = require('../../srv/midnight/decode-worker-client');
-const verifyState = require('../../srv/submission/verify-state');
-const contractRegistry = require('../../srv/submission/contract-registry');
-const { getNightgateConfig } = require('../../srv/utils/nightgate-config');
+const registryModule: typeof import('../../srv/submission/holder-registry') = require('../../srv/submission/holder-registry');
+const decodeWorker: typeof import('../../srv/midnight/decode-worker-client') = require('../../srv/midnight/decode-worker-client');
+const verifyState: typeof import('../../srv/submission/verify-state') = require('../../srv/submission/verify-state');
+const contractRegistry: typeof import('../../srv/submission/contract-registry') = require('../../srv/submission/contract-registry');
+const production: typeof import('../../srv/utils/production') = require('../../srv/utils/production');
+const { getNightgateConfig }: typeof import('../../srv/utils/nightgate-config') = require('../../srv/utils/nightgate-config');
 
 const API = '/odata/v4/midnight';
 const TOKEN = 'ngat_' + 'e'.repeat(64);
@@ -33,8 +29,8 @@ const REGISTRY = 'dd'.repeat(32);
 const SECRET = '11'.repeat(32);
 const TEXT = '{"certificate":"copper-A","cu":99.97}';
 const PAYLOAD = bytesToHex(blake2b(new TextEncoder().encode(TEXT), { dkLen: 32 }));
-const asLab = { authorization: 'Basic ' + Buffer.from('issuer-lab:lab-secret').toString('base64') };
-const asX = { authorization: 'Basic ' + Buffer.from('reader-x:x-secret').toString('base64') };
+const asLab = basicLogin('issuer-lab', 'lab-secret');
+const asX = basicLogin('reader-x', 'x-secret');
 const asToken = { 'x-agent-token': TOKEN };
 
 // The registry is read in the decode worker; the handler reaches it through this client function.
@@ -50,7 +46,7 @@ describe('holder disclosure over HTTP', () => {
         contractRegistry.loadRegistryFromConfig(getNightgateConfig());
         const db = await cds.connect.to('db');
         const now = new Date().toISOString();
-        await db.run(cds.ql.INSERT.into('midnight.AgentGrants').entries({
+        await db.run(cds.ql.INSERT.into(AgentGrants).entries({
             ID: cds.utils.uuid(), userId: 'reader-x', sessionId: SESSION, tokenHash: crypto.createHash('sha256').update(TOKEN).digest('hex'),
             allowedActions: JSON.stringify(['grantDisclosureToHolders']), isActive: true, createdAt: now, modifiedAt: now
         }));
@@ -68,7 +64,8 @@ describe('holder disclosure over HTTP', () => {
         expect(res.status).toBe(200);
         expect(res.data).toMatchObject({ payloadHash: PAYLOAD, tokenType: T, registryAddress: REGISTRY, hasContent: true, status: 'granted' });
         const db = await cds.connect.to('db');
-        const row = await db.run(cds.ql.SELECT.one.from('midnight.HolderDisclosureGrants').where({ ID: res.data.holderGrantId }));
+        const row = await db.run(cds.ql.SELECT.one.from(HolderDisclosureGrants).where({ ID: res.data.holderGrantId }));
+        assert(row);
         expect(row.content).not.toContain('copper-A');
         expect(row.contentHashKind).toBe('blake2b-256');
         // the same grantor again: an update, not a second row
@@ -77,7 +74,7 @@ describe('holder disclosure over HTTP', () => {
     });
 
     it('a claim proves the holding on the registry and reads the text; a stranger reads nothing', async () => {
-        readSpy.mockImplementation(async (q: any) => ({ registered: q.claimKey === registryModule.holderClaimKey(SECRET), entry: '00'.repeat(32) }));
+        readSpy.mockImplementation(async (q) => ({ registered: q.claimKey === registryModule.holderClaimKey(SECRET), entry: '00'.repeat(32) }));
         const ok = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: T, claimSecret: SECRET }, asX);
         expect(ok.status).toBe(200);
         expect(ok.data).toMatchObject({ entitled: true, registryAddress: REGISTRY, contentType: 'application/json', contentHashKind: 'blake2b-256', content: TEXT });
@@ -102,7 +99,7 @@ describe('holder disclosure over HTTP', () => {
         const FOREIGN = 'f0'.repeat(32);
         const granted = await post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: T, registryAddress: FOREIGN }, asX);
         expect(granted.status).toBe(200);
-        readSpy.mockImplementation(async (q: any) => {
+        readSpy.mockImplementation(async (q) => {
             if (q.contractAddress === FOREIGN) throw new Error('indexer unreachable');
             return { registered: q.claimKey === registryModule.holderClaimKey(SECRET), entry: '00'.repeat(32) };
         });
@@ -115,10 +112,24 @@ describe('holder disclosure over HTTP', () => {
         expect((await post('revokeHolderDisclosure', { holderGrantId: granted.data.holderGrantId }, asX)).status).toBe(200);
     });
 
-    it('without a live indexer a claim is 503, not a false negative', async () => {
+    it('without a live indexer a claim is 501, not a false negative', async () => {
         liveSpy.mockReturnValue(false);
-        expect((await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: T, claimSecret: SECRET }, asX)).status).toBe(503);
+        const res = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: T, claimSecret: SECRET }, asX);
+        expect(res.status).toBe(501);
+        expect(res.headers['retry-after']).toBeUndefined();
         expect(readSpy).not.toHaveBeenCalled();
+    });
+
+    it('the 501 without a live indexer says why in production too', async () => {
+        liveSpy.mockReturnValue(false);
+        const inProduction = vi.spyOn(production, 'isProduction').mockReturnValue(true);
+        try {
+            const res = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: T, claimSecret: SECRET }, asX);
+            expect(res.status).toBe(501);
+            expect(res.data.error).toMatchObject({ code: 'NOT_IMPLEMENTED', message: expect.stringMatching(/no live indexer configured/) });
+        } finally {
+            inProduction.mockRestore();
+        }
     });
 
     it('an agent grant of the same user gets its own row and never takes over the user\'s grant', async () => {
@@ -126,7 +137,7 @@ describe('holder disclosure over HTTP', () => {
         const db = await cds.connect.to('db');
         const labToken = 'ngat_' + 'f'.repeat(64);
         const now = new Date().toISOString();
-        await db.run(cds.ql.INSERT.into('midnight.AgentGrants').entries({
+        await db.run(cds.ql.INSERT.into(AgentGrants).entries({
             ID: cds.utils.uuid(), userId: 'issuer-lab', sessionId: SESSION, tokenHash: crypto.createHash('sha256').update(labToken).digest('hex'),
             allowedActions: JSON.stringify(['grantDisclosureToHolders', 'revokeHolderDisclosure']), isActive: true, createdAt: now, modifiedAt: now
         }));
@@ -137,7 +148,8 @@ describe('holder disclosure over HTTP', () => {
         expect(agent.status).toBe(200);
         expect(agent.data.holderGrantId).not.toBe(user.data.holderGrantId);
         expect(agent.data.status).toBe('granted');
-        const userRow = await db.run(cds.ql.SELECT.one.from('midnight.HolderDisclosureGrants').where({ ID: user.data.holderGrantId }));
+        const userRow = await db.run(cds.ql.SELECT.one.from(HolderDisclosureGrants).where({ ID: user.data.holderGrantId }));
+        assert(userRow);
         expect(userRow.content).toBeTruthy();
         expect(userRow.grantorGrantId).toBeNull();
         expect((await post('revokeHolderDisclosure', { holderGrantId: user.data.holderGrantId }, { 'x-agent-token': labToken })).status).toBe(403);
@@ -150,7 +162,7 @@ describe('holder disclosure over HTTP', () => {
         const agentToken = 'ngat_' + 'a'.repeat(64);
         const db = await cds.connect.to('db');
         const now = new Date().toISOString();
-        await db.run(cds.ql.INSERT.into('midnight.AgentGrants').entries({
+        await db.run(cds.ql.INSERT.into(AgentGrants).entries({
             ID: cds.utils.uuid(), userId: 'issuer-lab', sessionId: SESSION, tokenHash: crypto.createHash('sha256').update(agentToken).digest('hex'),
             allowedActions: JSON.stringify(['grantDisclosureToHolders']), isActive: true, createdAt: now, modifiedAt: now
         }));
@@ -173,22 +185,56 @@ describe('holder disclosure over HTTP', () => {
         expect(claim.data).toMatchObject({ entitled: true, content: TEXT });
     });
 
+    it('an update without expiresAt keeps the stored expiry', async () => {
+        const type = 'b1'.repeat(32);
+        const until = new Date(Date.now() + 60_000).toISOString();
+        const first = await post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: type, registryAddress: REGISTRY, content: TEXT, expiresAt: until }, asLab);
+        const update = await post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: type, registryAddress: REGISTRY, contentType: 'text/markdown' }, asLab);
+        expect(update.data).toMatchObject({ holderGrantId: first.data.holderGrantId, status: 'updated', expiresAt: until });
+    });
+
+    it('an expired grant needs a new expiresAt, and a new grant after a revoke has none', async () => {
+        const type = 'b2'.repeat(32);
+        const grant = (more: object) => post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: type, registryAddress: REGISTRY, ...more }, asLab);
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const until = new Date(Date.now() + 60_000).toISOString();
+            const first = await grant({ content: TEXT, expiresAt: until });
+            const { holderGrantId } = first.data;
+            vi.setSystemTime(Date.parse(until) + 1);
+            const refused = await grant({});
+            expect(refused.status).toBe(400);
+            expect(refused.data.error).toMatchObject({ code: 'INVALID_ARGUMENT', message: expect.stringMatching(new RegExp(`${holderGrantId} expired at .*expiresAt`)) });
+            const later = new Date(Date.now() + 60_000).toISOString();
+            expect((await grant({ expiresAt: later })).data).toMatchObject({ holderGrantId, status: 'updated', expiresAt: later, hasContent: true });
+            await post('revokeHolderDisclosure', { holderGrantId }, asLab);
+            expect((await grant({})).data).toMatchObject({ status: 'granted', expiresAt: null });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('only the grantor revokes; a revoked or expired grant answers no entitlement', async () => {
         readSpy.mockResolvedValue({ registered: true, entry: '00'.repeat(32) });
-        const soon = new Date(Date.now() + 1500).toISOString();
-        const short = await post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: 'cd'.repeat(32), registryAddress: REGISTRY, expiresAt: soon }, asToken);
-        expect(short.status).toBe(200);
-        expect(short.data.hasContent).toBe(false);
-        expect((await post('revokeHolderDisclosure', { holderGrantId: short.data.holderGrantId }, asLab)).status).toBe(403);
-        let claim = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: 'cd'.repeat(32), claimSecret: SECRET }, asX);
-        expect(claim.data).toMatchObject({ entitled: true, content: null });
-        await new Promise(r => setTimeout(r, 1600));
-        claim = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: 'cd'.repeat(32), claimSecret: SECRET }, asX);
-        expect(claim.data).toMatchObject({ entitled: false, reason: expect.stringMatching(/expired/) });
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const soon = new Date(Date.now() + 60_000).toISOString();
+            const short = await post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: 'cd'.repeat(32), registryAddress: REGISTRY, expiresAt: soon }, asToken);
+            expect(short.status).toBe(200);
+            expect(short.data.hasContent).toBe(false);
+            expect((await post('revokeHolderDisclosure', { holderGrantId: short.data.holderGrantId }, asLab)).status).toBe(403);
+            const before = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: 'cd'.repeat(32), claimSecret: SECRET }, asX);
+            expect(before.data).toMatchObject({ entitled: true, content: null });
+            vi.setSystemTime(Date.parse(soon) + 1);
+            const after = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: 'cd'.repeat(32), claimSecret: SECRET }, asX);
+            expect(after.data).toMatchObject({ entitled: false, reason: expect.stringMatching(/expired/) });
+        } finally {
+            vi.useRealTimers();
+        }
 
         const lab = await post('grantDisclosureToHolders', { payloadHash: PAYLOAD, tokenType: 'ef'.repeat(32), registryAddress: REGISTRY, content: TEXT }, asLab);
         expect((await post('revokeHolderDisclosure', { holderGrantId: lab.data.holderGrantId }, asLab)).data).toMatchObject({ status: 'revoked' });
-        claim = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: 'ef'.repeat(32), claimSecret: SECRET }, asX);
+        const claim = await post('claimDisclosure', { payloadHash: PAYLOAD, tokenType: 'ef'.repeat(32), claimSecret: SECRET }, asX);
         expect(claim.data).toMatchObject({ entitled: false, reason: expect.stringMatching(/no holder disclosure/) });
         expect((await post('revokeHolderDisclosure', { holderGrantId: '00000000-0000-4000-8000-000000000000' }, asLab)).status).toBe(404);
     });

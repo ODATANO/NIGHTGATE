@@ -1,5 +1,4 @@
 // One POST client for the indexer's GraphQL API, shared by every server-side lookup.
-// SPDX-License-Identifier: Apache-2.0
 
 /** A non-2xx response from the indexer. The caller uses the status to decide how long to back off. `detail` is the reason the response gave, if any. */
 export class IndexerHttpError extends Error {
@@ -51,6 +50,51 @@ export async function indexerQuery<T = unknown>(url: string, query: string, opts
     const body: { data?: T; errors?: Array<{ message?: unknown }> } = await res.json();
     if (body?.errors?.length) throw new IndexerQueryError(body.errors.map(e => String(e?.message ?? 'unknown')));
     return body?.data as T;
+}
+
+/** Parses a number or digit string as a non-negative integer. Anything else, like `null` or `''`, gives null, not 0. */
+export function nonNegativeInteger(raw: unknown): number | null {
+    if (typeof raw === 'number') return Number.isInteger(raw) && raw >= 0 ? raw : null;
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+        const n = Number(raw.trim());
+        return Number.isSafeInteger(n) ? n : null;
+    }
+    return null;
+}
+
+/** One transaction by identifier or hash, with the block it is in and its ledger result. */
+export const TX_OUTCOME_QUERY = 'query($offset: TransactionOffset!) { transactions(offset: $offset) { block { height } ... on RegularTransaction { transactionResult { status segments { id success } } } } }';
+
+/** A transaction in an indexer answer, as far as the block and the ledger result go. Every value is checked before use. */
+export interface IndexedTxAnswer {
+    block?: { height?: unknown } | null;
+    transactionResult?: { status?: unknown; segments?: unknown } | null;
+}
+
+/** Whether a transaction's call applied: true for SUCCESS, false for FAILURE and PARTIAL_SUCCESS, null for no status or an unknown one. */
+export function txApplied(status: unknown): boolean | null {
+    if (status === 'SUCCESS') return true;
+    if (status === 'FAILURE' || status === 'PARTIAL_SUCCESS') return false;
+    return null;
+}
+
+export interface TxOutcome {
+    height: number;
+    status: string | null; // null while the indexer has no ledger result
+    applied: boolean | null; // null while the result is not known
+    failedSegments: number[];
+}
+
+/** The block a transaction is in and its ledger result. Null when the answer names no block height for it. */
+export function txOutcome(tx: IndexedTxAnswer | null | undefined): TxOutcome | null {
+    const height = nonNegativeInteger(tx?.block?.height);
+    if (height === null) return null;
+    const status = typeof tx?.transactionResult?.status === 'string' ? tx.transactionResult.status : null;
+    const segments: unknown = tx?.transactionResult?.segments;
+    const failedSegments = Array.isArray(segments)
+        ? segments.filter((s: { success?: unknown } | null) => s?.success === false).map((s: { id?: unknown }) => Number(s.id)).filter(Number.isInteger)
+        : [];
+    return { height, status, applied: txApplied(status), failedSegments };
 }
 
 /** A block timestamp in ms. Values below 1e12 are seconds, which stays unambiguous until the year 2286. */

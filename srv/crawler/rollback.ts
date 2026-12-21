@@ -3,11 +3,12 @@
 
 import cds from '@sap/cds';
 import { toBigInt } from '../utils/numbers';
-const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 import { Blocks, Transactions, ContractActions, ContractBalances, ContractStates, UnshieldedUtxos, ZswapLedgerEvents, DustLedgerEvents, TransactionFees, TransactionResults, TransactionSegments, TransactionIdentifiers, NightBalances, SyncState, PendingSubmissions, BackgroundJobs, type Block, type Transaction, type UnshieldedUtxo, type ContractAction, type TransactionResult } from '#cds-models/midnight';
 import { bumpReorgGeneration } from '../submission/reorg-generation';
 import { NIGHT_RAW_TOKEN_TYPE } from './block-events';
 import { affectedRows, type DbRunner } from '../utils/db-types';
+
+const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 
 // PostgreSQL allows at most 65535 parameters per statement, so long ID lists are split.
 const IN_CHUNK = 5000;
@@ -21,20 +22,21 @@ async function chunked<T = never>(ids: unknown[], query: (chunk: unknown[]) => P
     return rows;
 }
 
+type ForkBlock = Pick<Block, 'ID' | 'height' | 'hash'>;
+
 export interface RollbackResult {
     reorgGeneration: number;
     blocksRolledBack: number;
     transactionsRolledBack: number;
     /** Highest remaining block below `fromHeight`, if any. */
-    forkBlock: { ID: string; height: number; hash: string } | null;
-    affectedAddresses: string[];
+    forkBlock: ForkBlock | null;
     submissionsReverted: number;
     jobsReverted: number;
 }
 
 export interface RollbackOptions {
     syncStatus: 'syncing' | 'stopped';
-    extraSyncState?: Record<string, unknown>;
+    extraSyncState?: Partial<SyncState>;
 }
 
 /** Deletes all indexed data from `fromHeight` upwards and repairs the tables derived from it. */
@@ -45,11 +47,11 @@ export async function rollbackIndexedDataFromHeight(
 ): Promise<RollbackResult> {
     // Must stay the first write in this transaction. bumpReorgGeneration explains why.
     const reorgGeneration = await bumpReorgGeneration(tx);
-    const blocksToRollback: Block[] = await tx.run(
+    const blocksToRollback: Array<Pick<Block, 'ID' | 'height'>> = await tx.run(
         SELECT.from(Blocks).columns('ID', 'height')
             .where({ height: { '>=': fromHeight } })
     ) || [];
-    const blockIds = blocksToRollback.map((b: { ID?: string }) => b.ID).filter(Boolean);
+    const blockIds = blocksToRollback.map(b => b.ID).filter(Boolean);
 
     if (blockIds.length === 0) {
         // Inclusion data recorded on jobs from this height upwards is invalid, even if no local blocks exist.
@@ -58,7 +60,6 @@ export async function rollbackIndexedDataFromHeight(
             blocksRolledBack: 0,
             transactionsRolledBack: 0,
             forkBlock: await selectForkBlock(tx, fromHeight),
-            affectedAddresses: [],
             reorgGeneration,
             ...evidence
         };
@@ -154,7 +155,6 @@ export async function rollbackIndexedDataFromHeight(
         blocksRolledBack: blockIds.length,
         transactionsRolledBack: txIds.length,
         forkBlock,
-        affectedAddresses: [...affected],
         reorgGeneration,
         ...evidence
     };
@@ -170,13 +170,13 @@ async function revertSubmissionEvidence(
     const clearedEvidence = { blockHeight: null, blockHash: null };
     const submissionsReverted = affectedRows(await tx.run(
         UPDATE.entity(PendingSubmissions)
-            .set({ status: 'pending', finalizedAt: null, finalizedTxData: null, ...clearedEvidence })
+            .set({ status: 'pending', finalizedAt: null, ...clearedEvidence })
             .where({ blockHeight: { '>=': fromHeight }, status: { in: ['included', 'finalized'] } })
     ));
 
     const failedAttemptsReverted = affectedRows(await tx.run(
         UPDATE.entity(PendingSubmissions)
-            .set({ status: 'pending', finalizedAt: null, finalizedTxData: null, errorCode: null, errorMessage: null, ...clearedEvidence })
+            .set({ status: 'pending', finalizedAt: null, errorCode: null, errorMessage: null, ...clearedEvidence })
             .where({ blockHeight: { '>=': fromHeight }, status: 'failed', errorCode: 'CHAIN_EXECUTION_FAILED' })
     ));
     const failedReverted = affectedRows(await tx.run(
@@ -198,8 +198,8 @@ async function revertSubmissionEvidence(
 async function selectForkBlock(
     tx: DbRunner,
     fromHeight: number
-): Promise<{ ID: string; height: number; hash: string } | null> {
-    const forkBlock = await tx.run(
+): Promise<ForkBlock | null> {
+    const forkBlock: ForkBlock | null | undefined = await tx.run(
         SELECT.one.from(Blocks).columns('ID', 'height', 'hash')
             .where({ height: { '<': fromHeight } })
             .orderBy('height desc')
@@ -285,7 +285,6 @@ export async function recomputeNightBalance(tx: DbRunner, address: string): Prom
         return;
     }
 
-    const nowIso = new Date().toISOString();
     const computed = {
         balance: figures.balance.toString(),
         utxoCount: figures.utxoCount,
@@ -295,9 +294,7 @@ export async function recomputeNightBalance(tx: DbRunner, address: string): Prom
         totalReceived: figures.totalReceived.toString(),
         firstSeenHeight: figures.firstSeenHeight,
         lastActivityHeight: figures.lastActivityHeight,
-        lastActivityAt: nowIso,
-        lastUpdatedHeight: figures.lastActivityHeight,
-        lastUpdatedAt: nowIso
+        lastUpdatedHeight: figures.lastActivityHeight
     };
 
     const existing = await tx.run(
@@ -306,11 +303,7 @@ export async function recomputeNightBalance(tx: DbRunner, address: string): Prom
     if (existing) {
         await tx.run(UPDATE.entity(NightBalances).set(computed).where({ address }));
     } else {
-        await tx.run(INSERT.into(NightBalances).entries({
-            address,
-            firstSeenAt: nowIso,
-            ...computed
-        }));
+        await tx.run(INSERT.into(NightBalances).entries({ address, ...computed }));
     }
 }
 

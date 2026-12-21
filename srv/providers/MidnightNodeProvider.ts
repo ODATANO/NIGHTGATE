@@ -32,6 +32,11 @@ export interface SignedBlock {
     justifications: unknown;
 }
 
+/** A node answer that is text, such as a hash or a storage value. The node answers null for an unknown hash or key. */
+export function nodeText(answer: unknown): string | null {
+    return typeof answer === 'string' ? answer : null;
+}
+
 export interface RuntimeVersion {
     specName: string;
     implName: string;
@@ -232,7 +237,6 @@ export class MidnightNodeProvider {
         // Never give up on the node. After maxReconnectAttempts, report the failure once
         // and keep retrying. Stopping would freeze the index while the crawler still looks running.
         if (this.reconnectAttempts >= this.config.maxReconnectAttempts && !this.reconnectAbandonSignalled) {
-            log.error(`Max reconnect attempts (${this.config.maxReconnectAttempts}) reached`);
             log.error(`Node unreachable after ${this.config.maxReconnectAttempts} attempts; sync marked errored, reconnecting continues every ${this.config.reconnectInterval * MAX_RECONNECT_DELAY_FACTOR}ms`);
             this.reconnectAbandonSignalled = true;
             if (this.onReconnectFailedCallback) {
@@ -259,12 +263,12 @@ export class MidnightNodeProvider {
                     try {
                         await this.onReconnectCallback();
                     } catch (cbErr) {
-                        log.error('Reconnect callback failed:', (cbErr as Error).message);
+                        log.error('Reconnect callback failed:', errorMessage(cbErr));
                     }
                 }
             } catch (err) {
                 if (this.closed) return;
-                log.error('Reconnect failed:', (err as Error).message);
+                log.error('Reconnect failed:', errorMessage(err));
                 this.reconnecting = false;
                 this.attemptReconnect();
             }
@@ -273,7 +277,8 @@ export class MidnightNodeProvider {
 
     /** The answer is not validated. The typed methods below state the shape the node documents for each call. */
     async rpc(method: string, params: unknown[] = []): Promise<unknown> {
-        if (!this.ws || !this.connected) {
+        const ws = this.ws;
+        if (!ws || !this.connected) {
             throw new Error('Not connected to Midnight Node');
         }
 
@@ -294,7 +299,7 @@ export class MidnightNodeProvider {
                 params
             };
 
-            this.ws!.send(JSON.stringify(request));
+            ws.send(JSON.stringify(request));
         });
     }
 
@@ -408,16 +413,19 @@ export class MidnightNodeProvider {
         this.pendingRequests.clear();
     }
 
-    async getHeader(hash?: string): Promise<BlockHeader> {
-        return this.rpc('chain_getHeader', hash ? [hash] : []) as Promise<BlockHeader>;
+    /** Null for a hash the node does not know. */
+    async getHeader(hash?: string): Promise<BlockHeader | null> {
+        return this.rpc('chain_getHeader', hash ? [hash] : []) as Promise<BlockHeader | null>;
     }
 
-    async getBlock(hash: string): Promise<SignedBlock> {
-        return this.rpc('chain_getBlock', [hash]) as Promise<SignedBlock>;
+    /** Null for a hash the node does not know. */
+    async getBlock(hash: string): Promise<SignedBlock | null> {
+        return this.rpc('chain_getBlock', [hash]) as Promise<SignedBlock | null>;
     }
 
-    async getBlockHash(height: number): Promise<string> {
-        return this.rpc('chain_getBlockHash', [height]) as Promise<string>;
+    /** Null for a height above the node's best block. */
+    async getBlockHash(height: number): Promise<string | null> {
+        return nodeText(await this.rpc('chain_getBlockHash', [height]));
     }
 
     async getFinalizedHead(): Promise<string> {
@@ -425,7 +433,7 @@ export class MidnightNodeProvider {
     }
 
     async getStorage(key: string, blockHash?: string): Promise<string | null> {
-        return this.rpc('state_getStorage', blockHash ? [key, blockHash] : [key]) as Promise<string | null>;
+        return nodeText(await this.rpc('state_getStorage', blockHash ? [key, blockHash] : [key]));
     }
 
     async getRuntimeVersion(blockHash?: string): Promise<RuntimeVersion> {
@@ -436,7 +444,6 @@ export class MidnightNodeProvider {
     async getMetadata(blockHash?: string): Promise<string> {
         return this.rpc('state_getMetadata', blockHash ? [blockHash] : []) as Promise<string>;
     }
-
 
     private invokeSubscriptionCallback(callback: SubscriptionCallback, result: unknown): void {
         try {
@@ -477,13 +484,11 @@ export class MidnightNodeProvider {
         }
     }
 
-
     async subscribeFinalizedHeads(callback: (header: BlockHeader) => void): Promise<string> {
         const subscriptionId = await (this.rpc('chain_subscribeFinalizedHeads', []) as Promise<string>);
         this.registerSubscription(subscriptionId, result => callback(result as BlockHeader));
         return subscriptionId;
     }
-
 
     async unsubscribeFinalizedHeads(subscriptionId: string): Promise<boolean> {
         this.subscriptions.delete(subscriptionId);
@@ -497,13 +502,5 @@ export class MidnightNodeProvider {
             throw new Error(`Invalid block number hex: "${hex}"`);
         }
         return n;
-    }
-
-    getPendingRequestCount(): number {
-        return this.pendingRequests.size;
-    }
-
-    getSubscriptionCount(): number {
-        return this.subscriptions.size;
     }
 }

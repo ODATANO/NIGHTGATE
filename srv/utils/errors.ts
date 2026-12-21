@@ -1,6 +1,9 @@
 // The NIGHTGATE error type and the one table of codes. The table feeds the docs and the retry list of the client.
 // This module does not import `@sap/cds`, because the wallet worker loads it too.
-// SPDX-License-Identifier: Apache-2.0
+
+import { errorMessage } from '../../src/shared/error-message.mjs';
+
+export { errorMessage };
 
 export interface ErrorCodeSpec {
     /** The HTTP status of a request refused with the code. A code without one only ends a job. */
@@ -17,12 +20,12 @@ export interface ErrorCodeSpec {
 export const ERROR_CODES = {
     // Generic codes, used when a reject names only an HTTP status.
     INVALID_ARGUMENT: { status: 400, doc: 'A parameter is missing, malformed or out of range.' },
-    UNAUTHENTICATED: { status: 401, doc: 'No or unknown principal, or a session the caller does not own.' },
+    UNAUTHENTICATED: { status: 401, doc: 'No or unknown principal.' },
     FORBIDDEN: { status: 403, doc: 'The principal may not perform this operation.' },
     NOT_FOUND: { status: 404, doc: 'The addressed record does not exist or is not visible to the caller.' },
     CONFLICT: { status: 409, doc: 'The request conflicts with the current state.' },
     GONE: { status: 410, doc: 'The addressed record expired or was closed.' },
-    PRECONDITION_FAILED: { status: 412, doc: 'A required earlier step is missing (e.g. no signing key on the session).' },
+    PRECONDITION_FAILED: { status: 412, job: true, doc: 'A required earlier step is missing (e.g. no signing key on the session).' },
     PAYLOAD_TOO_LARGE: { status: 413, doc: 'The request body exceeds a limit.' },
     RATE_LIMITED: { status: 429, retryable: true, doc: 'A rate class or a grant budget is used up; the message names it, `Retry-After` says when to retry.' },
     INTERNAL: { status: 500, doc: 'Unexpected server failure; the message is withheld in production.' },
@@ -36,8 +39,9 @@ export const ERROR_CODES = {
     AGENT_GRANT_REVOKED: { status: 403, job: true, doc: 'The agent grant a queued job ran under was revoked; nothing was sponsored.' },
     ARG_COERCION_FAILED: { status: 400, doc: 'A circuit argument does not match the circuit\'s declared type.' },
     BATCH_CAUSALITY_VIOLATION: { status: 409, job: true, doc: 'A batch orders a fallible call before a guaranteed one; split or reorder it.' },
+    ARTIFACT_GENERATION_MISMATCH: { status: 409, job: true, doc: 'The contract name now points to another build than the one the job was made for. Register that build again under the name, or start the action again.' },
     CONTRACT_NOT_REGISTERED: { status: 404, doc: 'No compiled artifact is registered under this name.' },
-    CONTRACT_REGISTRATION_REJECTED: { status: 400, doc: 'A runtime contract registration was refused.' },
+    CONTRACT_REGISTRATION_REJECTED: { status: 400, statuses: [400, 409], doc: 'A runtime contract registration was refused. The status says why: 400 the registration is invalid, 409 the name belongs to a contract from the config.' },
     ENCRYPTION_KEY_UNKNOWN: { status: 500, doc: 'A stored ciphertext names a key id outside the configured ring.' },
     FEE_SPONSOR_UNUSABLE: {
         status: 404, statuses: [403, 404, 410, 412], job: true,
@@ -50,7 +54,6 @@ export const ERROR_CODES = {
     JOB_ADMISSION_BUSY: { status: 503, retryable: true, doc: 'The job admission lock is contended; retry after `Retry-After`.' },
     PRIVATE_STATE_EXPORT_INVALID: { status: 400, doc: 'The private-state export is not in the expected format.' },
     PRIVATE_STATE_EXPORT_UNREADABLE: { status: 400, doc: 'The private-state export does not decrypt with this password.' },
-    PRIVATE_STATE_IMPORT_CONFLICT: { status: 409, doc: 'The private-state import would overwrite existing state.' },
     PROVER_KEYS_UNAVAILABLE: { status: 503, retryable: true, doc: 'The contract\'s prover keys are not available on this server.' },
     RUNTIME_TOPOLOGY_UNSUPPORTED: { status: 503, doc: 'The deployment topology (replicas, multitenancy, database) is not supported.' },
     PUBLIC_VERIFY_DISABLED: { status: 404, doc: 'Unauthenticated verification is not enabled on this server.' },
@@ -61,7 +64,7 @@ export const ERROR_CODES = {
     RUNTIME_UNAVAILABLE: { status: 503, retryable: true, doc: 'The runtime did not start (schema, network or worker); see getRuntimeInfo.' },
     SCHEMA_NOT_DEPLOYED: { status: 503, doc: 'The database schema is missing tables or columns; run the schema delta.' },
     SESSION_NOT_FOUND: { status: 404, job: true, doc: 'The wallet session does not exist, is inactive or belongs to another user.' },
-    SIGNING_KEY_EXPORT_REJECTED: { status: 400, doc: 'The signing-key export was refused.' },
+    SIGNING_KEY_EXPORT_REJECTED: { status: 400, statuses: [400, 404, 409, 500], doc: 'The signing-key export was refused. The status says why: 400 a bad parameter, 404 no signing key for the contract, 409 the session or account holds no key yet, 500 a stored key does not decrypt.' },
     SPONSOR_DUST_UNAVAILABLE: { status: 503, job: true, doc: 'The sponsor has no free dust note that covers the fee: too little dust, or every note is in use. A later attempt may succeed.' },
     SPONSOR_POLICY_EMPTY: { status: 403, job: true, doc: 'The effective sponsor policy allows nothing for this caller.' },
     SPONSOR_POLICY_UNAVAILABLE: { status: 503, retryable: true, job: true, doc: 'The sponsor policy file cannot be read; fail-closed.' },
@@ -69,15 +72,13 @@ export const ERROR_CODES = {
     SWAP_OFFER_INVALID: { status: 400, doc: 'The posted text is not a swap half the offer board can carry.' },
     SUBMIT_INTENT_REJECTED: { status: 409, job: true, doc: 'The server refused to record the broadcast; nothing was sent.' },
     SUBMIT_INTENT_TIMEOUT: { status: 503, retryable: true, job: true, doc: 'The announced transaction was not recorded in time; nothing was sent. The server does not repeat the job itself.' },
-    SUBMIT_PHASE_FAILED: { status: 502, doc: 'A submission phase (send, watch) failed; `info.phase` names it.' },
+    SUBMIT_PHASE_FAILED: { status: 502, doc: 'A submission phase (connect, request, watch) failed.' },
     SUBMIT_WATCH_TIMEOUT: { status: 504, doc: 'The submission was sent but its inclusion was not seen in time; the outcome is unknown.' },
     SYNC_STATE_CHAIN_MISMATCH: { status: 503, doc: 'The node serves another chain than the one the database was indexed from. Indexing stops.' },
     SYNC_STATE_NETWORK_MISMATCH: { status: 503, doc: 'The database is bound to another network than the configured one.' },
     TOKEN_TYPE_INVALID: { status: 400, doc: 'The token type or contract address is malformed.' },
     TX_FAILED: { status: 409, job: true, doc: 'The transaction landed and failed on chain.' },
-    WALLET_MATERIAL_UNAVAILABLE: { status: 501, doc: 'This session has no wallet material for signing.' },
     WALLET_NOT_SYNCED: { status: 503, retryable: true, doc: 'The wallet did not reach the chain tip in time; nothing was sent.' },
-    WALLET_SIGNING_NOT_AVAILABLE: { status: 409, job: true, doc: 'The session was connected without a signing key.' },
     WALLET_SYNCING: { status: 503, retryable: true, doc: 'The wallet is still catching up; retry after `Retry-After`.' },
     WORKER_ROTATING: { status: 503, retryable: true, job: true, doc: 'The wallet worker is rotating; retry.' },
 
@@ -86,7 +87,7 @@ export const ERROR_CODES = {
     BATCH_GAS_BUDGET_EXCEEDED: { job: true, doc: 'A call of the batch runs out of gas before proving; split the batch.' },
     BROADCAST_NOT_INCLUDED: { job: true, doc: 'The transaction was sent and is in no block; the chain is past its expiry.' },
     BROADCAST_UNCONFIRMED: { job: true, doc: 'The transaction was sent, the node gave no status and the indexer does not show it yet.' },
-    CHAIN_EXECUTION_FAILED: { job: true, doc: 'The transaction is on chain and its contract call did not apply.' },
+    CHAIN_EXECUTION_FAILED: { job: true, doc: 'The transaction is on chain and its contract call did not apply, in whole or in part. `chainSegments` names the failed parts.' },
     CHAIN_EXECUTION_FAILED_UNCONFIRMED: { job: true, doc: 'The call failed on chain, and the block of the transaction is not recorded yet.' },
     CHILD_FAILED: { job: true, doc: 'A workflow step failed; the message names the steps already on chain.' },
     CHILD_RECONCILIATION_REQUIRED: { job: true, doc: 'A workflow step is on chain and a later step did not complete.' },
@@ -98,7 +99,6 @@ export const ERROR_CODES = {
     NETWORK_OR_TIMEOUT: { job: true, retryable: true, doc: 'The send failed before the node answered; nothing is on chain.' },
     POOL_INVALID: { job: true, retryable: true, doc: 'The pool reported the transaction invalid without a ledger code; a competing transaction may have spent a coin first.' },
     PROCESS_RESTART_BEFORE_BROADCAST: { job: true, doc: 'The server restarted after the transaction was announced and before it was sent.' },
-    PROCESS_RESTART_BEFORE_EXECUTION: { job: true, doc: 'The server restarted before the job did anything outside the database.' },
     PROCESS_RESTART_RECONCILE: { job: true, doc: 'The server restarted after the transaction was sent.' },
     PROCESS_RESTART_SESSION_CLOSED: { job: true, doc: 'The server restarted and closed the wallet session the queued job belongs to.' },
     PROCESS_RESTART_SESSION_JOB_DROPPED: { job: true, doc: 'The server restarted while a job of the wallet session itself was running.' },
@@ -111,6 +111,9 @@ export const ERROR_CODES = {
     UNKNOWN_ERROR: { job: true, doc: 'Any other failure; the message starts with the name of the error.' },
     WORKER_ROTATED: { job: true, doc: 'The wallet worker was restarted while the job was running in it.' },
 } as const satisfies Record<string, ErrorCodeSpec>;
+
+/** `Retry-After` of an answer with the code JOB_ADMISSION_BUSY, seconds. */
+export const JOB_ADMISSION_RETRY_AFTER_S = 2;
 
 type Specs = typeof ERROR_CODES;
 /** A code a request is refused with. */
@@ -139,8 +142,14 @@ export function retryableErrorCodes(): string[] {
         .filter(([, spec]) => spec.retryable && spec.status !== undefined).map(([code]) => code).sort();
 }
 
+/** The codes of a failed job that a new job may overcome, sorted. The client carries this list. */
+export function retryableJobErrorCodes(): string[] {
+    return Object.entries(ERROR_CODES as Record<string, ErrorCodeSpec>)
+        .filter(([, spec]) => spec.retryable && spec.job).map(([code]) => code).sort();
+}
+
 /** The generic code for each HTTP status. */
-export const STATUS_CLASS_CODES: Readonly<Record<number, ErrorCode>> = {
+const STATUS_CLASS_CODES: Readonly<Record<number, ErrorCode>> = {
     400: 'INVALID_ARGUMENT', 401: 'UNAUTHENTICATED', 403: 'FORBIDDEN', 404: 'NOT_FOUND', 409: 'CONFLICT',
     410: 'GONE', 412: 'PRECONDITION_FAILED', 413: 'PAYLOAD_TOO_LARGE', 429: 'RATE_LIMITED', 500: 'INTERNAL',
     501: 'NOT_IMPLEMENTED', 502: 'BAD_GATEWAY', 503: 'UNAVAILABLE'
@@ -207,8 +216,10 @@ export class SessionNotFoundError extends NightgateError {
     }
 }
 
-import { errorMessage } from '../../src/shared/error-message.mjs';
-export { errorMessage };
+/** The one answer for an action that signs with a session connected by its viewing key only. */
+export function signingKeyMissing(): NightgateError {
+    return new NightgateError('PRECONDITION_FAILED', 'Session has no signing key. Call connectWalletForSigning first.');
+}
 
 export function isNightgateError(err: unknown): err is NightgateError {
     return !!err && typeof err === 'object' && (err as { isNightgateError?: unknown }).isNightgateError === true

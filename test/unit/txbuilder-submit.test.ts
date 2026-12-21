@@ -1,7 +1,5 @@
-// `@odatano/nightgate-tx/txbuilder` self-funded submission helpers: reject
-// classification, one-shot submit, indexer probe, dust guard. The live path
-// is a consumer concern (own wallet, own node); everything here is pure or
-// runs against injected seams.
+// The self-funded submission helpers of the txbuilder: reject classification, one submit and the indexer probe.
+// Everything runs on injected seams.
 
 import { describe, it, expect, vi } from 'vitest';
 
@@ -197,7 +195,7 @@ describe('txbuilder submit: submitExtrinsic over a one-shot socket', () => {
             jsonrpc: '2.0', id: 1,
             error: { code: 1010, message: 'Invalid Transaction', data: 'Custom error: 170' }
         }));
-        const err = await submitExtrinsic('0xdead', { nodeUrl: 'wss://n/', WebSocketImpl: FakeWebSocket }).catch((e: Error & { dustRestored?: boolean; transport?: boolean; code?: number }) => e);
+        const err = await submitExtrinsic('0xdead', { nodeUrl: 'wss://n/', WebSocketImpl: FakeWebSocket }).catch((e: Error & { transport?: boolean; code?: number }) => e);
         expect(err.message).toContain('1010');
         expect(err.message).toContain('Custom error: 170');
         expect(err.code).toBe(1010);
@@ -212,7 +210,7 @@ describe('txbuilder submit: submitExtrinsic over a one-shot socket', () => {
             send() { /* never answers */ }
             close() { /* noop */ }
         }
-        const err = await submitExtrinsic('0xdead', { nodeUrl: 'wss://n/', timeoutMs: 30, WebSocketImpl: SilentWebSocket }).catch((e: Error & { dustRestored?: boolean; transport?: boolean; code?: number }) => e);
+        const err = await submitExtrinsic('0xdead', { nodeUrl: 'wss://n/', timeoutMs: 30, WebSocketImpl: SilentWebSocket }).catch((e: Error & { transport?: boolean; code?: number }) => e);
         expect(err.message).toMatch(/timed out .* probe the indexer/);
         expect(err.transport).toBe(true);
         expect(isTransportFailure(err)).toBe(true);
@@ -234,6 +232,30 @@ describe('txbuilder submit: submitExtrinsic over a one-shot socket', () => {
         expect(err.message).toContain('1000');
         expect(err.transport).toBe(true);
         expect(isTransportFailure(err)).toBe(true);
+    });
+
+    it('a close names only scheme and host, and its close code or port never reads as a node code', async () => {
+        const { submitExtrinsic, isTransportFailure, isAlreadyImported, isPreMempoolReject } = await importSubmit();
+        for (const code of [1010, 1013, 1014]) {
+            class ClosingWebSocket {
+                onopen: (() => void) | null = null;
+                onclose: ((ev: { code: number, reason: string }) => void) | null = null;
+                constructor() { setTimeout(() => this.onopen?.(), 0); }
+                send() { setTimeout(() => this.onclose?.({ code, reason: '' }), 0); }
+                close() { /* noop */ }
+            }
+            const err = await submitExtrinsic('0xdead', { nodeUrl: 'wss://user:tok@node.example:1016/rpc/SECRET?key=abc', WebSocketImpl: ClosingWebSocket })
+                .catch((e: Error & { transport?: boolean }) => e);
+            expect(err.message).toContain('wss://node.example:1016');
+            expect(err.message).not.toMatch(/tok|SECRET|key=abc/);
+            expect([isTransportFailure(err), isAlreadyImported(err), isPreMempoolReject(err)]).toEqual([true, false, false]);
+        }
+    });
+
+    it('an error flagged as transport is a transport failure whatever its text', async () => {
+        const { isTransportFailure } = await importSubmit();
+        expect(isTransportFailure(Object.assign(new Error('something unusual'), { transport: true }))).toBe(true);
+        expect(isTransportFailure(new Error('something unusual'))).toBe(false);
     });
 
     it('the close after a successful reply does not double-settle', async () => {
@@ -311,6 +333,10 @@ describe('txbuilder submit: probeLanded confirms by identifier', () => {
         await expect(probeLanded('id1', {
             indexerHttpUrl: 'http://i',
             fetchFn: fetchWith([{ block: { height: 44 } }])
+        })).resolves.toBeNull();
+        await expect(probeLanded('id1', {
+            indexerHttpUrl: 'http://i',
+            fetchFn: fetchWith([{ block: { height: 44 }, transactionResult: { status: 'SOMETHING_NEW', segments: [] } }])
         })).resolves.toBeNull();
     });
 
@@ -407,6 +433,14 @@ describe('txbuilder submit: probeLanded over the NIGHTGATE API', () => {
         const { waitLanded } = await importSubmit();
         const api = { ...client(null), transactionByTxId: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ extrinsicHash: '0xtx', blockHeight: 1, status: 'SUCCESS', failedSegments: [] }) };
         await expect(waitLanded('id1', { api, timeoutMs: 1_000, pollMs: 1 })).resolves.toEqual(expect.objectContaining({ applied: true }));
+    });
+
+    it('a server that does not answer reads as unknown once timeoutMs has passed', async () => {
+        const { probeLanded } = await importSubmit();
+        const api = { ...client(null), transactionByTxId: vi.fn(() => new Promise<never>(() => { /* never answers */ })) };
+        const t0 = Date.now();
+        await expect(probeLanded('id1', { api, timeoutMs: 20 })).resolves.toBeNull();
+        expect(Date.now() - t0).toBeLessThan(5_000);
     });
 
     it('without an indexer URL or api the probe refuses', async () => {

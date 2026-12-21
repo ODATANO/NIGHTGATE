@@ -14,6 +14,9 @@ export interface ShieldedWalletInstance {
     serializeState(): Promise<string>;
 }
 
+/** A compiled contract class, as compactc writes it. */
+export type ContractClass = new (...args: never[]) => object;
+
 /** A call prepared by one of the `prepare*` helpers. */
 export interface PreparedCall {
     circuitId: string;
@@ -45,7 +48,7 @@ export interface ZkAssetResult {
 export interface EnsureZkAssetsInput {
     /** A server's `/zk-config/<contract>` URL. Required unless `package` is given. */
     zkConfigBaseUrl?: string;
-    /** Where the downloaded files are kept; default `~/.cache/nightgate-txbuilder/<contractName>`. */
+    /** Where the downloaded files are kept. Required unless `package` is given. */
     cacheDir?: string;
     /**
      * An installed contract package (`@odatano/contract-<name>`).
@@ -99,8 +102,8 @@ export interface CreateTxBuilderInput {
      */
     provingMode?: 'wasm' | 'server';
     /**
-     * Server proving only. Timeout of one proof request in ms, default 300000.
-     * The SDK retries a timed-out proof, so set it above your slowest circuit.
+     * Server proving only. Deadline of one proof request with its retries in ms, default 300000.
+     * A timed-out proof is not retried, so set it above your slowest circuit.
      */
     proofTimeoutMs?: number;
     /**
@@ -126,7 +129,7 @@ export interface CreateTxBuilderInput {
     /** Defaults to the global `fetch`. */
     fetchFn?: typeof fetch;
     /** The compiled contract class. Not needed with `package`. */
-    contractClass?: Function;
+    contractClass?: ContractClass;
     contractName?: string;
     privateStateId?: string;
     /**
@@ -158,7 +161,6 @@ export interface CreateTxBuilderInput {
     onProgress?: (e: BuilderProgressEvent) => void;
 }
 
-/** Where a syncing sub-wallet stands, at most once a second per wallet and once more when it reaches the tip. */
 /** The check of the contract's proving files starts. */
 export interface ZkAssetsProgress { phase: 'zk-assets'; }
 /** A proving file of the contract was downloaded. The counts are the totals of the run so far; `circuit` is absent for the compiler manifest. */
@@ -167,7 +169,7 @@ export interface ZkAssetProgress { phase: 'zk-asset'; circuit?: string; file: st
 export interface WalletProgress { phase: 'wallet'; }
 /** A file of the wallet's own proving material was read from disk or downloaded. */
 export interface ProverMaterialProgress { phase: 'prover-material'; file: string; source: 'local' | 'remote'; bytes: number; }
-/** A build starts. `circuit` names the calls joined by `+`, or `<deploy>`. */
+/** A build starts. `circuit` names the calls joined by `+`, or is `<deploy>` or `<maintenance>`. */
 export interface BuildProgress { phase: 'build'; circuit: string; }
 /** The calls of a batch were put in order. `before` and `after` list each call with its segment and stage. */
 export interface BatchOrderProgress { phase: 'batch-order'; before: string; after: string; stageGrouped: boolean; }
@@ -177,7 +179,7 @@ export interface BatchGasCheckProgress { phase: 'batch-gas-check'; outcome: 'ski
 export interface GasFigures { readTime: string; computeTime: string; bytesWritten: string; bytesDeleted: string; }
 /** The declared gas of a single call was raised by `factor`, which can be below `requested`. A call without a stage has no figures for it. */
 export interface GasHeadroomProgress { phase: 'gas-headroom'; factor: number; requested: number; guaranteed?: GasFigures; fallible?: GasFigures; }
-/** A build is done. `contractAddress` is set for a deploy. */
+/** A build is done. `contractAddress` is set for a deploy and for a maintenance update. */
 export interface BuiltProgress { phase: 'built'; bytes: number; bound: boolean; contractAddress?: string; }
 /** What a builder reports through `onProgress`. Check `phase` to read an event's fields. */
 export type BuilderProgressEvent =
@@ -279,23 +281,27 @@ export interface BuildSponsorableBoundInput extends BuildSponsorableInput { bind
 export interface BuildSponsorableUnboundInput extends BuildSponsorableInput { bind: false; }
 
 /** A sealed transaction without a fee, as base64. Send it to sponsorFinalized. */
-export interface BuiltBoundTransaction {
+export interface BuiltBoundBytes {
     finalizedTxB64: string;
     unboundTxB64?: undefined;
     serializedBytes: number;
     bound: true;
-    /** The contract's private state after the call, the last call of a batch or the constructor. It counts once the transaction landed. */
-    nextPrivateState: unknown;
 }
 /** A signed but unsealed transaction without a fee, as base64. Send it to sponsorUnbound. */
-export interface BuiltUnboundTransaction {
+export interface BuiltUnboundBytes {
     unboundTxB64: string;
     finalizedTxB64?: undefined;
     serializedBytes: number;
     bound: false;
+}
+export interface BuiltPrivateState {
     /** The contract's private state after the call, the last call of a batch or the constructor. It counts once the transaction landed. */
     nextPrivateState: unknown;
 }
+/** A built contract call or deploy, sealed. */
+export interface BuiltBoundTransaction extends BuiltBoundBytes, BuiltPrivateState {}
+/** A built contract call or deploy, unsealed. */
+export interface BuiltUnboundTransaction extends BuiltUnboundBytes, BuiltPrivateState {}
 export type BuiltTransaction = BuiltBoundTransaction | BuiltUnboundTransaction;
 
 export interface TxBuilder {
@@ -386,8 +392,9 @@ export interface BuildMaintenanceSponsorableInput {
 }
 export interface BuildMaintenanceSponsorableBoundInput extends BuildMaintenanceSponsorableInput { bind?: true; }
 export interface BuildMaintenanceSponsorableUnboundInput extends BuildMaintenanceSponsorableInput { bind: false; }
-export interface BuiltBoundMaintenance extends BuiltBoundTransaction { contractAddress: string; }
-export interface BuiltUnboundMaintenance extends BuiltUnboundTransaction { contractAddress: string; }
+/** A maintenance update or a deploy the caller made itself. Neither runs contract code here, so there is no private state. */
+export interface BuiltBoundMaintenance extends BuiltBoundBytes { contractAddress: string; }
+export interface BuiltUnboundMaintenance extends BuiltUnboundBytes { contractAddress: string; }
 export type BuiltMaintenance = BuiltBoundMaintenance | BuiltUnboundMaintenance;
 /** Seals a ledger transaction for a wallet SDK call. `forks` is the `forks` of the wallet's resolved configuration. */
 export declare function sealTx(stage: 'Unproven' | 'Unbound' | 'Finalized', tx: { serialize(): Uint8Array }, forks?: { v9: bigint }): Promise<unknown>;
@@ -424,14 +431,14 @@ export interface ProverMaterialOptions {
 export declare function createProverMaterialProvider(opts?: ProverMaterialOptions): ProverMaterialProvider;
 export declare function defaultProverMaterialDir(): string;
 /** Returns the address of the contract a deploy transaction creates. Throws unless it deploys exactly one contract. */
-export declare function readDeployAddress(tx: unknown): string;
+export declare function readDeployAddress(tx: LedgerTransaction): string;
 
 // ---- paying your own fee and submitting to the node directly
 
 /** A decoded ledger transaction. */
 export interface LedgerTransaction {
     serialize(): Uint8Array;
-    identifiers(): Iterable<unknown>;
+    identifiers(): Iterable<string>;
 }
 
 /** Decodes a transaction from bytes or base64. Accepts sealed and unsealed transactions. */
@@ -440,14 +447,14 @@ export declare function deserializeTransaction(bytesOrB64: Uint8Array | string):
 export declare function txIds(tx: LedgerTransaction): string[];
 
 export interface SubmitOptions {
-    /** Node WebSocket RPC URL (`ws://` or `wss://`), your own node or a hosted one with its token in the URL. */
+    /** Node WebSocket RPC URL (`ws://` or `wss://`), your own node or a hosted one with its token in the URL. Errors name its scheme and host only. */
     nodeUrl: string;
     /** Node HTTP URL. Derived from `nodeUrl` when omitted. */
     nodeHttpUrl?: string;
     /** Default 30000 ms. After a timeout the transaction may still have arrived, so check before resending. */
     timeoutMs?: number;
-    /** Defaults to `ws`. */
-    WebSocketImpl?: Function;
+    /** The WebSocket class to open the connection with. Defaults to `ws`. */
+    WebSocketImpl?: new (url: string) => object;
 }
 
 /**
@@ -455,7 +462,10 @@ export interface SubmitOptions {
  * Needs the optional dependency `@polkadot/api`.
  */
 export declare function submitFinalized(tx: LedgerTransaction | Uint8Array | string, opts: SubmitOptions): Promise<string>;
-/** Submits an already encoded extrinsic and returns its hash. */
+/**
+ * Submits an already encoded extrinsic and returns its hash.
+ * An error of the connection carries `transport: true`, an answer of the node its `code` and `data`.
+ */
 export declare function submitExtrinsic(extrinsicHex: string, opts: SubmitOptions): Promise<string>;
 /** Turns a ws(s):// node URL into the matching http(s):// URL. */
 export declare function nodeHttpUrlFor(nodeUrl: string): string;
@@ -487,11 +497,11 @@ export interface StaleTranscriptRebuildOptions {
 }
 /** Runs `attempt` again after a 'stale-transcript' rejection. `attempt` must build a new transaction each time. */
 export declare function rebuildOnStaleTranscript<T>(attempt: (retry: number) => Promise<T>, opts?: StaleTranscriptRebuildOptions): Promise<T>;
-/** Whether the node refused the transaction before the mempool (1010, 1014, 1016). No fee was spent. */
+/** Whether the node answered with a refusal before the mempool (1010, 1014, 1016). No fee was spent. Never true for a lost connection. */
 export declare function isPreMempoolReject(err: unknown): boolean;
 /** Whether the connection failed while sending. Check with `probeLanded`, then resend the same bytes. Never rebuild. */
 export declare function isTransportFailure(err: unknown): boolean;
-/** Whether the transaction is already in the pool (1013). After a resend this means the first send worked. */
+/** Whether the node answered that the transaction is already in the pool (1013). After a resend this means the first send worked. */
 export declare function isAlreadyImported(err: unknown): boolean;
 
 export interface LandedProbeResult {
@@ -507,7 +517,9 @@ export interface LandedProbeResult {
 /** Where to ask whether a transaction landed: an indexer, or a NIGHTGATE server (`connect()` options or client). */
 export interface LandedProbeSource {
     indexerHttpUrl?: string;
+    /** Wins over `indexerHttpUrl`. */
     api?: ConnectOptions | NightgateClient;
+    /** For the indexer only. A request through `api` uses the `fetch` of its `connect()` options. */
     fetchFn?: typeof fetch;
 }
 
@@ -515,9 +527,9 @@ export interface LandedProbeSource {
 export declare function runtimeVersionProblem(manifest: { compactRuntime?: string } | undefined, installed?: string): string | null;
 
 /** The gateway's indexer lane for `connect()` options with a gateway key (`oda_…`), the key in the query string; null otherwise. */
-export declare function gatewayIndexerUrls(api: unknown): { indexerHttpUrl: string; indexerWsUrl: string } | null;
+export declare function gatewayIndexerUrls(api: ConnectOptions | NightgateClient | null | undefined): { indexerHttpUrl: string; indexerWsUrl: string } | null;
 
-/** Asks the indexer or the NIGHTGATE server whether a transaction landed. Returns null while this is not known yet. */
+/** Asks the indexer or the NIGHTGATE server whether a transaction landed. Returns null while this is not known yet, also without an answer within `timeoutMs` (default 15000). */
 export declare function probeLanded(txId: string, opts: LandedProbeSource & { timeoutMs?: number }): Promise<LandedProbeResult | null>;
 /** Calls `probeLanded` until the transaction is found or `timeoutMs` has passed. Use it when a resend is rejected. */
 export declare function waitLanded(txId: string, opts: LandedProbeSource & { timeoutMs?: number, pollMs?: number }): Promise<LandedProbeResult | null>;
@@ -533,7 +545,7 @@ export declare function ensureZkAssets(input: EnsureZkAssetsInput & {
 /** What the builder loads from an installed contract package. */
 export interface BuilderPackage {
     package: { name: string; version: string; root: string };
-    contractClass: Function;
+    contractClass: ContractClass;
     contractName: string;
     privateStateId: string;
     zkConfigDir: string;
@@ -687,7 +699,7 @@ export interface SwapWallet {
     pendingBalances(): Promise<Record<string, bigint>>;
     /** The unreserved coins, smallest first. */
     coins(): Promise<SwapLeg[]>;
-    /** The coins the halves and transfers built from this seed keep reserved, each with the instant the SDK stops waiting for it (null when unknown). */
+    /** The coins the halves and transfers built from this seed keep reserved, each with the instant the SDK releases it (null until the sync saw the booking). */
     pending(): Promise<Array<{ tokenType: string; amount: bigint; ttl: string | null }>>;
     /**
      * Releases the coins of a half or transfer whose build-time `revert()` is gone with its process: the offer
@@ -717,9 +729,8 @@ export interface SwapWallet {
     close(): Promise<void>;
 }
 
-/** Default limit of coins one half may spend. */
-export declare const SWAP_MAX_INPUTS: 4;
-/** A coin as the wallet SDK lists it. */
+/** Default limit of coins one half may spend: the sponsor's default of NIGHTGATE_SPONSOR_MAX_INPUTS. */
+export declare const SWAP_MAX_INPUTS: number;
 
 /** Creates a wallet for swapping. It syncs only the private coins of the seed. */
 export declare function createSwapWallet(opts: CreateSwapWalletInput): Promise<SwapWallet>;
@@ -740,7 +751,7 @@ export interface CreateUnshieldedWalletInput {
     ttlMinutes?: number;
 }
 
-/** What a plain unshielded transfer moves. `to` is the recipient's raw address (64 hex). */
+/** What a plain unshielded transfer moves. */
 export interface UnshieldedTransferTerms {
     tokenType: string;
     amount: bigint;

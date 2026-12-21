@@ -49,7 +49,7 @@ function stubHttpTimeout() {
 
 describe('getIndexerTip', () => {
     beforeEach(() => { indexerTipCache.clear(); wsTip.block = null; wsTip.opened = 0; });
-    afterEach(() => { vi.unstubAllGlobals(); delete process.env.NIGHTGATE_INDEXER_TIP_GRACE_MS; });
+    afterEach(() => { vi.unstubAllGlobals(); });
 
     it('answers from the HTTP query without opening a subscription', async () => {
         const now = Date.now();
@@ -93,7 +93,7 @@ describe('getIndexerTip', () => {
 
         stubHttpTip(Date.now(), '500');
         await getIndexerTip(URL);
-        process.env.NIGHTGATE_INDEXER_TIP_GRACE_MS = '0';
+        vi.stubEnv('NIGHTGATE_INDEXER_TIP_GRACE_MS', '0');
         stubHttpTimeout();
         expect(await getIndexerTip(URL)).toEqual({ height: null, timestampMs: null, error: 'timeout', via: null });
     });

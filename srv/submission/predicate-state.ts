@@ -2,7 +2,6 @@
 // A claim key is the map key under which the contract stores one proven claim. This module picks the key for each claim type.
 // Decoding the state runs in wasm, so this module does not import `@sap/cds` and runs in the decode worker.
 import {
-    CLAIM_TAG,
     readPredicateResult,
     computeRecordKey,
     computeFieldPredicateClaimKey,
@@ -10,30 +9,16 @@ import {
     computeFieldMembershipClaimKey,
     computeDocumentIntegrityClaimKey,
     computeDocumentDiffClaimKey,
-    expandAllowedMask,
     anchorOf,
-    anchoredRootOf,
     type PredicateLedger,
-    type PredicateResultKind,
-    type ReadPredicateResultDeps
+    type PredicateResultKind
 } from '@odatano/contract-kit';
 import { importArtifact } from './artifact-import';
 import { buildPublicDataProvider, queryLedger9ContractStateAtTip } from '../midnight/public-data-provider';
+import { loadCompactRuntime } from '../midnight/sdk-loader';
 
-export {
-    CLAIM_TAG,
-    readPredicateResult,
-    computeRecordKey,
-    computeFieldPredicateClaimKey,
-    computeFieldEqualityClaimKey,
-    computeFieldMembershipClaimKey,
-    computeDocumentIntegrityClaimKey,
-    computeDocumentDiffClaimKey,
-    expandAllowedMask,
-    anchorOf,
-    anchoredRootOf
-};
-export type { PredicateLedger, PredicateResultKind, ReadPredicateResultDeps };
+export { computeRecordKey };
+export { expandAllowedMask } from '@odatano/contract-kit';
 
 /** The compiled contract module, as far as the state readers use it. */
 export interface ContractArtifact<L> {
@@ -43,7 +28,7 @@ export interface ContractArtifact<L> {
 
 /** True when compact-runtime refused the read. On a state lookup that means the state belongs to another contract than the artifact. */
 export async function refusedByRuntime(err: unknown): Promise<boolean> {
-    const { CompactError } = await import('@midnight-ntwrk/compact-runtime');
+    const { CompactError } = await loadCompactRuntime();
     return CompactError.is(err);
 }
 
@@ -75,7 +60,6 @@ export interface ReadPredicateStateForContractArgs {
     contractProvidersConfig: import('../midnight/providers').ContractProvidersConfig;
     /** The indexer's newest block, to read the state at. Without it the latest state is read. */
     tipHeight?: number;
-    computeFieldClaimKey?: typeof computeFieldPredicateClaimKey;
     nowSeconds?: number;
 }
 
@@ -112,8 +96,8 @@ async function claimStateOf(args: ReadPredicateStateForContractArgs): Promise<bo
         : args.setRoot ? 'membership'
         : 'field';
     let claimKey: string;
-    if (kind === 'integrity' || kind === 'diff') {
-        const recordKeyB = await computeRecordKey(args.attesterIdB ?? args.attesterId, args.payloadHashB!);
+    if (args.payloadHashB && (kind === 'integrity' || kind === 'diff')) {
+        const recordKeyB = await computeRecordKey(args.attesterIdB ?? args.attesterId, args.payloadHashB);
         const anchorB = anchorOf(led, recordKeyB);
         if (anchorB === null) return false;
         // Two documents can only be compared if they use the same field layout.
@@ -135,7 +119,7 @@ async function claimStateOf(args: ReadPredicateStateForContractArgs): Promise<bo
             throw new Error('threshold and op are required for a numeric predicate claim');
         }
         if (!args.fieldKey) throw new Error('fieldKey is required for a numeric predicate claim');
-        claimKey = await (args.computeFieldClaimKey ?? computeFieldPredicateClaimKey)(
+        claimKey = await computeFieldPredicateClaimKey(
             recordKeyA, anchorA.root, anchorA.schema, args.fieldKey, args.threshold, args.op);
     }
 

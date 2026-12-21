@@ -5,12 +5,12 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
-import { createTxBuilder } from '../src/txbuilder/index.mjs';
+import { createTxBuilder, probeLanded } from '../src/txbuilder/index.mjs';
 import { prepareAttest } from '../src/browser/index.mjs';
 import { Contract } from '@odatano/contract-attestation-vault';
 import { connect } from '../src/sdk/client.mjs';
+import { URL_BASE as BASE, loginOptions } from './lib/e2e-client.mjs';
 
-const BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
 const V = [process.env.NIGHTGATE_VAULT, process.env.NIGHTGATE_VAULT2].filter(Boolean);
 const IHTTP = process.env.NIGHTGATE_INDEXER_HTTP_URL, NODE = process.env.NIGHTGATE_NODE_URL;
 const N = Number(process.env.NIGHTGATE_BURST_N || '4');
@@ -23,7 +23,7 @@ mkdirSync(DIR, { recursive: true });
 const ng = connect({
   baseUrl: BASE, timeoutMs: 60 * 60 * 1000,
   agentToken: process.env.NIGHTGATE_AGENT_TOKEN || undefined,
-  username: process.env.NIGHTGATE_HTTP_USER, password: process.env.NIGHTGATE_HTTP_PASSWORD
+  ...loginOptions()
 });
 
 async function build(i) {
@@ -62,12 +62,9 @@ const settled = await Promise.allSettled(built.map(r =>
 const dt = ((Date.now() - t0) / 1000).toFixed(1);
 console.log(`\nburst settled in ${dt}s`);
 
+// The sponsor returns the transaction identifier, the key probeLanded looks up.
 async function blockOf(txId) {
-  // The sponsor returns the tx IDENTIFIER (tx.identifiers().at(-1)), so query by identifier, not hash.
-  const q = `{ transactions(offset:{identifier:"${txId}"}) { block { height } } }`;
-  try { const r = await fetch(IHTTP, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) });
-    const j = await r.json(); const h = j.data?.transactions?.[0]?.block?.height; if (h != null) return h; } catch {}
-  return null;
+  try { return (await probeLanded(txId, { indexerHttpUrl: IHTTP }))?.height ?? null; } catch { return null; }
 }
 
 const landed = [], failed = [];

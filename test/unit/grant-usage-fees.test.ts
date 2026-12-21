@@ -1,11 +1,10 @@
-/**
- * The fee sum of a grant's usage finds the transaction of a job by its
- * ledger hash or by one of its identifiers, and counts each transaction
- * once. Runs against a real in-memory database.
- */
+/** The fee sum of a grant finds a job's transaction by its ledger hash or one of its identifiers and counts each transaction once.
+ *  Runs on the in-memory database. */
 import cds from '@sap/cds';
 import { sumIndexedFees } from '../../srv/sessions/agent-grants';
 import type { DbRunner } from '../../srv/utils/db-types';
+import { clearChainTables, seedBlock, seedTransaction } from '../fixtures/chain-rows';
+import { TransactionFees, TransactionIdentifiers } from '#cds-models/midnight';
 
 cds.test(__dirname + '/../..');
 
@@ -18,25 +17,17 @@ describe('sumIndexedFees', () => {
     let db: DbRunner;
 
     beforeAll(async () => {
-        db = await cds.connect.to('db') as unknown as DbRunner;
-        const { INSERT, DELETE } = cds.ql;
-        for (const entity of ['TransactionFees', 'TransactionIdentifiers', 'Transactions', 'Blocks']) {
-            await db.run(DELETE.from(`midnight.${entity}`));
-        }
-        const blockId = cds.utils.uuid();
-        await db.run(INSERT.into('midnight.Blocks').entries({
-            ID: blockId, hash: hex('b0'), height: 1, protocolVersion: 1, timestamp: 1_700_000_000, author: hex('a0')
-        }));
+        db = await cds.connect.to('db');
+        const { INSERT } = cds.ql;
+        await clearChainTables(db);
+        const blockId = await seedBlock(db, 1, { hash: hex('b0'), author: hex('a0') });
         const fees = [['100'], ['50'], ['7', '3']];
         for (const [i, paid] of fees.entries()) {
-            const ID = cds.utils.uuid();
-            await db.run(INSERT.into('midnight.Transactions').entries({
-                ID, blockHeight: 1, indexInBlock: i, extrinsicHash: EXTRINSIC[i], txHash: LEDGER[i], protocolVersion: 1, transactionType: 'REGULAR', block_ID: blockId
-            }));
+            const ID = await seedTransaction(db, blockId, { extrinsicHash: EXTRINSIC[i], txHash: LEDGER[i] });
             for (const paidFees of paid) {
-                await db.run(INSERT.into('midnight.TransactionFees').entries({ ID: cds.utils.uuid(), paidFees, estimatedFees: paidFees, transaction_ID: ID }));
+                await db.run(INSERT.into(TransactionFees).entries({ ID: cds.utils.uuid(), paidFees, estimatedFees: paidFees, transaction_ID: ID }));
             }
-            if (i === 2) await db.run(INSERT.into('midnight.TransactionIdentifiers').entries({ txId: IDENTIFIER, transaction_ID: ID }));
+            if (i === 2) await db.run(INSERT.into(TransactionIdentifiers).entries({ txId: IDENTIFIER, transaction_ID: ID }));
         }
     });
 

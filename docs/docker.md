@@ -16,7 +16,7 @@ docker compose -f docker/docker-compose.yml up -d nightgate
 
 With `docker run`, pass the same variables with `-e`, plus `-p 127.0.0.1:4004:4004 -v nightgate-data:/data --init`. Basic auth is plain text, so publish on another address only behind a TLS proxy.
 
-- Node and indexer are built in for preview and undeployed only. Every other network needs `NIGHTGATE_NODE_URL` and `NIGHTGATE_INDEXER_HTTP_URL`. On mainnet and preprod the entrypoint refuses to start without them. On stagenet the server starts and stays offline. See [self-hosted.md](self-hosted.md).
+- Node and indexer are built in for preview and undeployed only. Every other network needs `NIGHTGATE_NODE_URL` and `NIGHTGATE_INDEXER_HTTP_URL`. On mainnet, preprod and stagenet the entrypoint refuses to start without them. See [self-hosted.md](self-hosted.md).
 - The container runs as uid 1000. A bind-mounted `/data` must be writable by it.
 - Compose publishes every port on `127.0.0.1`: the server (4004), the node (9944, 30333), the indexer (8088) and the proof server (6300). `NIGHTGATE_BIND_ADDRESS=0.0.0.0` publishes the server on all addresses, `NODE_BIND_ADDRESS` and `INDEXER_BIND_ADDRESS` do the same for node and indexer. Basic auth is plain text without TLS, so put a TLS reverse proxy in front.
 - Behind a reverse proxy set `NIGHTGATE_TRUST_PROXY` to the number of proxies. Without it every caller has the proxy's address, so the rate limits per address and the login throttle count all callers as one: 20 wrong passwords lock everyone out for 15 minutes. Set it only when no caller can reach the server directly.
@@ -49,9 +49,9 @@ With `docker run`, pass the same variables with `-e`, plus `-p 127.0.0.1:4004:40
 | `NIGHTGATE_NODE_FLAGS` | `--no-concurrent-recompilation` | V8 flags on the node command line. Empty sets none |
 | `NIGHTGATE_SQLITE_BUSY_TIMEOUT_MS` | `30000` | How long a SQLite write waits for the lock |
 | `NIGHTGATE_IMAGE_TAG` | the release | Compose only: the image tag to run |
-| `NIGHTGATE_WATCHDOG_CYCLE_GRACE` | `900` | Watchdog only: seconds a restart cycle counts as tried |
+| `NIGHTGATE_WATCHDOG_CYCLE_GRACE` | `900` | Watchdog only: seconds after a crawler cycle in which a failing crawler gets a restart, not another cycle |
 
-Compose also passes `ENCRYPTION_KEYS`, `ENCRYPTION_KEY_ACTIVE`, `NIGHTGATE_DB_DEPLOY`, `NIGHTGATE_PUBLIC_VERIFY`, `NIGHTGATE_FEE_SPONSOR_SESSIONS` and `NIGHTGATE_SPONSOR_POLICY_FILE`. Any other variable needs an entry under `environment` in `docker/docker-compose.yml`. All variables: [reference.md](reference.md#environment-variables).
+Compose also passes `ENCRYPTION_KEYS`, `ENCRYPTION_KEY_ACTIVE`, `NIGHTGATE_INDEXER_WS_URL`, `NIGHTGATE_PROOF_TIMEOUT_MS`, `NIGHTGATE_CRAWLER_START_HEIGHT`, `NIGHTGATE_CRAWLER_MAX_BPS`, `NIGHTGATE_ALLOW_MAINNET_SUBMISSION`, `NIGHTGATE_DB_DEPLOY`, `NIGHTGATE_PUBLIC_VERIFY`, `NIGHTGATE_FEE_SPONSOR_SESSIONS` and `NIGHTGATE_SPONSOR_POLICY_FILE`. Any other variable needs an entry under `environment` in `docker/docker-compose.yml`. All variables: [reference.md](reference.md#environment-variables).
 
 ## Schema upgrades on SQLite
 
@@ -116,8 +116,8 @@ After three unhealthy checks it asks `getReadiness()` which check fails:
 
 - On SIGTERM every wallet state is saved, up to 60 s. Running submits get up to 40 s of that, the saves the rest. A dust snapshot whose check does not fit is left at its last periodic save. Compose sets `stop_grace_period: 90s`. With `docker stop` pass `-t 90`.
 - Compose sets `init: true` so zombie processes are reaped. With `docker run` pass `--init`.
-- One instance per database. A second process on the same database refuses to start.
-- Without `NIGHTGATE_DB_URL` the entrypoint allows SQLite under the production profile. Use PostgreSQL in production.
+- One instance per database. A second process on the same database stays offline.
+- Without `NIGHTGATE_DB_URL` the image runs on the SQLite file in `NIGHTGATE_DB_PATH`. SQLite with one instance is supported, in production too.
 - Mainnet submission is off unless `NIGHTGATE_ALLOW_MAINNET_SUBMISSION` is `true`, because a transaction there spends real NIGHT and DUST. Until then an action that submits answers 403. Indexing and reads work either way.
 - The image carries the prover keys of `counter`, `token-factory`, `holder-registry`, `attestation-vault` and `attestation-vault-32`.
 - Own contracts: mount a directory as `NIGHTGATE_CONTRACTS_DIR` and call the admin action `registerContract`. The registration persists across restarts.

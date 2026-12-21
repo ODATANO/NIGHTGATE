@@ -63,7 +63,7 @@ CDS_CONFIG="$(node /app/docker/cds-config.mjs)" || exit 1
 export CDS_CONFIG
 
 if [ -n "$DB_URL" ]; then
-    DB_LABEL="postgres ($(printf '%s' "$DB_URL" | sed -E 's#://([^:/@]*)(:[^@]*)?@#://\1:***@#'))"
+    DB_LABEL="postgres ($(node -e 'console.log(require("/app/srv/utils/redact-url.js").redactUrlCredentials(process.argv[1]))' "$DB_URL"))"
     if [ "${NIGHTGATE_DB_DEPLOY:-auto}" != "never" ]; then
         echo "Deploying schema to PostgreSQL (additive evolution; NIGHTGATE_DB_DEPLOY=never skips this)"
         # Renamed columns and moved keys must be in place before the deploy, which only adds columns.

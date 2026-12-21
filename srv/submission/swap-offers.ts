@@ -1,32 +1,32 @@
 // Database rows of the swap offer board. The board only lists offers and holds no funds.
 // An offer closes when it is filled on chain, withdrawn by its poster, or expires.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 import { SwapOffers, type SwapOffer } from '#cds-models/midnight';
 import { runWithoutAmbientTx } from './background-jobs';
 import { HEX64_RE } from '../utils/hex';
 import { parseJsonStringList } from '../utils/json-list';
 import { NightgateError, errorMessage } from '../utils/errors';
-import type { DbRunner } from '../utils/db-types';
+import { affectedRows, type DbRunner } from '../utils/db-types';
 
 const log = cds.log('nightgate:swap-offers');
 const { SELECT, UPDATE } = cds.ql;
 
-
 export type SwapOfferStatus = SwapOffer['status'];
 
+/** The update that saves an expiry. The offer closed and last changed when it expired, not when the row is written. */
+function expiryUpdate() {
+    const atExpiry = { xpr: [{ ref: ['expiresAt'] }] };
+    return UPDATE.entity(SwapOffers).set({ status: 'expired', closedAt: atExpiry, modifiedAt: atExpiry });
+}
 
 export async function expireSwapOffers(db: DbRunner, now: Date = new Date()): Promise<number> {
-    const stamp = now.toISOString();
-    const n = await runWithoutAmbientTx(() => db.run(
-        UPDATE.entity(SwapOffers).set({ status: 'expired', closedAt: stamp }).where({ status: 'open', expiresAt: { '<': stamp } })
-    ));
-    return typeof n === 'number' ? n : 0;
+    return affectedRows(await runWithoutAmbientTx(() => db.run(
+        expiryUpdate().where({ status: 'open', expiresAt: { '<': now.toISOString() } })
+    )));
 }
 
 export async function loadSwapOffer(db: DbRunner, offerId: string): Promise<SwapOffer | null> {
-    const row = await runWithoutAmbientTx(() => db.run(SELECT.one.from(SwapOffers).where({ ID: offerId })));
-    return (row as SwapOffer | null) ?? null;
+    return (await runWithoutAmbientTx(() => db.run(SELECT.one.from(SwapOffers).where({ ID: offerId })))) ?? null;
 }
 
 /** The status shown to readers. An open row past its expiry shows as expired, even before it is saved. */
@@ -49,19 +49,16 @@ export async function requireOpenSwapOffer(runner: DbRunner, offerId: string): P
 
 /** Retires the open offers that were posted for one taker. The board lists only offers anyone can take. */
 export async function retireOffersForOneTaker(db: DbRunner, now: Date = new Date()): Promise<number> {
-    const n = await runWithoutAmbientTx(() => db.run(
+    return affectedRows(await runWithoutAmbientTx(() => db.run(
         UPDATE.entity(SwapOffers).set({ status: 'retired', closedAt: now.toISOString() }).where({ status: 'open', takerSecretHash: { '!=': null } })
-    ));
-    return typeof n === 'number' ? n : 0;
+    )));
 }
 
 async function moveSwapOffer(db: DbRunner, offerId: string, from: SwapOfferStatus[], status: Exclude<SwapOfferStatus, 'open'>, txHash?: string | null): Promise<boolean> {
-    const n = await runWithoutAmbientTx(() => db.run(
-        UPDATE.entity(SwapOffers)
-            .set({ status, closedAt: new Date().toISOString(), ...(txHash ? { filledTxHash: txHash } : {}) })
-            .where({ ID: offerId, status: { in: from } })
-    ));
-    return typeof n === 'number' ? n > 0 : !!n;
+    const update = status === 'expired'
+        ? expiryUpdate()
+        : UPDATE.entity(SwapOffers).set({ status, closedAt: new Date().toISOString(), ...(txHash ? { filledTxHash: txHash } : {}) });
+    return affectedRows(await runWithoutAmbientTx(() => db.run(update.where({ ID: offerId, status: { in: from } })))) > 0;
 }
 
 /** Close one offer. Does nothing if it is no longer open. */
@@ -74,7 +71,7 @@ export async function fillSwapOffer(db: DbRunner, offerId: string, txHash?: stri
     return moveSwapOffer(db, offerId, ['open', 'retired', 'expired'], 'filled', txHash);
 }
 
-/** Closes every open offer that uses an input spent by a confirmed transaction, because such an offer can never be filled. */
+/** Closes every open offer that uses an input a confirmed transaction spent. The board shows it as filled by that transaction. */
 export async function closeSwapOffersByNullifiers(db: DbRunner, nullifiers: unknown[], txHash?: string | null): Promise<string[]> {
     const landed = new Set(nullifiers.map(n => String(n ?? '').trim().toLowerCase()).filter(n => HEX64_RE.test(n)));
     if (landed.size === 0) return [];

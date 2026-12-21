@@ -1,11 +1,4 @@
-/**
- * Branch coverage for srv/utils/nightgate-config.ts.
- *
- * The end-to-end runtime paths are already exercised via runtime-initialize
- * and the indexer/sessions tests. This file isolates the small helpers so we
- * cover the edge branches (invalid network, empty config, env-only flows,
- * private-state backend selection, etc.) without spinning up the full server.
- */
+/** The helpers of srv/utils/nightgate-config.ts without a booted server: invalid network, empty config, settings from the environment only. */
 
 import {
     DEFAULT_NETWORK,
@@ -25,12 +18,13 @@ import {
     isCloseSessionsOnRestartEnabled,
     resolveSubmissionEndpoints,
     resolveEffectiveProvingMode,
-    resolveProofTimeoutMs,
     deriveIndexerWsUrl,
     DEFAULT_INDEXER_URLS,
-    missingEndpointsMessage
+    missingEndpointsMessage,
+    type NightgateConfig
 } from '../../srv/utils/nightgate-config';
 import { CONFIG_TABLE } from '../../srv/utils/config-table';
+import { configNumber } from '../../srv/utils/config';
 
 const ENV_KEYS = [
     'NIGHTGATE_NETWORK',
@@ -53,20 +47,9 @@ const ENV_KEYS = [
     'NIGHTGATE_PROOF_SERVER_URL',
     'NIGHTGATE_ZK_CONFIG_BASE'
 ] as const;
-const originalEnv = Object.fromEntries(
-    ENV_KEYS.map((k) => [k, process.env[k]])
-) as Record<(typeof ENV_KEYS)[number], string | undefined>;
 
 beforeEach(() => {
-    for (const k of ENV_KEYS) delete process.env[k];
-});
-
-afterAll(() => {
-    for (const k of ENV_KEYS) {
-        const v = originalEnv[k];
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-    }
+    for (const k of ENV_KEYS) vi.stubEnv(k, undefined);
 });
 
 describe('normalizeNightgateNetwork', () => {
@@ -99,7 +82,7 @@ describe('isNightgateConfigured', () => {
         expect(isNightgateConfigured(undefined)).toBe(false);
     });
 
-    it('returns true when a network is set without the kind marker', () => {
+    it('returns true when a network is set', () => {
         expect(isNightgateConfigured({ network: 'undeployed' })).toBe(true);
     });
 
@@ -110,9 +93,9 @@ describe('isNightgateConfigured', () => {
 
 describe('getConfigured* helpers', () => {
     it('reads network/nodeUrl/crawlerNodeUrl from env first, config second', () => {
-        process.env.NIGHTGATE_NETWORK = 'mainnet';
-        process.env.NIGHTGATE_NODE_URL = 'wss://env.example/';
-        process.env.NIGHTGATE_CRAWLER_NODE_URL = 'wss://env.crawler/';
+        vi.stubEnv('NIGHTGATE_NETWORK', 'mainnet');
+        vi.stubEnv('NIGHTGATE_NODE_URL', 'wss://env.example/');
+        vi.stubEnv('NIGHTGATE_CRAWLER_NODE_URL', 'wss://env.crawler/');
         const config = { network: 'preprod', nodeUrl: 'wss://cfg/', crawler: { nodeUrl: 'wss://cfg.crawler/' } };
         expect(getConfiguredNightgateNetwork(config)).toBe('mainnet');
         expect(getConfiguredNightgateNodeUrl(config)).toBe('wss://env.example/');
@@ -149,10 +132,10 @@ describe('isSelfServiceGranteeRegistrationAllowed', () => {
 
     it('env var overrides config (falsy spellings disable, truthy enables)', () => {
         for (const v of ['false', '0', 'no', 'off', 'FALSE']) {
-            process.env.NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION = v;
+            vi.stubEnv('NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION', v);
             expect(isSelfServiceGranteeRegistrationAllowed({ allowSelfServiceGranteeRegistration: true })).toBe(false);
         }
-        process.env.NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION = 'true';
+        vi.stubEnv('NIGHTGATE_ALLOW_SELF_SERVICE_GRANTEE_REGISTRATION', 'true');
         expect(isSelfServiceGranteeRegistrationAllowed({ allowSelfServiceGranteeRegistration: false })).toBe(true);
     });
 });
@@ -161,9 +144,9 @@ describe('mainnetSubmissionBlockReason', () => {
     it('refuses mainnet until the operator turns submission on, by config or environment', () => {
         expect(mainnetSubmissionBlockReason({ network: 'mainnet' })).toMatch(/real NIGHT and DUST.*NIGHTGATE_ALLOW_MAINNET_SUBMISSION=true/);
         expect(mainnetSubmissionBlockReason({ network: 'mainnet', allowMainnetSubmission: true })).toBeNull();
-        process.env.NIGHTGATE_ALLOW_MAINNET_SUBMISSION = 'true';
+        vi.stubEnv('NIGHTGATE_ALLOW_MAINNET_SUBMISSION', 'true');
         expect(mainnetSubmissionBlockReason({ network: 'mainnet' })).toBeNull();
-        process.env.NIGHTGATE_ALLOW_MAINNET_SUBMISSION = 'false';
+        vi.stubEnv('NIGHTGATE_ALLOW_MAINNET_SUBMISSION', 'false');
         expect(mainnetSubmissionBlockReason({ network: 'mainnet', allowMainnetSubmission: true })).not.toBeNull();
     });
 
@@ -184,35 +167,35 @@ describe('isCloseSessionsOnRestartEnabled', () => {
 
     it('env var overrides config in both directions', () => {
         for (const v of ['false', '0', 'no', 'off', 'FALSE']) {
-            process.env.NIGHTGATE_CLOSE_SESSIONS_ON_RESTART = v;
+            vi.stubEnv('NIGHTGATE_CLOSE_SESSIONS_ON_RESTART', v);
             expect(isCloseSessionsOnRestartEnabled({ closeSessionsOnRestart: true })).toBe(false);
         }
-        process.env.NIGHTGATE_CLOSE_SESSIONS_ON_RESTART = 'true';
+        vi.stubEnv('NIGHTGATE_CLOSE_SESSIONS_ON_RESTART', 'true');
         expect(isCloseSessionsOnRestartEnabled({ closeSessionsOnRestart: false })).toBe(true);
     });
 });
 
 describe('warnIfRetiredSettingsSet', () => {
     const RETIRED = ['NIGHTGATE_SPONSOR_ALLOW_DEPLOY', 'NIGHTGATE_ALLOW_PRODUCTION_SQLITE', 'NIGHTGATE_BATCH_SEGMENT_MODE', 'NIGHTGATE_PRIVATE_STATE_BACKEND', 'NIGHTGATE_ZK_CONFIG_BASE', 'NIGHTGATE_ACCEPT_UNBOUND_ENVELOPES', 'NIGHTGATE_ASSUME_DB_NETWORK'];
-    afterEach(() => { for (const name of RETIRED) delete process.env[name]; });
+    afterEach(() => { for (const name of RETIRED) vi.stubEnv(name, undefined); });
 
     it('is silent without a retired variable and names each that is still set, whatever its value', () => {
         const warn = vi.fn();
-        for (const name of RETIRED) delete process.env[name];
+        for (const name of RETIRED) vi.stubEnv(name, undefined);
         expect(warnIfRetiredSettingsSet({}, warn)).toBe(0);
         expect(warn).not.toHaveBeenCalled();
         for (const value of ['true', 'false']) {
-            process.env.NIGHTGATE_SPONSOR_ALLOW_DEPLOY = value;
+            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_DEPLOY', value);
             expect(warnIfRetiredSettingsSet(undefined, warn)).toBe(1);
         }
         expect(warn).toHaveBeenCalledTimes(2);
         expect(warn.mock.calls[0][0]).toMatch(/^NIGHTGATE_SPONSOR_ALLOW_DEPLOY is no longer a setting of the server: a grant with allowDeploy/);
-        process.env.NIGHTGATE_ALLOW_PRODUCTION_SQLITE = 'true';
-        process.env.NIGHTGATE_BATCH_SEGMENT_MODE = 'observe';
-        process.env.NIGHTGATE_PRIVATE_STATE_BACKEND = 'level';
-        process.env.NIGHTGATE_ZK_CONFIG_BASE = './contracts';
-        process.env.NIGHTGATE_ACCEPT_UNBOUND_ENVELOPES = 'true';
-        process.env.NIGHTGATE_ASSUME_DB_NETWORK = 'preprod';
+        vi.stubEnv('NIGHTGATE_ALLOW_PRODUCTION_SQLITE', 'true');
+        vi.stubEnv('NIGHTGATE_BATCH_SEGMENT_MODE', 'observe');
+        vi.stubEnv('NIGHTGATE_PRIVATE_STATE_BACKEND', 'level');
+        vi.stubEnv('NIGHTGATE_ZK_CONFIG_BASE', './contracts');
+        vi.stubEnv('NIGHTGATE_ACCEPT_UNBOUND_ENVELOPES', 'true');
+        vi.stubEnv('NIGHTGATE_ASSUME_DB_NETWORK', 'preprod');
         warn.mockClear();
         expect(warnIfRetiredSettingsSet({}, warn)).toBe(7);
         expect(warn.mock.calls.map(c => String(c[0]).split(' ')[0])).toEqual(RETIRED);
@@ -239,17 +222,17 @@ describe('warnIfRetiredSettingsSet', () => {
 
 describe('resolveNightgateRuntimeConfig', () => {
     it('parses NIGHTGATE_CRAWLER_FETCH_CONCURRENCY / RPC_BATCH_SIZE env vars when present and positive', () => {
-        process.env.NIGHTGATE_CRAWLER_FETCH_CONCURRENCY = '7';
-        process.env.NIGHTGATE_CRAWLER_RPC_BATCH_SIZE = '42';
+        vi.stubEnv('NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', '7');
+        vi.stubEnv('NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', '42');
         const { crawlerConfig } = resolveNightgateRuntimeConfig({ network: 'preprod' });
         expect(crawlerConfig.fetchConcurrency).toBe(7);
         expect(crawlerConfig.rpcBatchSize).toBe(42);
     });
 
     it('parses NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS and otherwise leaves the config value alone', () => {
-        process.env.NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS = '1';
+        vi.stubEnv('NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS', '1');
         expect(resolveNightgateRuntimeConfig({ network: 'preprod' }).crawlerConfig.supplementBlocksPerSecond).toBe(1);
-        delete process.env.NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS;
+        vi.stubEnv('NIGHTGATE_CRAWLER_SUPPLEMENT_MAX_BPS', undefined);
         const { crawlerConfig } = resolveNightgateRuntimeConfig({
             network: 'preprod',
             crawler: { supplementBlocksPerSecond: 5 }
@@ -268,7 +251,7 @@ describe('resolveNightgateRuntimeConfig', () => {
         expect(fromConfig.crawlerConfig.indexerUrl).toBe('http://private-idx:8088/api/v4/graphql');
         expect(fromConfig.submissionEndpoints.indexerHttpUrl).toBe(shared.submissionEndpoints.indexerHttpUrl);
 
-        process.env.NIGHTGATE_CRAWLER_INDEXER_URL = 'http://env-idx:8088/api/v4/graphql';
+        vi.stubEnv('NIGHTGATE_CRAWLER_INDEXER_URL', 'http://env-idx:8088/api/v4/graphql');
         const fromEnv = resolveNightgateRuntimeConfig({
             network: 'preprod',
             crawler: { indexerUrl: 'http://private-idx:8088/api/v4/graphql' }
@@ -277,8 +260,8 @@ describe('resolveNightgateRuntimeConfig', () => {
     });
 
     it('ignores non-numeric / non-positive env tuning values', () => {
-        process.env.NIGHTGATE_CRAWLER_FETCH_CONCURRENCY = 'banana';
-        process.env.NIGHTGATE_CRAWLER_RPC_BATCH_SIZE = '0';
+        vi.stubEnv('NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', 'banana');
+        vi.stubEnv('NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', '0');
         const { crawlerConfig } = resolveNightgateRuntimeConfig({
             network: 'preprod',
             crawler: { fetchConcurrency: 3, rpcBatchSize: 25 }
@@ -287,18 +270,20 @@ describe('resolveNightgateRuntimeConfig', () => {
         expect(crawlerConfig.rpcBatchSize).toBe(25);
     });
 
-    it('disables the crawler when NIGHTGATE_CRAWLER_ENABLED is "false"/"0"/"no"', () => {
+    it('disables the crawler for every word the flag parser reads as false', () => {
         for (const val of ['false', '0', 'no', 'OFF']) {
-            process.env.NIGHTGATE_CRAWLER_ENABLED = val;
+            vi.stubEnv('NIGHTGATE_CRAWLER_ENABLED', val);
             const { crawlerConfig } = resolveNightgateRuntimeConfig({ network: 'preprod' });
             expect(crawlerConfig.enabled).toBe(false);
         }
     });
 
-    it('enables the crawler when NIGHTGATE_CRAWLER_ENABLED is "true"/"1"', () => {
-        process.env.NIGHTGATE_CRAWLER_ENABLED = 'true';
-        const { crawlerConfig } = resolveNightgateRuntimeConfig({ network: 'preprod', crawler: { enabled: false } });
-        expect(crawlerConfig.enabled).toBe(true);
+    it('enables the crawler for every word the flag parser reads as true, over a config that disables it', () => {
+        for (const val of ['true', '1', 'yes', 'ON']) {
+            vi.stubEnv('NIGHTGATE_CRAWLER_ENABLED', val);
+            const { crawlerConfig } = resolveNightgateRuntimeConfig({ network: 'preprod', crawler: { enabled: false } });
+            expect(crawlerConfig.enabled, val).toBe(true);
+        }
     });
 
     it('flags an invalid configured network', () => {
@@ -353,6 +338,7 @@ describe('deriveIndexerWsUrl', () => {
     it('keeps a single /ws on a WebSocket input and the query after it', () => {
         expect(deriveIndexerWsUrl('wss://h/api/v4/graphql/ws')).toBe('wss://h/api/v4/graphql/ws');
         expect(deriveIndexerWsUrl('https://h/api/v0?project_id=x')).toBe('wss://h/api/v0/ws?project_id=x');
+        expect(deriveIndexerWsUrl('wss://idx.example/api/v0?project_id=t')).toBe('wss://idx.example/api/v0/ws?project_id=t');
     });
 
     it('reproduces every built-in default pairing', () => {
@@ -364,9 +350,8 @@ describe('deriveIndexerWsUrl', () => {
 
 describe('resolveSubmissionEndpoints indexer ws derivation', () => {
     it('derives the ws url when only the http url is overridden (env)', () => {
-        process.env.NIGHTGATE_INDEXER_HTTP_URL = 'http://local-idx:8088/api/v4/graphql';
+        vi.stubEnv('NIGHTGATE_INDEXER_HTTP_URL', 'http://local-idx:8088/api/v4/graphql');
         const eps = resolveSubmissionEndpoints('preprod', {});
-        delete process.env.NIGHTGATE_INDEXER_HTTP_URL;
         expect(eps.indexerHttpUrl).toBe('http://local-idx:8088/api/v4/graphql');
         expect(eps.indexerWsUrl).toBe('ws://local-idx:8088/api/v4/graphql/ws');
     });
@@ -390,8 +375,7 @@ describe('resolveSubmissionEndpoints indexer ws derivation', () => {
         expect(eps.indexerWsUrl).toBe(DEFAULT_INDEXER_URLS.preview!.ws);
     });
 
-    it('keeps the query of a hosted indexer URL in front of nothing: /ws goes after the path', () => {
-        expect(deriveIndexerWsUrl('https://indexer.example.com/api/v0?project_id=abc')).toBe('wss://indexer.example.com/api/v0/ws?project_id=abc');
+    it('puts /ws after the path of a configured indexer URL and keeps its query', () => {
         const eps = resolveSubmissionEndpoints('preprod', { indexerHttpUrl: 'https://indexer.example.com/api/v4/graphql?token=abc' });
         expect(eps.indexerWsUrl).toBe('wss://indexer.example.com/api/v4/graphql/ws?token=abc');
     });
@@ -418,11 +402,6 @@ describe('resolveSubmissionEndpoints indexer ws derivation', () => {
         expect(missingEndpointsMessage('undeployed', '', 'http://localhost:8088/api/v4/graphql')).toMatch(/^network "undeployed" has no built-in node: set NIGHTGATE_NODE_URL.*See docs\/self-hosted\.md\.$/);
         expect(missingEndpointsMessage('undeployed', '', '')).not.toMatch(/hosted ones/);
     });
-
-    it('keeps a wss:// indexer URL encrypted when deriving the WebSocket URL', () => {
-        expect(deriveIndexerWsUrl('wss://idx.example/api/v0?project_id=t')).toBe('wss://idx.example/api/v0/ws?project_id=t');
-        expect(deriveIndexerWsUrl('ws://idx.local:8088/api/v4/graphql')).toBe('ws://idx.local:8088/api/v4/graphql/ws');
-    });
 });
 
 describe('resolveOverrideIndexerEndpoints (cross-network verify indexer endpoints)', () => {
@@ -430,33 +409,6 @@ describe('resolveOverrideIndexerEndpoints (cross-network verify indexer endpoint
         const eps = resolveOverrideIndexerEndpoints('preview', {});
         expect(eps.indexerHttpUrl).toBe(DEFAULT_INDEXER_URLS.preview!.http);
         expect(eps.indexerWsUrl).toBe(DEFAULT_INDEXER_URLS.preview!.ws);
-    });
-
-    it('warns once for each setting written under a key the server does not read', () => {
-        const warned: string[] = [];
-        const count = warnIfFormerConfigKeys({ crawlerEnabled: false, feeSponsorSession: 's1', crawler: { enabled: true } } as never, m => warned.push(m));
-        expect(count).toBe(2);
-        expect(warned).toEqual([
-            'cds.requires.nightgate.crawlerEnabled is not read; the setting is crawler.enabled',
-            'cds.requires.nightgate.feeSponsorSession is not read; the setting is feeSponsorSessions'
-        ]);
-        expect(warnIfFormerConfigKeys({ crawler: { enabled: false } }, m => warned.push(m))).toBe(0);
-        expect(warned).toHaveLength(2);
-    });
-
-    it('warns for a variable and a CDS key under their former name, which are not read', () => {
-        const warned: string[] = [];
-        const saved = process.env.NIGHTGATE_SPONSOR_WAIT;
-        process.env.NIGHTGATE_SPONSOR_WAIT = 'finalized';
-        try {
-            expect(warnIfFormerConfigKeys({ sponsorSwapMaxInputs: 3 } as never, m => warned.push(m))).toBe(2);
-        } finally {
-            if (saved === undefined) delete process.env.NIGHTGATE_SPONSOR_WAIT; else process.env.NIGHTGATE_SPONSOR_WAIT = saved;
-        }
-        expect(warned).toEqual([
-            'cds.requires.nightgate.sponsorSwapMaxInputs is not read; the setting is sponsorMaxInputs',
-            'NIGHTGATE_SPONSOR_WAIT is not read; the setting is NIGHTGATE_SUBMIT_WAIT'
-        ]);
     });
 
     it('prefers cds.requires.nightgate.networks[<network>] over defaults', () => {
@@ -476,48 +428,66 @@ describe('resolveOverrideIndexerEndpoints (cross-network verify indexer endpoint
     });
 
     it('ignores top-level indexer config and NIGHTGATE_INDEXER_* env vars (they belong to the configured network)', () => {
-        process.env.NIGHTGATE_INDEXER_HTTP_URL = 'http://configured-net-only';
-        process.env.NIGHTGATE_INDEXER_WS_URL = 'ws://configured-net-only';
+        vi.stubEnv('NIGHTGATE_INDEXER_HTTP_URL', 'http://configured-net-only');
+        vi.stubEnv('NIGHTGATE_INDEXER_WS_URL', 'ws://configured-net-only');
         const eps = resolveOverrideIndexerEndpoints('mainnet', {
             indexerHttpUrl: 'http://also-configured-net-only',
             indexerWsUrl: 'ws://also-configured-net-only'
         });
-        delete process.env.NIGHTGATE_INDEXER_HTTP_URL;
-        delete process.env.NIGHTGATE_INDEXER_WS_URL;
         // mainnet has no built-in indexer: nothing configured for it means no indexer, not the configured network's
         expect(eps.indexerHttpUrl).toBe('');
         expect(eps.indexerWsUrl).toBe('');
     });
 });
 
-describe('resolveProofTimeoutMs', () => {
-    afterEach(() => { delete process.env.NIGHTGATE_PROOF_TIMEOUT_MS; });
+describe('warnIfFormerConfigKeys', () => {
+    it('warns once for each setting written under a key the server does not read', () => {
+        const warned: string[] = [];
+        const count = warnIfFormerConfigKeys({ crawlerEnabled: false, feeSponsorSession: 's1', crawler: { enabled: true } } as never, m => warned.push(m));
+        expect(count).toBe(2);
+        expect(warned).toEqual([
+            'cds.requires.nightgate.crawlerEnabled is not read; the setting is crawler.enabled',
+            'cds.requires.nightgate.feeSponsorSession is not read; the setting is feeSponsorSessions'
+        ]);
+        expect(warnIfFormerConfigKeys({ crawler: { enabled: false } }, m => warned.push(m))).toBe(0);
+        expect(warned).toHaveLength(2);
+    });
+
+    it('warns for a variable and a CDS key under their former name, which are not read', () => {
+        const warned: string[] = [];
+        vi.stubEnv('NIGHTGATE_SPONSOR_WAIT', 'finalized');
+        expect(warnIfFormerConfigKeys({ sponsorSwapMaxInputs: 3 } as never, m => warned.push(m))).toBe(2);
+        expect(warned).toEqual([
+            'cds.requires.nightgate.sponsorSwapMaxInputs is not read; the setting is sponsorMaxInputs',
+            'NIGHTGATE_SPONSOR_WAIT is not read; the setting is NIGHTGATE_SUBMIT_WAIT'
+        ]);
+    });
+});
+
+describe('NIGHTGATE_PROOF_TIMEOUT_MS', () => {
+    const proofTimeoutMs = (config?: NightgateConfig) => configNumber('NIGHTGATE_PROOF_TIMEOUT_MS', config);
 
     test('defaults to the midnight-js 5 min proof request timeout', () => {
-        expect(resolveProofTimeoutMs(undefined)).toBe(300_000);
-        expect(resolveProofTimeoutMs({})).toBe(300_000);
+        expect(proofTimeoutMs(undefined)).toBe(300_000);
+        expect(proofTimeoutMs({})).toBe(300_000);
     });
 
     test('proofTimeoutMs from the cds config, invalid values ignored', () => {
-        expect(resolveProofTimeoutMs({ proofTimeoutMs: 7_200_000 })).toBe(7_200_000);
-        expect(resolveProofTimeoutMs({ proofTimeoutMs: '900000' })).toBe(900_000);
-        expect(resolveProofTimeoutMs({ proofTimeoutMs: 0 })).toBe(300_000);
-        expect(resolveProofTimeoutMs({ proofTimeoutMs: 'soon' })).toBe(300_000);
+        expect(proofTimeoutMs({ proofTimeoutMs: 7_200_000 })).toBe(7_200_000);
+        expect(proofTimeoutMs({ proofTimeoutMs: '900000' })).toBe(900_000);
+        expect(proofTimeoutMs({ proofTimeoutMs: 0 })).toBe(300_000);
+        expect(proofTimeoutMs({ proofTimeoutMs: 'soon' })).toBe(300_000);
     });
 
     test('NIGHTGATE_PROOF_TIMEOUT_MS wins over the config', () => {
-        process.env.NIGHTGATE_PROOF_TIMEOUT_MS = '1200000';
-        expect(resolveProofTimeoutMs({ proofTimeoutMs: 7_200_000 })).toBe(1_200_000);
-        process.env.NIGHTGATE_PROOF_TIMEOUT_MS = 'x';
-        expect(resolveProofTimeoutMs({ proofTimeoutMs: 7_200_000 })).toBe(7_200_000);
+        vi.stubEnv('NIGHTGATE_PROOF_TIMEOUT_MS', '1200000');
+        expect(proofTimeoutMs({ proofTimeoutMs: 7_200_000 })).toBe(1_200_000);
+        vi.stubEnv('NIGHTGATE_PROOF_TIMEOUT_MS', 'x');
+        expect(proofTimeoutMs({ proofTimeoutMs: 7_200_000 })).toBe(7_200_000);
     });
 });
 
 describe('resolveEffectiveProvingMode', () => {
-    afterEach(() => {
-        delete process.env.NIGHTGATE_PROVING_MODE;
-        delete process.env.NIGHTGATE_PROOF_SERVER_URL;
-    });
 
     test('defaults to wasm when nothing is configured (fully public zero-config)', () => {
         expect(resolveEffectiveProvingMode(undefined)).toBe('wasm');
@@ -526,20 +496,20 @@ describe('resolveEffectiveProvingMode', () => {
 
     test('an explicitly configured proof server selects server mode', () => {
         expect(resolveEffectiveProvingMode({ proofServerUrl: 'http://proof:6300' })).toBe('server');
-        process.env.NIGHTGATE_PROOF_SERVER_URL = 'http://proof-env:6300';
+        vi.stubEnv('NIGHTGATE_PROOF_SERVER_URL', 'http://proof-env:6300');
         expect(resolveEffectiveProvingMode({})).toBe('server');
     });
 
     test('NIGHTGATE_PROVING_MODE wins over the proof-server heuristic, case-insensitively', () => {
-        process.env.NIGHTGATE_PROOF_SERVER_URL = 'http://proof-env:6300';
-        process.env.NIGHTGATE_PROVING_MODE = ' WASM ';
+        vi.stubEnv('NIGHTGATE_PROOF_SERVER_URL', 'http://proof-env:6300');
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', ' WASM ');
         expect(resolveEffectiveProvingMode({})).toBe('wasm');
-        process.env.NIGHTGATE_PROVING_MODE = 'server';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'server');
         expect(resolveEffectiveProvingMode(undefined)).toBe('server');
     });
 
     test('an unknown mode value falls through to the proof-server heuristic', () => {
-        process.env.NIGHTGATE_PROVING_MODE = 'gpu';
+        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'gpu');
         expect(resolveEffectiveProvingMode({})).toBe('wasm');
         expect(resolveEffectiveProvingMode({ proofServerUrl: 'http://proof:6300' })).toBe('server');
     });

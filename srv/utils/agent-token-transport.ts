@@ -1,5 +1,4 @@
 // Constants shared by the transport authentication and the agent grant check, so both use the same values.
-// SPDX-License-Identifier: Apache-2.0
 
 export const AGENT_TOKEN_HEADER = 'x-agent-token';
 

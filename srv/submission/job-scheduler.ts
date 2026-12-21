@@ -1,20 +1,18 @@
 // Starts background jobs, limits how many run at once, and picks up jobs left behind.
-// SPDX-License-Identifier: Apache-2.0
-import { SponsorAttemptBookkeepingPendingError } from './job-execution-context';
+import { SponsorAttemptBookkeepingPendingError, runInJobExecutionContext } from './job-execution-context';
 import { isBackgroundFenced } from '../utils/instance-lease';
 import cds from '@sap/cds';
-import { BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
+import { BackgroundJobs } from '#cds-models/midnight';
 import { classifySubmissionError } from './TransactionSubmitter';
 import { resolveNightgateRuntimeConfig, getNightgateConfig, DEFAULT_NETWORK, type NightgateNetwork } from '../utils/nightgate-config';
-import { runInJobExecutionContext } from './job-execution-context';
 import { isCallNotAppliedFailure } from './sponsor-pool';
 import { configMs } from '../utils/config';
-import { affectedRows, type DbRunner } from '../utils/db-types';
-import { jobKindTraits, executePersistedCommand, undeclaredOrUnregisteredJobKinds, processors, processorKey } from './job-registry';
-import { WorkflowReconciliationRequiredError, MAX_REQUEUES, hasCompletedChild, runWithoutAmbientTx, getJobById, markRunning, markSucceeded, markFailed, markReconciliationRequired, startLeaseHeartbeat, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
+import { affectedRows, type TxCapableDb } from '../utils/db-types';
+import { jobKindTraits, executePersistedCommand, kindsWithoutProcessor, registeredProcessors } from './job-registry';
+import { WorkflowReconciliationRequiredError, MAX_REQUEUES, WORKFLOW_FINISHES_FROM_STEPS, closeUnannouncedAttempts, hasCompletedChild, workflowWithCompletedStep, runWithoutAmbientTx, getJobById, markRunning, markSucceeded, markFailed, markReconciliationRequired, startLeaseHeartbeat, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
 import { BROADCAST_UNCONFIRMED, BROADCAST_NOT_INCLUDED, markChainFailureAfterBroadcast, settleRejectedSponsorAttempts, triggerChainConfirmPass, reconcileBackgroundJobs, refreshSucceededChainOutcomes, SCAN_PAGE_SIZE } from './job-reconciliation';
 import { errorMessage } from '../utils/errors';
-import { LOCK_CONTENTION_ATTEMPTS, withLockContentionRetry } from './db-write-retry';
+import { afterLockAttempts, runInOneTransaction, withLockContentionRetry } from './db-write-retry';
 
 const { SELECT, UPDATE } = cds.ql;
 
@@ -64,7 +62,8 @@ function getSemaphore(kind: string): Semaphore {
     const cached = semaphores.get(key);
     if (cached) return cached;
     const userCaps: { heavy?: number; light?: number; serial?: number } = cds.env.requires?.nightgate?.jobs?.concurrency || {};
-    const max = typeof userCaps[cap] === 'number' ? userCaps[cap]! : DEFAULT_CONCURRENCY[cap];
+    const configured = userCaps[cap];
+    const max = typeof configured === 'number' ? configured : DEFAULT_CONCURRENCY[cap];
     const sem = new Semaphore(max);
     semaphores.set(key, sem);
     return sem;
@@ -86,11 +85,11 @@ function getNetwork(): NightgateNetwork {
 /**
  * Starts the job once the request's transaction has committed, never on rollback. Must use the same `cds.context` check as startJob's insert. The poller catches any job missed here.
  */
-export function scheduleJob(jobId: string, kind: string, legacyWork?: () => Promise<unknown>): void {
+export function scheduleJob(jobId: string, kind: string): void {
     const ctx = cds.context as { on?: (event: string, handler: () => void) => void } | undefined;
-    if (!ctx) return dispatchJob(jobId, kind, legacyWork);
+    if (!ctx) return dispatchJob(jobId, kind);
     if (typeof ctx.on === 'function') {
-        ctx.on('succeeded', () => dispatchJob(jobId, kind, legacyWork));
+        ctx.on('succeeded', () => dispatchJob(jobId, kind));
         return;
     }
     // Only test contexts lack `.on`. A row that is not committed yet cannot be claimed,
@@ -98,29 +97,24 @@ export function scheduleJob(jobId: string, kind: string, legacyWork?: () => Prom
     cds.log('nightgate').warn(
         `startJob(${kind}): ambient context without lifecycle events; dispatching job ${jobId} immediately (its row may not be committed yet)`
     );
-    dispatchJob(jobId, kind, legacyWork);
+    dispatchJob(jobId, kind);
 }
 
-// Jobs this process is already starting. The poller skips them.
-const dispatching = new Set<string>();
+// Jobs this process is already starting, each with the limit it waits in. The poller skips them.
+const dispatching = new Map<string, Semaphore>();
 
 /** Warn when a job waited this long even though a slot was free. */
 const CLAIM_LATENCY_WARN_MS = 15_000;
 
-function dispatchJob(jobId: string, kind: string, legacyWork?: () => Promise<unknown>): void {
+function dispatchJob(jobId: string, kind: string): void {
     if (dispatching.has(jobId)) return;
     // Another process holds the instance lease and will run the job.
     if (isBackgroundFenced()) return;
-    dispatching.add(jobId);
     const semaphore = getSemaphore(kind);
+    dispatching.set(jobId, semaphore);
     const dispatchedAt = Date.now();
     setImmediate(() => void runWithoutAmbientTx(async () => {
-        try {
-            await semaphore.acquire();
-        } catch (err) {
-            dispatching.delete(jobId);
-            throw err;
-        }
+        await semaphore.acquire();
         const semaphoreWaitMs = Date.now() - dispatchedAt;
         try {
             const claimed = await markRunning(jobId);
@@ -136,18 +130,14 @@ function dispatchJob(jobId: string, kind: string, legacyWork?: () => Promise<unk
                 if (queuedMs > CLAIM_LATENCY_WARN_MS && semaphoreWaitMs < 1_000) {
                     cds.log('nightgate').warn(`Job ${jobId} (${kind}) started ${Math.round(queuedMs / 1000)}s after it was queued, with a free slot`);
                 }
-                const executable = row.command && row.commandVersion
-                    ? () => executePersistedCommand(row)
-                    : legacyWork;
-                if (!executable) throw new Error(`Background job ${jobId} has neither a persisted command nor in-memory work`);
                 const result = await runWithoutAmbientTx(() => runInJobExecutionContext(
                     {
                         reportExternalExecution: handle => markJobExternalExecution(jobId, handle),
                         reportSubmitted: handle => markJobSubmitted(jobId, handle),
-                        markBroadcastOn: (runner, handle) => markJobBroadcastOn(runner, jobId, handle),
-                        markSubmissionRejectedOn: (runner, handle) => markJobSubmissionRejectedOn(runner, jobId, handle)
+                        reportBroadcastOn: (runner, handle) => markJobBroadcastOn(runner, jobId, handle),
+                        reportSubmissionRejectedOn: (runner, handle) => markJobSubmissionRejectedOn(runner, jobId, handle)
                     },
-                    executable
+                    () => executePersistedCommand(row)
                 ));
                 try {
                     await markSucceeded(jobId, result);
@@ -157,7 +147,7 @@ function dispatchJob(jobId: string, kind: string, legacyWork?: () => Promise<unk
                         cds.log('nightgate').info(`markSucceeded(${jobId}): job was superseded mid-run; discarding its result`);
                     } else {
                         cds.log('nightgate').error(
-                            `markSucceeded(${jobId}): could not persist the result after ${LOCK_CONTENTION_ATTEMPTS} attempts (RESULT_PERSIST_FAILED)`,
+                            `markSucceeded(${jobId}): could not persist the result${afterLockAttempts(persistErr)} (RESULT_PERSIST_FAILED)`,
                             persistErr
                         );
                         const lost = 'The job work completed but its result could not be persisted (database lock contention or a lost worker lease).';
@@ -167,7 +157,7 @@ function dispatchJob(jobId: string, kind: string, legacyWork?: () => Promise<unk
                         } else if (await hasCompletedChild(jobId)) {
                             await markReconciliationRequired(jobId, { code: 'CHILD_RECONCILIATION_REQUIRED', message: `${lost} Its steps are done; the workflow finishes from them.` });
                         } else {
-                            await markFailed(jobId, { code: 'RESULT_PERSIST_FAILED', retryable: false, message: `${lost} On-chain effects may exist; verify chain state before retrying.` });
+                            await markFailed(jobId, { code: 'RESULT_PERSIST_FAILED', message: `${lost} The job announced no transaction, so nothing of it is on chain; submit the action again.` });
                         }
                     }
                 }
@@ -181,8 +171,8 @@ function dispatchJob(jobId: string, kind: string, legacyWork?: () => Promise<unk
                     message: err.message
                 });
             } else {
-                const classification = classifySubmissionError(err, getNetwork());
                 const current = await getJobById(jobId);
+                const classification = classifySubmissionError(err, getNetwork(), { announced: current?.txId != null });
                 if (current?.txId) {
                     cds.log('nightgate').warn(`Job ${jobId} (${current.kind}) failed after announcing ${current.txId.slice(0, 16)}: ${classification.code}: ${classification.message.slice(0, 300)}`);
                 } else if (current?.submissionId) {
@@ -204,7 +194,7 @@ function dispatchJob(jobId: string, kind: string, legacyWork?: () => Promise<unk
                     // Not failed yet. The confirmer settles it once the tx shows up or its validity window ends.
                     await markReconciliationRequired(jobId, {
                         code: BROADCAST_UNCONFIRMED,
-                        message: `Broadcast of ${current.txId} is unconfirmed: ${classification.message}. The job ends succeeded or failed once the indexer shows the transaction, or failed/${BROADCAST_NOT_INCLUDED} once the indexer tip is past its validity window; a new attempt needs a new idempotencyKey either way.`
+                        message: `Broadcast of ${current.txId} is unconfirmed: ${classification.message}. The job ends succeeded or failed once the indexer shows the transaction, or failed/${BROADCAST_NOT_INCLUDED} once the indexer tip is past its validity window. Until it fails, it keeps its idempotencyKey.`
                     });
                 } else if (current?.txId) {
                     await markReconciliationRequired(jobId, {
@@ -229,7 +219,7 @@ let commandPollActive = false;
 /** Starts the job poller after the processors and the wallet worker are ready. The atomic `pending -> running` update keeps a job from running twice. */
 export async function startBackgroundJobProcessor(): Promise<void> {
     if (commandPollTimer) return;
-    const missing = undeclaredOrUnregisteredJobKinds();
+    const missing = kindsWithoutProcessor();
     if (missing.length > 0) {
         throw new Error(`background-job kinds declared without a processor: ${missing.join(', ')} (srv/submission/job-kinds.ts vs the registrations)`);
     }
@@ -246,72 +236,82 @@ export function stopBackgroundJobProcessor(): void {
     commandPollTimer = undefined;
 }
 
-/**
- * Only `running` jobs are re-queued. A job that may already have submitted could pay a second fee if run again, so reconciliation handles those.
- */
-const JOB_LEASE_TTL_MS = configMs('NIGHTGATE_JOB_LEASE_TTL_MS');
+const RECLAIM_COLUMNS = ['ID', 'kind', 'attempt', 'leaseOwner', 'heartbeatAt', 'startedAt'] as const;
 
-/** Re-queues `running` jobs without a recent heartbeat. A heartbeat that arrives meanwhile keeps the job. */
-export async function reclaimExpiredLeases(existingDb?: DbRunner): Promise<number> {
+/** Re-queues `running` jobs without a recent heartbeat. A heartbeat that arrives meanwhile keeps the job.
+ *  A job that may already have submitted is left to reconciliation, because a second run could pay a second fee. */
+export async function reclaimExpiredLeases(existingDb?: TxCapableDb): Promise<number> {
     const db = existingDb ?? await cds.connect.to('db');
-    const cutoff = new Date(Date.now() - JOB_LEASE_TTL_MS).toISOString();
-    const columns = ['ID', 'kind', 'attempt', 'leaseOwner', 'heartbeatAt', 'startedAt', 'commandVersion'];
+    const ttlMs = configMs('NIGHTGATE_JOB_LEASE_TTL_MS');
+    const cutoff = new Date(Date.now() - ttlMs).toISOString();
     const silent = await db.run(
-        SELECT.from(BackgroundJobs).columns(...columns).where({ status: 'running', heartbeatAt: { '<': cutoff } }).limit(SCAN_PAGE_SIZE)
-    ) as BackgroundJob[];
+        SELECT.from(BackgroundJobs).columns(...RECLAIM_COLUMNS).where({ status: 'running', heartbeatAt: { '<': cutoff } }).limit(SCAN_PAGE_SIZE)
+    ) ?? [];
     const neverBeat = await db.run(
-        SELECT.from(BackgroundJobs).columns(...columns).where({ status: 'running', heartbeatAt: null, startedAt: { '<': cutoff } }).limit(SCAN_PAGE_SIZE)
-    ) as BackgroundJob[];
+        SELECT.from(BackgroundJobs).columns(...RECLAIM_COLUMNS).where({ status: 'running', heartbeatAt: null, startedAt: { '<': cutoff } }).limit(SCAN_PAGE_SIZE)
+    ) ?? [];
     let reclaimed = 0;
-    for (const row of [...(silent ?? []), ...(neverBeat ?? [])]) {
-        const guard = { ID: row.ID, status: 'running', leaseOwner: row.leaseOwner ?? null, heartbeatAt: row.heartbeatAt ?? null };
-        const attempt = (row.attempt ?? 1) + 1;
-        const terminal = !row.commandVersion
-            ? 'its work was an in-process closure that died with the lease owner'
-            : attempt > MAX_REQUEUES + 1
-                ? `its lease expired ${attempt - 1} times`
-                : null;
-        const patch: Record<string, unknown> = terminal
-            ? {
-                status: 'failed', errorCode: 'LEASE_EXPIRED',
-                errorMessage: `no heartbeat from ${row.leaseOwner ?? 'unknown owner'} for more than ${JOB_LEASE_TTL_MS} ms; ${terminal}`.slice(0, 4000),
-                finishedAt: new Date().toISOString(), leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null
-            }
-            : { status: 'pending', attempt, startedAt: null, leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null };
+    for (const row of [...silent, ...neverBeat]) {
+        const guard = { ID: row.ID, status: 'running', leaseOwner: row.leaseOwner, heartbeatAt: row.heartbeatAt };
+        const attempt = row.attempt + 1;
+        const overLimit = attempt > MAX_REQUEUES + 1;
+        const ended = overLimit ? `its lease expired ${attempt - 1} times` : null;
+        const parks = overLimit && await workflowWithCompletedStep(row);
+        const since = `no heartbeat from ${row.leaseOwner ?? 'unknown owner'} for more than ${ttlMs} ms`;
+        const released = { leaseOwner: null, heartbeatAt: null };
+        const patch: Record<string, unknown> = ended === null
+            ? { status: 'pending', attempt, startedAt: null, ...released }
+            : parks
+                ? { status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED', errorMessage: `${since}; ${ended}. ${WORKFLOW_FINISHES_FROM_STEPS}`, ...released }
+                : { status: 'failed', errorCode: 'LEASE_EXPIRED', errorMessage: `${since}; ${ended}`.slice(0, 4000), finishedAt: new Date().toISOString(), ...released };
         const affected = await withLockContentionRetry(`reclaimLease(${row.ID})`, () => db.run(
             UPDATE.entity(BackgroundJobs).set(patch).where(guard)
         ));
         if (affectedRows(affected) !== 1) continue;
         reclaimed++;
-        (terminal ? cds.log('nightgate').error : cds.log('nightgate').warn).call(cds.log('nightgate'),
-            `lease of ${row.kind} job ${row.ID} held by ${row.leaseOwner ?? 'unknown'} expired (no heartbeat since ${row.heartbeatAt ?? row.startedAt}): ` +
-            (terminal ? `failed LEASE_EXPIRED, ${terminal}` : `re-queued as attempt ${attempt}`));
+        const outcome = ended === null ? `re-queued as attempt ${attempt}` : parks ? `parked until its steps are settled, ${ended}` : `failed LEASE_EXPIRED, ${ended}`;
+        (ended === null ? cds.log('nightgate').warn : cds.log('nightgate').error).call(cds.log('nightgate'),
+            `lease of ${row.kind} job ${row.ID} held by ${row.leaseOwner ?? 'unknown'} expired (no heartbeat since ${row.heartbeatAt ?? row.startedAt}): ${outcome}`);
     }
-    return reclaimed + await settleSilentJobsPastRunning(db, cutoff);
+    return reclaimed + await settleSilentJobsPastRunning(db, cutoff, ttlMs);
 }
 
 /** Ends jobs past `running` whose owner went silent. They never run again: without an announced hash nothing was sent, with one the reconciler settles the job from the indexer. */
-async function settleSilentJobsPastRunning(db: DbRunner, cutoff: string): Promise<number> {
+async function settleSilentJobsPastRunning(db: TxCapableDb, cutoff: string, ttlMs: number): Promise<number> {
     const silent = await db.run(
-        SELECT.from(BackgroundJobs).columns('ID', 'kind', 'status', 'txId', 'leaseOwner', 'heartbeatAt')
+        SELECT.from(BackgroundJobs).columns('ID', 'kind', 'status', 'txId', 'submissionId', 'leaseOwner', 'heartbeatAt')
             .where({ status: { in: ['external_execution', 'submitted'] }, heartbeatAt: { '<': cutoff } }).limit(SCAN_PAGE_SIZE)
-    ) as BackgroundJob[];
+    ) ?? [];
     let settled = 0;
-    for (const row of silent ?? []) {
-        const guard = { ID: row.ID, status: row.status, leaseOwner: row.leaseOwner ?? null, heartbeatAt: row.heartbeatAt ?? null };
-        const since = `no heartbeat from ${row.leaseOwner ?? 'unknown owner'} for more than ${JOB_LEASE_TTL_MS} ms`;
-        const released = { leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null };
+    for (const row of silent) {
+        const guard = { ID: row.ID, status: row.status, leaseOwner: row.leaseOwner, heartbeatAt: row.heartbeatAt };
+        const since = `no heartbeat from ${row.leaseOwner ?? 'unknown owner'} for more than ${ttlMs} ms`;
+        const released = { leaseOwner: null, heartbeatAt: null };
         const patch: Record<string, unknown> = row.txId
             ? { status: 'reconciliation_required', errorCode: 'LEASE_EXPIRED', errorMessage: `${since} after announcing ${row.txId}; the reconciler settles the job from the indexer`, ...released }
             : { status: 'failed', errorCode: 'LEASE_EXPIRED', errorMessage: `${since} before a transaction was announced; nothing of it is on chain`, finishedAt: new Date().toISOString(), ...released };
-        const affected = await withLockContentionRetry(`settleSilentJob(${row.ID})`, () => db.run(
-            UPDATE.entity(BackgroundJobs).set(patch).where(guard)
-        ));
-        if (affectedRows(affected) !== 1) continue;
+        const affected = await withLockContentionRetry(`settleSilentJob(${row.ID})`, () => runInOneTransaction(db, async (tx) => {
+            const changed = affectedRows(await tx.run(UPDATE.entity(BackgroundJobs).set(patch).where(guard)));
+            if (changed === 1 && !row.txId && row.submissionId) await closeUnannouncedAttempts(tx, [row.submissionId], 'LEASE_EXPIRED');
+            return changed;
+        }));
+        if (affected !== 1) continue;
         settled++;
         cds.log('nightgate').error(`${row.kind} job ${row.ID} went silent in ${row.status} (${since}): ${row.txId ? 'parked for reconciliation' : 'failed LEASE_EXPIRED'}`);
     }
     return settled;
+}
+
+/** The kinds with a processor, by the limit they share and by command version. */
+function startableKinds(): Map<Semaphore, Map<number, string[]>> {
+    const byLimit = new Map<Semaphore, Map<number, string[]>>();
+    for (const { kind, version } of registeredProcessors()) {
+        const semaphore = getSemaphore(kind);
+        const byVersion = byLimit.get(semaphore) ?? new Map<number, string[]>();
+        byLimit.set(semaphore, byVersion);
+        byVersion.set(version, [...(byVersion.get(version) ?? []), kind]);
+    }
+    return byLimit;
 }
 
 async function pollPersistedCommands(): Promise<void> {
@@ -320,22 +320,18 @@ async function pollPersistedCommands(): Promise<void> {
     try {
         const db = await cds.connect.to('db');
         await reclaimExpiredLeases(db);
-        const rows = await db.run(
-            SELECT.from(BackgroundJobs)
-                .columns('ID', 'kind', 'commandVersion')
-                .where({ status: 'pending', commandVersion: { '!=': null } })
-                .orderBy('createdAt asc')
-                .limit(100)
-        );
-        const budget = new Map<Semaphore, number>();
-        for (const row of rows as Array<{ ID: string; kind: string; commandVersion: number }>) {
-            if (dispatching.has(row.ID)) continue;
-            if (!processors.has(processorKey(row.kind, row.commandVersion))) continue;
-            const semaphore = getSemaphore(row.kind);
-            const free = budget.get(semaphore) ?? semaphore.available();
+        // One read per limit with free slots. A single window over all pending jobs fills up with jobs that cannot start now and hides the rest.
+        for (const [semaphore, kindsByVersion] of startableKinds()) {
+            let free = semaphore.available();
             if (free <= 0) continue;
-            budget.set(semaphore, free - 1);
-            scheduleJob(row.ID, row.kind);
+            const starting = [...dispatching].flatMap(([id, limit]) => (limit === semaphore ? [id] : []));
+            for (const [commandVersion, kinds] of kindsByVersion) {
+                const where = { status: 'pending', commandVersion, kind: { in: kinds }, ...(starting.length ? { ID: { 'not in': starting } } : {}) };
+                const rows = await db.run(SELECT.from(BackgroundJobs).columns('ID', 'kind').where(where).orderBy('createdAt asc').limit(free)) ?? [];
+                for (const row of rows) scheduleJob(row.ID, row.kind);
+                free -= rows.length;
+                if (free <= 0) break;
+            }
         }
         await settleRejectedSponsorAttempts(db);
         await reconcileBackgroundJobs(db);
@@ -347,6 +343,9 @@ async function pollPersistedCommands(): Promise<void> {
 }
 
 export function __pollOnceForTests(): Promise<void> { return pollPersistedCommands(); }
+
+/** Test hook: the jobs handed to a slot and not finished yet. */
+export function __dispatchedJobIdsForTests(): string[] { return [...dispatching.keys()]; }
 
 /** Test hook. */
 export function __resetSchedulerForTests(): void {

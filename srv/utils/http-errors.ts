@@ -1,9 +1,9 @@
 // Error handler of the NIGHTGATE services. It gives every error response a text code.
 // CAP calls it synchronously for every error, also for each part of a `$batch` request.
-// SPDX-License-Identifier: Apache-2.0
 import { statusClassCode } from './errors';
 import { configMs } from './config';
 import { isProduction } from './production';
+import { hasReadTimeLimit } from './runtime-gate';
 
 type HttpErrorLike = {
     code?: unknown;
@@ -17,13 +17,12 @@ type HttpErrorLike = {
 const numericCode = (code: unknown): boolean =>
     typeof code === 'number' || (typeof code === 'string' && /^\d{3}$/.test(code));
 
-
 /** The only fields a server error keeps in production. */
 const SANITIZED_KEYS = new Set(['code', 'message', 'status', 'statusCode', '$sanitize']);
 
 const GENERIC_5XX: Record<number, string> ={ 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' };
 
-/** PostgreSQL's code for a statement it stopped, here by the time limit of a read. */
+/** PostgreSQL's code for a statement it stopped: by a time limit, or because someone cancelled it. */
 const STATEMENT_STOPPED = '57014';
 
 /** The answer for a read the database stopped. The database's own error names the statement, so only these fields stay. */
@@ -43,8 +42,8 @@ function statusFromDetails(details: unknown[]): number {
     return nested.some(s => s >= 500) ? 500 : 400;
 }
 
-function normalizeOne(err: HttpErrorLike): void {
-    if (err.code === STATEMENT_STOPPED) return asQueryTimeout(err);
+function normalizeOne(err: HttpErrorLike, readTimeLimited: boolean): void {
+    if (readTimeLimited && err.code === STATEMENT_STOPPED) return asQueryTimeout(err);
     // `req.reject(400, text)` sets code 400 but no status.
     // Copy the status from the code before the code is replaced.
     if (err.status === undefined && err.statusCode === undefined && numericCode(err.code)) err.status = Number(err.code);
@@ -71,10 +70,12 @@ export function redactInvalidJson(err: unknown, _req: unknown, _res: unknown, ne
     next(err);
 }
 
-export function normalizeHttpError(err: unknown): void {
+/** `context` is the second argument of a CAP error handler. A stopped statement is a read timeout only under the time limit of a read. */
+export function normalizeHttpError(err: unknown, context?: unknown): void {
     if (!err || typeof err !== 'object') return;
+    const readTimeLimited = hasReadTimeLimit(context);
     // Sub-errors first, so a combined error takes its status from theirs.
     const details = (err as HttpErrorLike).details;
-    if (Array.isArray(details)) for (const d of details) if (d && typeof d === 'object') normalizeOne(d as HttpErrorLike);
-    normalizeOne(err as HttpErrorLike);
+    if (Array.isArray(details)) for (const d of details) if (d && typeof d === 'object') normalizeOne(d as HttpErrorLike, readTimeLimited);
+    normalizeOne(err as HttpErrorLike, readTimeLimited);
 }

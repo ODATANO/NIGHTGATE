@@ -73,13 +73,13 @@
         <Property Name="modifiedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
         <Property Name="kind" Type="Edm.String" MaxLength="64" Nullable="false"/>
-        <Property Name="sessionId" Type="Edm.String" MaxLength="64"/>
+        <Property Name="sessionId" Type="Edm.Guid" Nullable="false"/>
         <Property Name="status" Type="Edm.String" MaxLength="32" Nullable="false" DefaultValue="pending"/>
         <Property Name="idempotencyKey" Type="Edm.String" MaxLength="128"/>
         <Property Name="payloadFingerprint" Type="Edm.String" MaxLength="64"/>
-        <Property Name="commandVersion" Type="Edm.Int32"/>
-        <Property Name="commandEncoding" Type="Edm.String" MaxLength="20"/>
-        <Property Name="requestedBy" Type="Edm.String" MaxLength="200"/>
+        <Property Name="commandVersion" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="commandEncoding" Type="Edm.String" MaxLength="20" Nullable="false"/>
+        <Property Name="requestedBy" Type="Edm.String" MaxLength="200" Nullable="false"/>
         <Property Name="grantId" Type="Edm.Guid"/>
         <Property Name="parentJobId" Type="Edm.Guid"/>
         <Property Name="workflowStep" Type="Edm.String" MaxLength="64"/>
@@ -91,9 +91,7 @@
         <Property Name="submittedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="finishedAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="attempt" Type="Edm.Int32" Nullable="false" DefaultValue="0"/>
-        <Property Name="maxAttempts" Type="Edm.Int32" Nullable="false" DefaultValue="1"/>
         <Property Name="leaseOwner" Type="Edm.String" MaxLength="200"/>
-        <Property Name="leaseExpiresAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="heartbeatAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="submissionId" Type="Edm.Guid"/>
         <Property Name="txId" Type="Edm.String" MaxLength="512"/>
@@ -114,7 +112,7 @@
         <Property Name="modifiedBy" Type="Edm.String" MaxLength="255"/>
         <Property Name="tokenType" Type="Edm.String" MaxLength="512" Nullable="false"/>
         <Property Name="grantId" Type="Edm.Guid"/>
-        <Property Name="sponsorSessionId" Type="Edm.String" MaxLength="64"/>
+        <Property Name="sponsorSessionId" Type="Edm.Guid"/>
         <Property Name="txHash" Type="Edm.String" MaxLength="512"/>
       </EntityType>
       <EntityType Name="SwapOffers">
@@ -196,12 +194,11 @@
         <Property Name="txId" Type="Edm.String" MaxLength="512"/>
         <Property Name="txHash" Type="Edm.String" MaxLength="512"/>
         <Property Name="contractAddress" Type="Edm.String" MaxLength="512"/>
-        <Property Name="circuit" Type="Edm.String" MaxLength="100"/>
+        <Property Name="circuit" Type="Edm.String" MaxLength="256"/>
         <Property Name="actionType" Type="Edm.String" Nullable="false"/>
         <Property Name="submittedAt" Type="Edm.DateTimeOffset" Precision="7" Nullable="false"/>
         <Property Name="status" Type="Edm.String" MaxLength="20" Nullable="false" DefaultValue="pending"/>
         <Property Name="finalizedAt" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Property Name="finalizedTxData" Type="Edm.String"/>
         <Property Name="blockHeight" Type="Edm.Int64"/>
         <Property Name="blockHash" Type="Edm.String" MaxLength="512"/>
         <Property Name="errorCode" Type="Edm.String" MaxLength="50"/>
@@ -213,7 +210,7 @@
           <PropertyRef Name="ID"/>
         </Key>
         <Property Name="ID" Type="Edm.String" MaxLength="10" Nullable="false" DefaultValue="SINGLETON"/>
-        <Property Name="network" Type="Edm.String" MaxLength="30"/>
+        <Property Name="network" Type="Edm.String" MaxLength="32"/>
         <Property Name="lastIndexedHeight" Type="Edm.Int64" DefaultValue="0"/>
         <Property Name="lastIndexedHash" Type="Edm.String" MaxLength="512"/>
         <Property Name="lastIndexedAt" Type="Edm.DateTimeOffset" Precision="7"/>
@@ -261,7 +258,7 @@
         <Property Name="zkConfigPath" Type="Edm.String"/>
         <Property Name="privateStateId" Type="Edm.String"/>
         <Property Name="slotWidth" Type="Edm.Int32"/>
-        <Property Name="artifactDigest" Type="Edm.String"/>
+        <Property Name="artifactDigest" Type="Edm.String" MaxLength="512"/>
         <Property Name="hasProverKeys" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateAdminService_registerContract">
@@ -271,7 +268,7 @@
         <Property Name="zkConfigPath" Type="Edm.String"/>
         <Property Name="privateStateId" Type="Edm.String"/>
         <Property Name="slotWidth" Type="Edm.Int32"/>
-        <Property Name="artifactDigest" Type="Edm.String"/>
+        <Property Name="artifactDigest" Type="Edm.String" MaxLength="512"/>
         <Property Name="hasProverKeys" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateAdminService_unregisterContract">
@@ -946,6 +943,32 @@
           </Record>
         </Annotation>
       </Annotations>
+      <Annotations Target="NightgateAdminService.SyncState/network">
+        <Annotation Term="Validation.AllowedValues">
+          <Collection>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preview"/>
+              <PropertyValue Property="Value" String="preview"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="preprod"/>
+              <PropertyValue Property="Value" String="preprod"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="mainnet"/>
+              <PropertyValue Property="Value" String="mainnet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="stagenet"/>
+              <PropertyValue Property="Value" String="stagenet"/>
+            </Record>
+            <Record Type="Validation.AllowedValue">
+              <Annotation Term="Core.SymbolicName" String="undeployed"/>
+              <PropertyValue Property="Value" String="undeployed"/>
+            </Record>
+          </Collection>
+        </Annotation>
+      </Annotations>
       <Annotations Target="NightgateAdminService.SyncState/lastIndexedHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
@@ -1037,6 +1060,9 @@
           </Collection>
         </Annotation>
       </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_listContracts/artifactDigest">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
+      </Annotations>
       <Annotations Target="NightgateAdminService.return_NightgateAdminService_registerContract/source">
         <Annotation Term="Validation.AllowedValues">
           <Collection>
@@ -1050,6 +1076,9 @@
             </Record>
           </Collection>
         </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateAdminService.return_NightgateAdminService_registerContract/artifactDigest">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
       <Annotations Target="NightgateAdminService.return_NightgateAdminService_profileWorker/thread">
         <Annotation Term="Validation.AllowedValues">

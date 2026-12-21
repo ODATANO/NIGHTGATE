@@ -1,5 +1,8 @@
 // Turns a V8 CPU profile into a short summary of where a thread spent its time.
 // The raw profile is megabytes large, so only the summary goes over OData.
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 export interface CpuProfileLike {
     nodes: Array<{ id: number; callFrame: { functionName: string; url: string; lineNumber: number }; children?: number[] }>;
     samples: number[];
@@ -21,11 +24,13 @@ export interface CpuProfileSummary {
     topInclusive: Array<{ label: string; percent: number }>;
 }
 
+// This package's folder, in the form V8 names a source file.
+const PACKAGE_URL = `${pathToFileURL(path.resolve(__dirname, '..', '..')).href}/`;
+
+/** A source file relative to this package, and a dependency as `nm/<package path>`. */
 function shortUrl(url: string): string {
-    return url
-        .replace(/^file:\/\/\/?.*?node_modules\//, 'nm/')
-        .replace(/^file:\/\/\/?.*?[\\/]NIGHTGATE[\\/]/, '')
-        .replace(/^.*?node_modules[\\/]/, 'nm/');
+    const own = url.startsWith(PACKAGE_URL) ? url.slice(PACKAGE_URL.length) : url;
+    return own.replace(/^.*?node_modules[\\/]/, 'nm/');
 }
 
 export function summarizeCpuProfile(profile: CpuProfileLike, top = 20): CpuProfileSummary {

@@ -1,24 +1,17 @@
-/**
- * Tests for srv/utils/wallet-info.ts.
- *
- * Only the validation paths are unit-tested here: they run before any
- * dynamic import of the ESM-only SDK packages, which unit tests never
- * load (same constraint as wallet-hd.test.ts). Derivation correctness,
- * including the Lace-address match, is verified live by
- * scripts/integration-test-derive-wallet-info.mjs.
- */
+/** srv/utils/wallet-info.ts: the input checks before any SDK import and the attester id on the real runtime.
+ *  wallet-derivation-real-sdk.test.ts checks the derivation of keys and addresses. */
 
 import { resolveBip39SeedHex, deriveWalletInfo, deriveAttesterId } from '../../srv/utils/wallet-info';
 import { deriveAttestationSecret } from '../../srv/submission/contract-witnesses';
 import { persistentHash, CompactTypeBytes } from '@midnight-ntwrk/compact-runtime';
 import { mnemonicToSeedSync } from 'bip39';
+import { TEST_MNEMONIC } from '../fixtures/mnemonic';
 
-const VALID = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
-const VALID_SEED_HEX = mnemonicToSeedSync(VALID).toString('hex');
+const VALID_SEED_HEX = mnemonicToSeedSync(TEST_MNEMONIC).toString('hex');
 
 describe('resolveBip39SeedHex', () => {
     test('mnemonic path returns the BIP39 seed hex', () => {
-        expect(resolveBip39SeedHex({ mnemonic: VALID })).toBe(VALID_SEED_HEX);
+        expect(resolveBip39SeedHex({ mnemonic: TEST_MNEMONIC })).toBe(VALID_SEED_HEX);
     });
 
     test('seedHex path lower-cases and passes through', () => {
@@ -26,7 +19,7 @@ describe('resolveBip39SeedHex', () => {
     });
 
     test('mnemonic wins when both are provided', () => {
-        expect(resolveBip39SeedHex({ mnemonic: VALID, seedHex: 'f'.repeat(128) })).toBe(VALID_SEED_HEX);
+        expect(resolveBip39SeedHex({ mnemonic: TEST_MNEMONIC, seedHex: 'f'.repeat(128) })).toBe(VALID_SEED_HEX);
     });
 
     test('rejects an invalid mnemonic', () => {
@@ -75,17 +68,17 @@ describe('deriveAttesterId', () => {
 
 describe('deriveWalletInfo input validation (pre-SDK)', () => {
     test('rejects a negative accountIndex', async () => {
-        await expect(deriveWalletInfo({ mnemonic: VALID, accountIndex: -1, network: 'preview' }))
+        await expect(deriveWalletInfo({ mnemonic: TEST_MNEMONIC, accountIndex: -1, network: 'preview' }))
             .rejects.toThrow(/non-negative integer/);
     });
 
     test('rejects a fractional accountIndex', async () => {
-        await expect(deriveWalletInfo({ mnemonic: VALID, accountIndex: 1.5, network: 'preview' }))
+        await expect(deriveWalletInfo({ mnemonic: TEST_MNEMONIC, accountIndex: 1.5, network: 'preview' }))
             .rejects.toThrow(/non-negative integer/);
     });
 
     test('rejects a missing network', async () => {
-        await expect(deriveWalletInfo({ mnemonic: VALID, network: '' as never }))
+        await expect(deriveWalletInfo({ mnemonic: TEST_MNEMONIC, network: '' as never }))
             .rejects.toThrow(/network is required/);
     });
 

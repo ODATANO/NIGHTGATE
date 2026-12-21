@@ -22,7 +22,7 @@ export {
 } from '@odatano/contract-kit';
 
 import { FetchZkConfigProvider } from '@midnightntwrk/midnight-js-fetch-zk-config-provider';
-import type { ProofProvider, ZKConfigProvider, ZKConfigRegistry } from '@midnightntwrk/midnight-js-types';
+import type { ProofProvider, PublicDataProvider, ZKConfigProvider, ZKConfigRegistry } from '@midnightntwrk/midnight-js-types';
 import type {
     DAppConnectorNetworkAPI,
     DAppConnectorProvingAPI,
@@ -50,13 +50,13 @@ export type AssembledProvingModality = 'server' | 'wallet' | 'none';
 export interface HttpProofModule { httpClientProofProvider(proofServerUrl: string, zkConfigProvider: KeyMaterialSource): ProofProvider }
 
 export interface ConnectorProvidersResult {
-    publicDataProvider: unknown;
+    publicDataProvider: PublicDataProvider;
     zkConfigProvider: FetchZkConfigProvider<string>;
     proofProvider: ProofProvider | undefined;
     /** Where proofs are actually made. Log it, because it says where the private inputs go. */
     provingModality: AssembledProvingModality;
     privateStateProvider: InMemoryPrivateStateProvider;
-    connector: unknown;
+    connector: ContractConnector;
     config: { indexerUri: string; indexerWsUri: string; substrateNodeUri: string; networkId: string; proverServerUri?: string };
     walletKeys: { coinPublicKey?: string; encryptionPublicKey?: string; shieldedAddress?: string };
     zkConfigBaseUrl: string;
@@ -136,7 +136,7 @@ export interface ConnectContractOptions {
     ttlMinutes?: number; // default 30; how long a built transaction stays valid
     expectedManifestHash?: string; // SHA-256 as 64 hex; optional; the compiler manifest the served files must match
     fetchFn?: typeof fetch;
-    webSocket?: unknown; // optional; default the global WebSocket; the class the indexer connection uses
+    webSocket?: typeof WebSocket; // optional; default the global WebSocket; the class the indexer connection uses
 }
 
 export interface ContractBatchOptions {

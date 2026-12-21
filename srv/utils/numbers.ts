@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
 import type cds from '@sap/cds';
+import { requestOperation, type ModelField } from './model-parts';
 
 /** The largest amount a token can have on chain. */
 export const UINT128_MAX = 2n ** 128n - 1n;
@@ -23,35 +23,47 @@ export function int64Value(value: string | number | null | undefined): number | 
     return (value ?? null) as unknown as number | null;
 }
 
-/** The parts of a linked model definition the result walk reads. */
-interface ResultField { type?: string; elements?: Record<string, ResultField>; items?: ResultField }
-interface ResultOperation { returns?: ResultField }
+/** A Decimal as the database layer writes it: `scale` digits after the point, else no trailing zeros and no exponent. */
+function decimalText(value: number | bigint, scale: number | undefined): string {
+    const fraction = scale ? '.' + '0'.repeat(scale) : '';
+    if (typeof value === 'bigint') return String(value) + fraction;
+    if (Number.isInteger(value)) return BigInt(value).toString() + fraction;
+    if (scale !== undefined) return value.toFixed(scale);
+    // A fraction below 1e-6 prints with an exponent, such as 1.5e-7.
+    const [mantissa, exponent] = String(value).split('e');
+    if (exponent === undefined) return mantissa;
+    const sign = mantissa.startsWith('-') ? '-' : '';
+    return `${sign}0.${'0'.repeat(-Number(exponent) - 1)}${mantissa.replace(/[-.]/g, '')}`;
+}
 
-/** `value` with every 64-bit integer as decimal text. Objects and lists change in place. */
-export function int64ResultAsText(value: unknown, field: ResultField | undefined): unknown {
+/** `value` with every Int64 and Decimal as text. Objects and lists change in place. */
+export function exactNumbersAsText(value: unknown, field: ModelField | undefined): unknown {
     if (!field || value === null || value === undefined) return value;
     if (Array.isArray(value)) {
         const items = field.items ?? field;
-        value.forEach((entry, i) => { value[i] = int64ResultAsText(entry, items); });
+        value.forEach((entry, i) => { value[i] = exactNumbersAsText(entry, items); });
         return value;
     }
     if (typeof value === 'object') {
         for (const [name, element] of Object.entries(field.elements ?? {})) {
             const row = value as Record<string, unknown>;
-            if (row[name] !== undefined && row[name] !== null) row[name] = int64ResultAsText(row[name], element);
+            if (row[name] !== undefined && row[name] !== null) row[name] = exactNumbersAsText(row[name], element);
         }
         return value;
     }
-    const integer = typeof value === 'bigint' || (typeof value === 'number' && Number.isFinite(value));
-    return field.type === 'cds.Integer64' && integer ? String(value) : value;
+    const finite = typeof value === 'bigint' || (typeof value === 'number' && Number.isFinite(value));
+    if (!finite) return value;
+    if (field.type === 'cds.Integer64') return String(value);
+    if (field.type === 'cds.Decimal') return decimalText(value, field.scale);
+    return value;
 }
 
-/** Makes the actions and functions of a service answer 64-bit integers as text. An entity read gets that form from the database layer. */
-export function attachInt64Results(srv: cds.ApplicationService): void {
+/** Makes the actions and functions of a service answer Int64 and Decimal values as text. CAP marks every answer
+ *  `IEEE754Compatible=true`, which promises that form, and gives it to an entity read in the database layer. */
+export function attachExactNumberAnswers(srv: cds.ApplicationService): void {
     srv.after('*', (result, req) => {
-        const bound = (req.target as { actions?: Record<string, ResultOperation> } | undefined)?.actions;
-        const operation = (bound ?? srv.actions as unknown as Record<string, ResultOperation> | undefined)?.[req.event];
+        const operation = requestOperation(srv, req);
         // A bare number has no object to change in place, so the converted value replaces the answer.
-        if (operation?.returns) req.results = int64ResultAsText(result, operation.returns) as typeof req.results;
+        if (operation?.returns) req.results = exactNumbersAsText(result, operation.returns) as typeof req.results;
     });
 }

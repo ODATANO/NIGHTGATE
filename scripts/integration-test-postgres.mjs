@@ -7,20 +7,12 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { finish, ok } from './lib/checks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(pathToFileURL(path.join(repoRoot, 'package.json')).href);
 
-let failures = 0;
-function ok(name, value, detail) {
-    if (!value) {
-        console.error(`FAIL ${name}${detail ? ` (${detail})` : ''}`);
-        failures++;
-    } else {
-        console.log(`OK   ${name}${detail ? ` (${detail})` : ''}`);
-    }
-}
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // ---- Database: external URL or a throwaway container ----------------------
@@ -315,8 +307,10 @@ try {
         predicate: 'greaterOrEqual', op: 1, threshold: '5', userId, createdAt: old, modifiedAt: old
     });
     await db.run(INSERT.into('midnight.PredicateAttestations').entries([proof(1, null), proof(2, null), proof(3, 'kept')]));
+    // A job row of this version always carries its command.
+    const COMMAND = { commandVersion: 1, command: '{}', commandEncoding: 'json-v1' };
     const proofJob = (n, createdAt) => ({
-        ID: `66666666-0000-4000-8000-00000000000${n}`, kind: 'proveFieldPredicate', status: 'succeeded', requestedBy: 'lane-user',
+        ...COMMAND, ID: `66666666-0000-4000-8000-00000000000${n}`, kind: 'proveFieldPredicate', status: 'succeeded', requestedBy: 'lane-user',
         sessionId: `33333333-0000-4000-8000-00000000000${n}`, request: JSON.stringify({ predicateAttestationId: proof(n).ID }), createdAt, modifiedAt: createdAt
     });
     await db.run(INSERT.into('midnight.BackgroundJobs').entries([proofJob(1, old), proofJob(2, '2026-01-11T10:00:00.000Z'), proofJob(3, old)]));
@@ -350,7 +344,7 @@ try {
 
     // ---- A database of the last release with the older names ----------------
     // The released model goes into its own schema. The tool and a deploy of the current model bring it forward.
-    const { CHAIN_POSITION_COLUMNS, COLUMN_RENAMES, COLUMNS_TO_TEXT, KEY_CHANGES } = require('./srv/utils/db-indexes.js');
+    const { CHAIN_POSITION_COLUMNS, COLUMN_RENAMES, COLUMNS_TO_TEXT, KEY_CHANGES, SHORTER_COLUMNS } = require('./srv/utils/db-indexes.js');
     const upgradeSchema = 'nightgate_upgrade_lane';
     await db.run(`DROP SCHEMA IF EXISTS ${upgradeSchema} CASCADE`);
     await db.run(`CREATE SCHEMA ${upgradeSchema}`);
@@ -361,7 +355,8 @@ try {
     await cds.deploy(await cds.load([path.join(released, 'db'), path.join(released, 'srv')])).to(upgrade);
     const oldJobId = '77777777-0000-4000-8000-000000000001';
     const oldSessionId = '99999999-0000-4000-8000-000000000001';
-    await upgrade.run(`INSERT INTO midnight_backgroundjobs (id, kind, status, txhash, indexertxhash) VALUES ('${oldJobId}', 'sponsorUnboundTransaction', 'succeeded', '00${'ab'.repeat(32)}', '${'cd'.repeat(32)}')`);
+    await upgrade.run(`INSERT INTO midnight_backgroundjobs (id, kind, status, txhash, indexertxhash, sessionid, requestedby, commandversion, command, commandencoding)
+        VALUES ('${oldJobId}', 'sponsorUnboundTransaction', 'succeeded', '00${'ab'.repeat(32)}', '${'cd'.repeat(32)}', '${oldSessionId}', 'lane-user', 1, '{}', 'json-v1')`);
     await upgrade.run("INSERT INTO midnight_blocks (id, hash, height, protocolversion, timestamp) VALUES ('88888888-0000-4000-8000-000000000001', 'b10c', 7, 1, 1)");
     await upgrade.run("INSERT INTO midnight_transactions (id, transactionid, hash, ledgertxhash, protocolversion, transactiontype, block_id) VALUES ('88888888-0000-4000-8000-000000000002', 3, 'e0e0', 'f1f1', 1, 'REGULAR', '88888888-0000-4000-8000-000000000001')");
     await upgrade.run(`INSERT INTO midnight_walletsessions (id, sessionid, userid, connectedat, isactive, label) VALUES ('88888888-0000-4000-8000-000000000003', '${oldSessionId}', 'lane-user', now(), true, 'kept')`);
@@ -380,9 +375,35 @@ try {
     ok('postgres: the released schema is in place, tables and views', oldJobs.includes('indexertxhash') && !oldJobs.includes('txid') && oldView.includes('hash'), `${oldJobs.join(',')} | ${oldView.join(',')}`);
 
     const tool = path.join(repoRoot, 'scripts/apply-schema-delta.mjs');
+    // A job an old release stored without its command would stop the deploy on a NOT NULL. The tool names it and changes nothing.
+    const commandless = '77777777-0000-4000-8000-00000000000f';
+    await upgrade.run(`INSERT INTO midnight_backgroundjobs (id, kind, status) VALUES ('${commandless}', 'sponsorUnboundTransaction', 'succeeded')`);
+    let refusal = null;
+    try { execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { refusal = err; }
+    ok('postgres: the tool refuses a job row without its command, names the fix and renames nothing',
+        refusal?.status === 1 && String(refusal.stderr).includes('job-without-command (1 rows). Delete the finished jobs')
+            && (await columnsOf('midnight_backgroundjobs')).includes('indexertxhash'),
+        refusal ? `exit ${refusal.status}: ${String(refusal.stderr).trim()}` : 'the tool did not refuse');
+    await upgrade.run(`DELETE FROM midnight_backgroundjobs WHERE id = '${commandless}'`);
+    // A session id longer than the UUID the model keeps would stop the shorter column. The tool names it and changes nothing.
+    const sponsorSessionId = '99999999-0000-4000-8000-000000000002';
+    await upgrade.run(`INSERT INTO midnight_learnedtokentypes (tokentype, sponsorsessionid) VALUES ('ee', '${'5'.repeat(40)}'), ('ef', '${sponsorSessionId}')`);
+    const lengthOf = async (table, column) => (await upgrade.run(`SELECT character_maximum_length AS n FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${table}' AND column_name = '${column}'`))[0]?.n;
+    let tooLong = null;
+    try { execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (err) { tooLong = err; }
+    ok('postgres: the tool refuses a session id longer than a UUID, names the rows and shortens nothing',
+        tooLong?.status === 1 && String(tooLong.stderr).includes('1 row(s) of midnight_LearnedTokenTypes hold a sponsorSessionId longer than 36 characters')
+            && Number(await lengthOf('midnight_learnedtokentypes', 'sponsorsessionid')) === 64 && (await columnsOf('midnight_backgroundjobs')).includes('indexertxhash'),
+        tooLong ? `exit ${tooLong.status}: ${String(tooLong.stderr).trim()}` : 'the tool did not refuse');
+    await upgrade.run("DELETE FROM midnight_learnedtokentypes WHERE tokentype = 'ee'");
     const firstRun = execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv }).toString();
-    ok('postgres: the tool renames every column, moves every key and retypes every number column that became text',
-        firstRun.includes(`${COLUMN_RENAMES.length} column(s) renamed, ${KEY_CHANGES.length} key(s) moved, ${COLUMNS_TO_TEXT.length} column(s) text now, ${CHAIN_POSITION_COLUMNS.length} position column(s) filled`), firstRun.trim().split('\n').at(-1));
+    const sessionLengths = await Promise.all(SHORTER_COLUMNS.map(c => lengthOf(c.table.toLowerCase(), c.column.toLowerCase())));
+    const keptSessions = (await upgrade.run(`SELECT (SELECT sessionid FROM midnight_backgroundjobs WHERE id = '${oldJobId}') AS job, (SELECT sponsorsessionid FROM midnight_learnedtokentypes WHERE tokentype = 'ef') AS learned`))[0];
+    ok('postgres: the session id columns hold a UUID after the tool and keep their values',
+        sessionLengths.every(n => Number(n) === 36) && keptSessions?.job === oldSessionId && keptSessions?.learned === sponsorSessionId,
+        `${sessionLengths.join(',')} ${JSON.stringify(keptSessions)}`);
+    ok('postgres: the tool renames every column, moves every key, retypes every number column that became text and shortens every listed column',
+        firstRun.includes(`${COLUMN_RENAMES.length} column(s) renamed, ${KEY_CHANGES.length} key(s) moved, ${COLUMNS_TO_TEXT.length} column(s) text now, ${SHORTER_COLUMNS.length} column(s) shorter, ${CHAIN_POSITION_COLUMNS.length} position column(s) filled`), firstRun.trim().split('\n').at(-1));
     const placed = (await upgrade.run(`SELECT 't' AS row, blockheight, indexinblock FROM midnight_transactions WHERE id = '88888888-0000-4000-8000-000000000002'
         UNION ALL SELECT 'a', blockheight, indexinblock FROM midnight_contractactions WHERE id = '88888888-0000-4000-8000-000000000005'
         UNION ALL SELECT 'u', blockheight, indexinblock FROM midnight_unshieldedutxos WHERE id = '88888888-0000-4000-8000-000000000006' ORDER BY 1`))
@@ -448,7 +469,7 @@ try {
     ok('postgres: a wallet session keeps its session id, read through its view',
         viewedSession?.sessionid === oldSessionId && viewedSession?.userid === 'lane-user' && viewedSession?.label === 'kept', JSON.stringify(viewedSession));
     const secondRun = execFileSync(process.execPath, [tool, '--postgres'], { cwd: repoRoot, env: upgradeEnv }).toString();
-    ok('postgres: a second run of the tool changes nothing', secondRun.includes('0 column(s) renamed, 0 key(s) moved, 0 column(s) text now, 0 position column(s) filled'), secondRun.trim().split('\n').at(-1));
+    ok('postgres: a second run of the tool changes nothing', secondRun.includes('0 column(s) renamed, 0 key(s) moved, 0 column(s) text now, 0 column(s) shorter, 0 position column(s) filled'), secondRun.trim().split('\n').at(-1));
     let secondDeploy = null;
     try { await cds.deploy(csn).to(upgrade); } catch (err) { secondDeploy = err; }
     ok('postgres: a second deploy goes through', secondDeploy === null, secondDeploy?.message);
@@ -456,9 +477,10 @@ try {
     await db.run(`DROP SCHEMA ${upgradeSchema} CASCADE`);
 
     // The start-up step that sorts values an older version kept under one name.
+    const laneJob = { ...COMMAND, sessionId: '33333333-0000-4000-8000-000000000001', requestedBy: 'lane-user' };
     await db.run(INSERT.into('midnight.BackgroundJobs').entries([
-        { ID: '77777777-0000-4000-8000-000000000001', kind: 'sponsorUnbound', status: 'succeeded', txId: `00${'ab'.repeat(32)}`, txHash: 'cd'.repeat(32) },
-        { ID: '77777777-0000-4000-8000-000000000002', kind: 'submitContractCall', status: 'succeeded', txId: 'ef'.repeat(32), txHash: null }
+        { ...laneJob, ID: '77777777-0000-4000-8000-000000000001', kind: 'sponsorUnbound', status: 'succeeded', txId: `00${'ab'.repeat(32)}`, txHash: 'cd'.repeat(32) },
+        { ...laneJob, ID: '77777777-0000-4000-8000-000000000002', kind: 'submitContractCall', status: 'succeeded', txId: 'ef'.repeat(32), txHash: null }
     ]));
     const { sortStoredTxValues } = require('./srv/submission/job-store.js');
     const sorted = await sortStoredTxValues(db);
@@ -467,8 +489,8 @@ try {
         sorted === 1 && sortedJob?.txid === null && sortedJob?.txhash === 'ef'.repeat(32), `${sorted} ${JSON.stringify(sortedJob)}`);
     // The start-up step that gives stored jobs and grants the current action names.
     await db.run(INSERT.into('midnight.BackgroundJobs').entries([
-        { ID: '77777777-0000-4000-8000-000000000003', kind: 'issueFieldPredicateAttestation', status: 'succeeded' },
-        { ID: '77777777-0000-4000-8000-000000000004', kind: 'retract', status: 'succeeded', request: JSON.stringify({ mode: 1, key: 'ab' }) }
+        { ...laneJob, ID: '77777777-0000-4000-8000-000000000003', kind: 'issueFieldPredicateAttestation', status: 'succeeded' },
+        { ...laneJob, ID: '77777777-0000-4000-8000-000000000004', kind: 'retract', status: 'succeeded', request: JSON.stringify({ mode: 1, key: 'ab' }) }
     ]));
     await db.run(INSERT.into('midnight.AgentGrants').entries({
         ID: '77777777-0000-4000-8000-000000000005', userId: 'lane', sessionId: '77777777-0000-4000-8000-000000000006',
@@ -552,16 +574,10 @@ try {
         server.close();
     }
 } catch (err) {
-    console.error(`FAIL lane aborted: ${err?.stack ?? err}`);
-    failures++;
+    ok('the lane ran to its end', false, err?.stack ?? err);
 } finally {
     try { await cds?.disconnect?.(); } catch { /* best effort */ }
     stopContainer();
 }
 
-if (failures > 0) {
-    console.error(`\n${failures} check(s) FAILED`);
-    process.exit(1);
-}
-console.log('\nintegration-test-postgres: all checks passed');
-process.exit(0);
+finish('integration-test-postgres: all checks passed');

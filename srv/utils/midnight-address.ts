@@ -1,5 +1,4 @@
 // Midnight addresses as bech32m text: `mn_<type>[_<network>]1...`.
-// SPDX-License-Identifier: Apache-2.0
 import type * as AddressFormat from '@midnightntwrk/wallet-sdk-address-format';
 import { loadBech32m } from './bech32m';
 

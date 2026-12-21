@@ -1,12 +1,11 @@
 // Shared helpers and collaborators for the submission actions and job executors.
-// SPDX-License-Identifier: Apache-2.0
-import cds from '@sap/cds';
+import cds, { type ActionRequest } from '@sap/cds';
 import { TransactionSubmitter, type TransactionSubmitterDeps } from '../TransactionSubmitter';
 import { resolveContract, type ResolvedContract } from '../contract-registry';
 import { attesterIdForSession, SessionNotFoundError, type WalletMaterialFactory } from '../wallet-material-factory';
 import { resolveFeeSponsor, type ResolvedFeeSponsor } from '../fee-sponsor';
 import { loadCircuitArgTypes } from '../arg-coercion';
-import { resolveNightgateRuntimeConfig, type NightgateNetwork, VALID_NIGHTGATE_NETWORKS, getNightgateConfig } from '../../utils/nightgate-config';
+import { resolveNightgateRuntimeConfig, type NightgateNetwork, isNightgateNetwork, getNightgateConfig } from '../../utils/nightgate-config';
 import { type ContractProvidersConfig } from '../../midnight/providers';
 import { startJob } from '../background-jobs';
 import { reindexDisclosuresForContract } from '../disclosure-indexer';
@@ -18,8 +17,7 @@ import { DisclosureGrants, type BackgroundJob, type PredicateAttestation } from 
 import { configMs } from '../../utils/config';
 import type { DbRunner } from '../../utils/db-types';
 import type { TokenFactoryOps } from '../token-factory';
-import type { ActionRequest } from '@sap/cds';
-import { errorMessage } from '../../utils/errors';
+import { errorMessage, isNightgateError, type JobErrorCode } from '../../utils/errors';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const { UPDATE } = cds.ql;
@@ -43,7 +41,18 @@ export interface SubmissionDeps {
 export function createStateVerifiers(deps: Pick<SubmissionDeps, 'contractResolver' | 'attestationStateReader' | 'predicateStateReader'>) {
     const { contractResolver, attestationStateReader, predicateStateReader } = deps;
 
-    /** True when the live contract holds the attester's entry for this document hash. Any error returns false. */
+    // Null when the contract files are no longer the recorded build, so a changed contract never reports a match.
+    async function resolveRecordedBuild(name: string, recordedDigest: string | null | undefined): Promise<ResolvedContract | null> {
+        try {
+            return await contractResolver(name, recordedDigest ?? undefined, { stateRead: true });
+        } catch (err) {
+            if (isNightgateError(err) && err.code === 'ARTIFACT_GENERATION_MISMATCH') return null;
+            throw err;
+        }
+    }
+
+    /** Whether the live contract holds the attester's entry for this document hash. Null when the contract files are no
+     *  longer the recorded build, so the state was not read. A state that cannot be read throws. */
     async function verifyDocumentViaState(
         contractAddress: string,
         attesterId: string,
@@ -51,63 +60,52 @@ export function createStateVerifiers(deps: Pick<SubmissionDeps, 'contractResolve
         contractName?: string | null,
         networkOverride?: NightgateNetwork,
         recordedArtifactDigest?: string | null
-    ): Promise<boolean> {
-        try {
-            const compiledRef = vaultRef(contractName);
-            // The resolver throws if the contract files no longer match the recorded digest.
-            // That returns false, so a changed contract never reports a false match.
-            const resolved = await contractResolver(compiledRef, recordedArtifactDigest ?? undefined);
-            const state = await attestationStateReader({
-                contractAddress,
-                attesterId,
-                payloadHash,
-                artifactPath: resolved.artifactPath,
-                artifactDigest: resolved.artifactDigest,
-                contractProvidersConfig: contractProvidersConfigForNetwork(resolved.zkConfigPath, networkOverride)
-            });
-            return Boolean(state?.attested);
-        } catch {
-            return false;
-        }
+    ): Promise<boolean | null> {
+        const resolved = await resolveRecordedBuild(vaultRef(contractName), recordedArtifactDigest);
+        if (!resolved) return null;
+        const state = await attestationStateReader({
+            contractAddress,
+            attesterId,
+            payloadHash,
+            artifactPath: resolved.artifactPath,
+            artifactDigest: resolved.artifactDigest,
+            contractProvidersConfig: contractProvidersConfigForNetwork(resolved.zkConfigPath, networkOverride)
+        });
+        return Boolean(state?.attested);
     }
 
-    /** True when the claim stored in this row is set on-chain. Any error returns false. */
-    async function verifyPredicateViaState(row: PredicateAttestation): Promise<boolean> {
-        try {
-            // Use the contract and network recorded when the proof was made.
-            // A later re-registration then cannot change the result.
-            const rowRef = vaultRef(row.contractName);
-            const resolved = await contractResolver(rowRef, row.artifactDigest ?? undefined);
-            const recordedNetwork = row.network && (VALID_NIGHTGATE_NETWORKS as readonly string[]).includes(row.network)
-                ? row.network as NightgateNetwork
-                : undefined;
-            const bytesKind = row.predicate === 'bytesEquality' || row.predicate === 'setMembership';
-            const docKind = row.predicate === 'documentIntegrity' || row.predicate === 'documentDiff';
-            if (!row.attesterId) return false;
-            const threshold = bytesKind || docKind || row.threshold == null ? undefined : BigInt(row.threshold);
-            if (!bytesKind && !docKind && threshold === undefined) return false;
-            const proven = await predicateStateReader({
-                contractAddress: row.contractAddress,
-                attesterId: row.attesterId,
-                payloadHash: row.payloadHash,
-                threshold,
-                op: (bytesKind || docKind) ? undefined : Number(row.op),
-                fieldKey: row.fieldKey || undefined,
-                expectedDigest: row.predicate === 'bytesEquality' ? (row.expectedDigest || undefined) : undefined,
-                setRoot: row.predicate === 'setMembership' ? (row.setRoot || undefined) : undefined,
-                payloadHashB: docKind ? (row.payloadHashB || undefined) : undefined,
-                attesterIdB: docKind ? (row.attesterIdB || undefined) : undefined,
-                allowedMask: row.predicate === 'documentIntegrity' ? Number(row.allowedMask) : undefined,
-                k: row.predicate === 'documentDiff' ? row.k ?? undefined : undefined,
-                slotWidth: vaultDims(rowRef).width,
-                artifactPath: resolved.artifactPath,
-                artifactDigest: resolved.artifactDigest,
-                contractProvidersConfig: contractProvidersConfigForNetwork(resolved.zkConfigPath, recordedNetwork)
-            });
-            return proven === true;
-        } catch {
-            return false;
-        }
+    /** Whether the claim stored in this row is set on-chain. Null when the row lacks what the claim key needs or the
+     *  contract files are no longer the recorded build, so the state was not read. A state that cannot be read throws. */
+    async function verifyPredicateViaState(row: PredicateAttestation): Promise<boolean | null> {
+        const bytesKind = row.predicate === 'bytesEquality' || row.predicate === 'setMembership';
+        const docKind = row.predicate === 'documentIntegrity' || row.predicate === 'documentDiff';
+        if (!row.attesterId) return null;
+        const threshold = bytesKind || docKind || row.threshold == null ? undefined : BigInt(row.threshold);
+        if (!bytesKind && !docKind && threshold === undefined) return null;
+        // Use the contract and network recorded when the proof was made.
+        // A later re-registration then cannot change the result.
+        const rowRef = vaultRef(row.contractName);
+        const resolved = await resolveRecordedBuild(rowRef, row.artifactDigest);
+        if (!resolved) return null;
+        const proven = await predicateStateReader({
+            contractAddress: row.contractAddress,
+            attesterId: row.attesterId,
+            payloadHash: row.payloadHash,
+            threshold,
+            op: (bytesKind || docKind) ? undefined : Number(row.op),
+            fieldKey: row.fieldKey || undefined,
+            expectedDigest: row.predicate === 'bytesEquality' ? (row.expectedDigest || undefined) : undefined,
+            setRoot: row.predicate === 'setMembership' ? (row.setRoot || undefined) : undefined,
+            payloadHashB: docKind ? (row.payloadHashB || undefined) : undefined,
+            attesterIdB: docKind ? (row.attesterIdB || undefined) : undefined,
+            allowedMask: row.predicate === 'documentIntegrity' ? Number(row.allowedMask) : undefined,
+            k: row.predicate === 'documentDiff' ? row.k ?? undefined : undefined,
+            slotWidth: vaultDims(rowRef).width,
+            artifactPath: resolved.artifactPath,
+            artifactDigest: resolved.artifactDigest,
+            contractProvidersConfig: contractProvidersConfigForNetwork(resolved.zkConfigPath, isNightgateNetwork(row.network) ? row.network : undefined)
+        });
+        return proven === true;
     }
 
     return { verifyDocumentViaState, verifyPredicateViaState };
@@ -170,10 +168,10 @@ export function createDisclosureProjection(deps: Pick<SubmissionDeps, 'db' | 'co
         try {
             await startJob({
                 kind: 'reindexDisclosures',
-                sessionId: origin.sessionId!,
+                sessionId: origin.sessionId,
                 idempotencyKey: `reindex:${contractAddress.toLowerCase()}:${atHeight ?? 'tip'}:${origin.ID}`,
                 request: { contractAddress, atHeight, afterJob: origin.ID },
-                requestedBy: origin.requestedBy ?? undefined,
+                requestedBy: origin.requestedBy,
                 grantId: origin.grantId ?? undefined,
                 commandVersion: 1,
                 encryptCommand: false,
@@ -187,7 +185,7 @@ export function createDisclosureProjection(deps: Pick<SubmissionDeps, 'db' | 'co
     async function executeReindexDisclosures(raw: unknown, job: BackgroundJob): Promise<unknown> {
         const command = raw as { op: string; contractAddress: string; contractName: string; atHeight: number | null; artifactDigest?: string };
         if (!command || command.op !== 'reindexDisclosures') throw new Error(`Persisted command operation '${command?.op}' is incompatible with ${job.kind}`);
-        const resolved = await contractResolver(command.contractName, command.artifactDigest);
+        const resolved = await contractResolver(command.contractName, command.artifactDigest, { stateRead: true });
         const windowMs = configMs('NIGHTGATE_DISCLOSURE_REINDEX_RETRY_MS');
         const startedAt = Date.now();
         let lastError: unknown;
@@ -203,7 +201,7 @@ export function createDisclosureProjection(deps: Pick<SubmissionDeps, 'db' | 'co
             if (elapsed + backoff > windowMs) break;
             await sleep(backoff);
         }
-        throw Object.assign(new Error(`disclosure reindex of ${command.contractAddress.slice(0, 16)} still failing after ${Math.round((Date.now() - startedAt) / 1000)} s; run reindexDisclosures once the indexer answers: ${errorMessage(lastError).slice(0, 200)}`), { code: 'DISCLOSURE_REINDEX_FAILED', retryable: false });
+        throw Object.assign(new Error(`disclosure reindex of ${command.contractAddress.slice(0, 16)} still failing after ${Math.round((Date.now() - startedAt) / 1000)} s; run reindexDisclosures once the indexer answers: ${errorMessage(lastError).slice(0, 200)}`), { code: 'DISCLOSURE_REINDEX_FAILED' satisfies JobErrorCode });
     }
 
     return { confirmedDisclosureLevel, heightStamp, notNewerThan, clearPendingDisclosureLevel, runDisclosureReindex, reindexAfterSubmit, executeReindexDisclosures };

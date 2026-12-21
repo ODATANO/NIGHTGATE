@@ -1,13 +1,9 @@
 // Reads an attestation directly from the live vault contract, by attester id plus payload hash or by a document id bound to it.
 // Decoding the state runs in wasm, so this module does not import `@sap/cds` and runs in the decode worker.
-import { hexToBytes } from '../utils/hex';
+import { bytesToHex, hexToBytes } from '../utils/hex';
 import { importArtifact } from './artifact-import';
 import { buildPublicDataProvider, queryLedger9ContractStateAtTip } from '../midnight/public-data-provider';
 import { computeRecordKey, refusedByRuntime, type ContractArtifact } from './predicate-state';
-
-function hex(b: Uint8Array): string {
-    return Buffer.from(b).toString('hex');
-}
 
 export interface AttestationRecord {
     payload_hash: Uint8Array;
@@ -23,20 +19,20 @@ export interface AttestationLedger {
     document_owners:   { member(key: Uint8Array): boolean; lookup(key: Uint8Array): Uint8Array };
 }
 
-/** Hex fields are '' when absent. The *Ok flags are false when no value was given to compare. */
+/** Hex fields are null when absent. The *Ok flags are false when no value was given to compare. */
 export interface AttestationStateResult {
     attested: boolean;
     contentRootOk: boolean;
     schemaOk: boolean;
     /** The document id is registered to this attester. An unregistered id can be taken by anyone first. */
     bindingRegistered: boolean;
-    attesterId: string;
-    payloadHash: string;
-    /** Key of the attestation entry. '' when the document id was not found. */
-    recordKey: string;
-    documentId: string;
-    contentRoot: string;
-    schemaId: string;
+    attesterId: string | null;
+    payloadHash: string | null;
+    /** Key of the attestation entry. Null when the document id was not found. */
+    recordKey: string | null;
+    documentId: string | null;
+    contentRoot: string | null;
+    schemaId: string | null;
 }
 
 export interface ReadAttestationStateDeps {
@@ -69,43 +65,43 @@ export async function readAttestationState(
     // An artifact without the map is not a vault.
     if (!(led as Partial<AttestationLedger>).attestations) return null;
 
-    let recordKey = '';
+    let recordKey: string | null = null;
     if (deps.documentId) {
         const id = hexToBytes(deps.documentId);
-        if (led.document_bindings.member(id)) recordKey = hex(led.document_bindings.lookup(id));
+        if (led.document_bindings.member(id)) recordKey = bytesToHex(led.document_bindings.lookup(id));
     } else {
         recordKey = await computeRecordKey(deps.attesterId!, deps.payloadHash!);
     }
     const negative: AttestationStateResult = {
         attested: false, contentRootOk: false, schemaOk: false, bindingRegistered: false,
-        attesterId: '', payloadHash: '', recordKey, documentId: '', contentRoot: '', schemaId: ''
+        attesterId: null, payloadHash: null, recordKey, documentId: null, contentRoot: null, schemaId: null
     };
     if (!recordKey) return negative;
     const key = hexToBytes(recordKey);
     if (!led.attestations.member(key)) return negative;
     const record = led.attestations.lookup(key);
-    const payloadHash = hex(record.payload_hash);
+    const payloadHash = bytesToHex(record.payload_hash);
     if (deps.payloadHash && payloadHash !== deps.payloadHash.toLowerCase()) return negative;
-    if (deps.attesterId && hex(record.owner) !== deps.attesterId.toLowerCase()) return negative;
+    if (deps.attesterId && bytesToHex(record.owner) !== deps.attesterId.toLowerCase()) return negative;
 
     const anchor = led.content_anchors.member(key) ? led.content_anchors.lookup(key) : null;
-    const contentRoot = anchor ? hex(anchor.root) : '';
-    const schemaId = anchor ? hex(anchor.schema) : '';
-    const contentRootOk = !!deps.contentRoot && contentRoot !== '' && contentRoot === deps.contentRoot.toLowerCase();
-    const schemaOk = !!deps.schemaId && schemaId !== '' && schemaId === deps.schemaId.toLowerCase();
-    const documentId = hex(record.document_id);
+    const contentRoot = anchor ? bytesToHex(anchor.root) : null;
+    const schemaId = anchor ? bytesToHex(anchor.schema) : null;
+    const contentRootOk = !!deps.contentRoot && contentRoot === deps.contentRoot.toLowerCase();
+    const schemaOk = !!deps.schemaId && schemaId === deps.schemaId.toLowerCase();
+    const documentId = bytesToHex(record.document_id);
     const bindingRegistered = documentId !== ZERO_ID
         && led.document_owners.member(record.document_id)
-        && hex(led.document_owners.lookup(record.document_id)) === hex(record.owner);
+        && bytesToHex(led.document_owners.lookup(record.document_id)) === bytesToHex(record.owner);
     return {
         attested: true,
         contentRootOk,
         schemaOk,
         bindingRegistered,
-        attesterId: hex(record.owner),
+        attesterId: bytesToHex(record.owner),
         payloadHash,
         recordKey,
-        documentId: documentId === ZERO_ID ? '' : documentId,
+        documentId: documentId === ZERO_ID ? null : documentId,
         contentRoot,
         schemaId
     };

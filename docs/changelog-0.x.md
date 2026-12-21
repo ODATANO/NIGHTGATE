@@ -165,7 +165,7 @@ redeploy.
   server you run yourself. `builder.provingMode` says which is active. The
   builder now opens ONE indexer public-data provider (it leaked one WebSocket
   per `buildSponsorable` before).
-- Review hardening on the new pool: a backing lease carries a token, is
+- Hardening of the new pool: a backing lease carries a token, is
   RENEWED while its job works (the TTL is a crash backstop, an active lease
   is never taken over by time) and released ownership-checked;
   `NIGHTGATE_NOTE_LEASE_MS` is validated (positive integer, else the 5 min
@@ -334,7 +334,7 @@ and every verifier key are byte-identical to 0.16.0.
   straight into it. Documented in `docs/txbuilder.md`.
 - **`probeCrossServerSponsor(...)`** runs both phases in one job against a live
   network, as a deployment self-check for a sponsor operator.
-- **The sponsor policy is a fail-closed SHAPE check.** Review finding: the
+- **The sponsor policy is a fail-closed SHAPE check.** The
   allow-list only inspected the contract calls it FOUND, so a transaction with
   one allowed call plus a deploy, an unshielded transfer, a zswap offer or its
   own dust actions passed, and the sponsor paid for the whole envelope. Now
@@ -567,7 +567,7 @@ TWO anchored content roots in one proof.
   re-anchor, same procedure as 0.15.0; bundle the two). The
   `PredicateAttestations` table gains `payloadHashB` + `allowedMask`
   columns (cds deploy or schema delta). BREAKING for external content-root
-  builders (NIGHTPASS passport-anchor.ts): the leaf/node rule is now the
+  builders: the leaf/node rule is now the
   contract's transient hash, so roots MUST be computed via the artifact's
   pure circuits (as `srv/submission/document-proof.ts` does) rather than
   reimplemented with a generic hash library; additionally the padding-slot
@@ -784,7 +784,7 @@ TWO anchored content roots in one proof.
   reconciliation finalizer compare fail-closed at run time: a re-pointed
   alias refuses to execute/finalize, and a digest-less command from an
   older release refuses too instead of silently running against today's
-  registration (the reviewer's 0.15-deploy-job-executes-0.16 scenario).
+  registration (a deploy job stored by 0.15 and executed by 0.16).
   Evidence rows (`Documents`, `PredicateAttestations`) record the digest
   as `artifactDigest`, and the crawler-free verify paths return a clean
   negative when the recorded generation no longer matches what the alias
@@ -1089,8 +1089,7 @@ wins); a path landing on an object is a 400. Field keys are
 `blake2b256(fieldPath)`, values scale x1000 by default (per-field override),
 absent values occupy a fixed empty leaf. Leaf/node hashing goes through the
 contract artifact's exported pure circuits, so the off-chain root is
-byte-identical to the in-circuit fold (same scheme the NIGHTPASS
-content-root builder established). Compute-only and synchronous: nothing
+byte-identical to the in-circuit fold. Compute-only and synchronous: nothing
 persisted, no job; the response carries witness material (scaled values)
 and is never logged.
 
@@ -1184,7 +1183,6 @@ of issuing an RPC, so it stays responsive exactly when the worker is saturated.
 
 ### Feature: wallet-delegated proving modality in `@odatano/nightgate/browser`
 
-FR: `docs/feature-requests/browser-wallet-delegated-proving.md`.
 `createNightgateConnectorProviders` gained a `proving` option
 (`'server' | 'wallet' | 'auto'`, default `'server'`) and now assembles the
 proof provider itself instead of leaving it to the consumer. With
@@ -1255,14 +1253,13 @@ Default behavior is byte-for-byte unchanged; with `proving` unset the
 server path is exactly what 0.12.0 did. Verified: 69 suites / 1323 tests,
 typecheck + `check:browser` clean. The live acceptance run (a vault call
 proved through bob-the-mooonlighter with the proof server STOPPED) is
-pending and tracked in the FR.
+pending.
 
 ## 0.12.0 - 2026-08-01
 
 ### Feature: `issueFieldPredicateAttestationBatch` proves N field predicates in ONE transaction
 
-FR: `docs/feature-requests/batched-field-predicate-attestations.md` (the
-server lane of NIGHTPASS's ZK proof cart). New action: up to 8
+New action: up to 8
 `proveFieldPredicate` claims on one passport in a single transaction; an
 optional `contentRoot` is anchored as the FIRST call of the SAME batch
 (0.10.0 segment ordering pins it ahead of the proofs) and occupies one call
@@ -1285,7 +1282,7 @@ submitted, no row proven); post-submission PARTIAL_SUCCESS fails the job
 with `OnChainStatus:...` and callers verify per claim via
 `verifyPredicateAttestation`.
 
-Review hardening (pre-release): `dirs` entries are validated as strict
+Hardening: `dirs` entries are validated as strict
 booleans on both predicate actions (`map(Boolean)` would have turned
 `"false"` into `true` and corrupted the Merkle path); the post-success
 projection marks ALL claim rows proven in ONE `UPDATE ... where ID in`
@@ -1298,8 +1295,7 @@ consumes N slots all-or-nothing (a 429'd batch eats no budget).
 
 ### Perf: wallet-save pipeline CPU + findDeployedContract query cache
 
-FR: `docs/feature-requests/wallet-save-pipeline-cpu-efficiency.md`. Live
-profiling on the NIGHTPASS demo VPS showed the node process pinned at
+Live profiling showed the node process pinned at
 100-240% of a core for entire runs and ~74% of a core at idle, driven by the
 wallet-state save pipeline; plus a fixed multi-second pre-proof setup on
 every contract call. Fixes:
@@ -1340,7 +1336,7 @@ deliberately uncached verifier-key check.
 
 ### Feature: `NIGHTGATE_PROVING_MODE=wasm` proves everything in-process (no Docker proof server for dev/test/CI)
 
-FR: `docs/feature-requests/wasm-proving-without-docker.md`. New env var
+New env var
 `NIGHTGATE_PROVING_MODE`: `server` (default, unchanged behavior) proxies
 proving to the proof-server container; `wasm` proves fully in-process, so no
 proof server needs to run at all. Wallet transactions go through the SDK's
@@ -1368,8 +1364,7 @@ prove through the local zkir. New harnesses
 `scripts/run-wasm-proving-e2e.mjs` / `run-wasm-contract-e2e.mjs`
 (`npm run wasm-proving:e2e` / `wasm-contract:e2e`).
 
-A repo-wide multi-agent review (36 confirmed findings) was applied in the
-same release:
+Also in this release:
 
 - Dependency truthfulness: `@midnightntwrk/wallet-sdk-capabilities` and
   `@midnightntwrk/wallet-sdk-prover-client` (directly imported by the wasm
@@ -1420,8 +1415,7 @@ alone cannot exercise them, it is unshielded-only):
 ### Removed: `shieldFunds` / `unshieldFunds` / `estimateShieldFee` / `estimateUnshieldFee` (BREAKING)
 
 NIGHT is an unshielded-only token; a shield/unshield conversion does not exist
-in the Midnight protocol (bug report:
-`docs/feature-requests/bug_003-initswap-drops-destination-half-fund-loss.md`).
+in the Midnight protocol.
 The four actions implemented an operation that can never produce a valid
 transaction: shielded and unshielded NIGHT are distinct ledger token types
 that never balance against each other, and the one-sided `initSwap` operand
@@ -1439,9 +1433,8 @@ registration, and all other wallet actions are unchanged. No schema change.
 
 ### Fix: discarded/failed wallet recipes no longer leak coins into pendingUtxos; loop-free fee estimates
 
-Root-caused live in the sibling browser-wallet project on preview (bug report:
-`docs/feature-requests/bug_002-recipe-pending-utxo-leak-and-estimatefee-hang.md`,
-verified claim-by-claim against the vendored SDK): recipe builders move the
+Root-caused live on preview and verified claim-by-claim against the vendored
+SDK: recipe builders move the
 selected coins into the sub-wallets' `pendingUtxos` at BUILD time, and a
 recipe that is discarded (fee estimate) is never reverted. The phantom spend
 is persisted by the periodic state save, so one estimate call could brick a
@@ -1473,8 +1466,7 @@ results now come from `calculateFee` (same figure on a balanced recipe, min
 
 ### Fix: session-expiry sweep no longer evicts the live facade of a shared wallet
 
-Found live on the NIGHTPASS demo (FR
-`docs/feature-requests/session-sweep-evicts-live-facade.md`): the facade
+Found live: the facade
 cache is keyed by accountId while sessions are per-connect rows with a 24h
 TTL. A consumer that reconnects the same wallet on every boot accumulates
 several active rows for the same account; when any OLD row expired, the
@@ -1494,7 +1486,7 @@ collision.
   the secure default.
 - Admin `invalidateSession`/`invalidateAllSessions` force-evict stays
   deliberately account-wide (operator tool) and now logs the eviction.
-- **Deactivate-first ordering (review fix).** Both the sweep and
+- **Deactivate-first ordering.** Both the sweep and
   `disconnectWallet` deactivate the owning row(s) BEFORE deciding about the
   facade. Checking first was a TOCTOU race: two concurrent disconnects of
   the same wallet would each see the other still active and both skip the
@@ -1502,7 +1494,7 @@ collision.
   deactivate-first, at least one caller observes zero live references. The
   sweep's deactivation is scoped to the selected rows so nothing expires
   unseen between SELECT and UPDATE.
-- **Expired disconnect evicts too (review fix).** The `disconnectWallet`
+- **Expired disconnect evicts too.** The `disconnectWallet`
   410 path (already-expired session) now runs the same shared-session-aware
   eviction; previously it only deactivated the row, and since the sweep
   selects only ACTIVE rows, a sole session's in-memory keys would have
@@ -1526,8 +1518,7 @@ CAP-managed request transaction. On a facade still syncing to the indexer tip
 that wait blocks for minutes, and the open transaction pins one database
 connection the whole time (`idle in transaction`). A consumer polling balances
 of warming wallets drained the entire PostgreSQL pool; SQLite's single-writer
-model had hidden the pattern. FR:
-`docs/feature-requests/worker-calls-outside-request-tx.md` (all four items).
+model had hidden the pattern.
 
 - **Session reads detach from the request tx.** `runWithoutAmbientTx` is now
   exported from `srv/submission/background-jobs.ts`; the facade-backed read
@@ -1564,7 +1555,7 @@ model had hidden the pattern. FR:
   account coalesce on the same facade sync). The sweep joins the handler's
   request tx, so it never requests a second pool connection.
 
-**Consumer note (NIGHTPASS):** treat `503 WALLET_SYNCING` from
+**Consumer note:** treat `503 WALLET_SYNCING` from
 `getWalletBalance` and the fee estimates as retryable; poll again once the
 prewarm job reports ready. No schema change in this release.
 
@@ -1691,7 +1682,7 @@ two-phase dust balancing runs once for the whole batch.
 ### Feature: crawler-free chain-outcome confirmation
 
 With the crawler disabled (the recommended mode for submission-focused
-deployments, and what the NIGHTPASS demo runs), `chainStatus` could never leave
+deployments), `chainStatus` could never leave
 `pending`: the only path advancing it (`refreshSucceededChainOutcomes`) needs the
 crawler-populated `Transactions`/`TransactionResults` tables. Any consumer gating
 on `chainStatus === 'success'` (`requireChainSuccess`) then waited to the poll
@@ -1746,7 +1737,7 @@ is a deliberate future bump.
 
 ### Hardening pass: submission recovery, crawler resilience, DB indexes, leveled logging
 
-A broad, review-driven cleanup across the submission, crawler and provider
+A broad cleanup across the submission, crawler and provider
 layers, plus a move to CAP-native leveled logging.
 
 **Submission / wallet worker**
@@ -1814,7 +1805,7 @@ machine instead of a fire-and-forget spawn.
 6. `getJobStatus` surfaces lease, attempt, `submissionId`, `txHash` and the
    three lifecycle timestamps. New Prometheus gauges: `*_jobs_queued`,
    `*_jobs_running`, `*_jobs_reconciliation_required`,
-   `*_jobs_oldest_queued_seconds`. Consumers (NIGHTPASS) treat
+   `*_jobs_oldest_queued_seconds`. Consumers treat
    `reconciliation_required` as an explicit terminal state.
 7. Long-running wallet, contract, document and disclosure operations now use
    encrypted, versioned commands claimed by a replay poller. Multi-submit
@@ -2116,9 +2107,7 @@ the DB-backed fallbacks of `verifyDocument` / `verifyPredicateAttestation`
 (the local `Transactions` table is by definition the configured network), nor
 on any submission path (wallet sessions are network-bound).
 
-Requested by NIGHTPASS (Passport Explorer, cross-network verification);
-replaces the per-network peer-instance workaround
-(`docs/feature-requests/verify-state-network-override.md`).
+Replaces the per-network peer-instance workaround.
 
 ### Config: `kind: "nightgate"` retired from the documented consumer config
 
@@ -2145,7 +2134,7 @@ suite now runs under Vitest 4; jest/ts-jest/@types/jest are removed. No
 runtime code changed. Full run drops from ~60s to ~14s (test files now run in
 parallel fork processes; each fork has its own env, in-memory DB and ports).
 
-A coverage review after the migration closed the largest unit-test gaps
+After the migration the largest unit-test gaps were closed
 (63 suites / 1097 tests total): the deriveWalletInfo handler + the
 rejection ladders of every token-op/diagnostics action and the TTL-cleanup
 facade eviction (wallet-sessions 77→92%), the parallel catch-up fetch
@@ -2215,9 +2204,8 @@ An existing private state is never handed to the SDK's `initialPrivateState`
 variant, which would overwrite it. New optional `initialPrivateState` (JSON) on
 the action for contracts whose private state is not empty.
 
-Found and live-verified by NIGHTPASS: a programmatically created producer
-wallet anchoring in the vault deployed by another wallet
-(`docs/feature-requests/contract-call-private-state-seeding.md`).
+Live-verified: a programmatically created wallet anchoring in the vault
+deployed by another wallet.
 
 ## 0.6.8 - 2026-07-13
 
@@ -2240,9 +2228,6 @@ wallets from an existing preview wallet.
 
 ### deriveWalletInfo: programmatic wallet creation without Lace
 
-Implements FR `docs/feature-requests/derive-wallet-info.md` (requested by
-NIGHTPASS for its one-instance-per-producer topology and by EQUINOX).
-
 - **New action `deriveWalletInfo(mnemonic|seedHex, accountIndex?)`**: derives a
   wallet's connectable identity (`viewingKey`, `shieldedAddress`,
   `nightAddress`) as a pure function of the secret. No session, nothing
@@ -2263,10 +2248,10 @@ NIGHTPASS for its one-instance-per-producer topology and by EQUINOX).
 
 ## 0.6.6 - 2026-07-12
 
-### Wallet persistence hardening (latent bugs from the error-117 review)
+### Wallet persistence hardening
 
 Four defects found during the Custom-error-117 investigation, none the cause
-of that incident but each real. Two further review findings were verified and
+of that incident but each real. Two further candidates were verified and
 closed as not-bugs: the missing save-after-submit (wallet state is provably
 reconstructable from the public event stream, a lost 30s window only costs
 seconds of replay) and the missing per-account submit mutex (the SDK's
@@ -2319,27 +2304,27 @@ the guards engage as soon as the first post-upgrade save stamps them.
 
 ### Wallet SDK migrated to the @midnightntwrk scope (fixes the sync stall)
 
-The wallet-sdk family moved upstream from `@midnight-ntwrk/*` (frozen) to `@midnightntwrk/*`; 0.6.0 still resolved the dead scope, whose packages lack the indexer-4.3.x-era fixes (WebSocket subscription leak, `DustGenerationDtimeUpdate` handling in the dust subscription, prover-client compatibility with undici >= 8.2) and starve server-side cold syncs under the indexer 4.3.3 per-connection subscription quotas. FR: `docs/feature-requests/migrate-wallet-sdk-scope.md`.
+The wallet-sdk family moved upstream from `@midnight-ntwrk/*` (frozen) to `@midnightntwrk/*`; 0.6.0 still resolved the dead scope, whose packages lack the indexer-4.3.x-era fixes (WebSocket subscription leak, `DustGenerationDtimeUpdate` handling in the dust subscription, prover-client compatibility with undici >= 8.2) and starve server-side cold syncs under the indexer 4.3.3 per-connection subscription quotas.
 
 - **Deps** (pins per the `@midnightntwrk/wallet-sdk@1.2.0` barrel): facade ^4.1.0, shielded ^3.0.2, dust-wallet ^4.2.0, unshielded-wallet ^3.1.0, hd ^3.0.3, address-format ^3.1.2, abstractions ^2.1.0. `ledger-v8`, `compact-js`, `compact-runtime` and all `midnight-js-*` stay in the old scope (not migrated upstream). `npm ls --all` resolves every wallet-sdk package to `@midnightntwrk/*` code, so no dual-scope class-identity mixing.
 - **Phantom-dep shim**: `midnight-js-utils@4.0.4` imports `@midnight-ntwrk/wallet-sdk-address-format` at runtime without declaring it (previously satisfied by our own hoisted old-scope dep). Satisfied via npm alias `"@midnight-ntwrk/wallet-sdk-address-format": "npm:@midnightntwrk/wallet-sdk-address-format@^3.1.2"`, i.e. the new-scope code under the old name; only strings cross that boundary (`parseCoinPublicKeyToHex` and friends). Drop the alias when `midnight-js-*` is bumped to >= 4.1.1, which declares the dep properly.
 - **Import sweep**: `sdk-loader.ts`, `wallet-worker.ts`, `wallet-hd.ts`, integration scripts, test mocks.
 - **`getWalletSdkVersion()`** (and the worker's twin) now locate the facade `package.json` by walking `require.resolve.paths()`, since the package's `exports` map exposes neither `./package.json` nor a `require` condition; the sync-state stamp reports the real version instead of `wallet-sdk-facade@unknown`.
 - **Upgrade note**: persisted wallet sync-state blobs are stamped with the SDK version, so the version change discards pre-migration blobs and forces one cold re-sync per wallet. That is intended: blobs written by the frozen SDK predate the quota-aware subscription handling.
-- Verification: typecheck, lint, 54/54 suites with 863/863 tests, smoke:sdk (8/8 SDK packages), integration:contract-registry, `npm audit` 0 findings.
+- Verification: typecheck, lint, 54/54 suites with 863/863 tests, smoke:sdk (8/8 SDK packages), integration:contract-registry, `npm audit` clean.
 
 ## 0.6.0 - 2026-07-09
 
 ### CAP 10 toolchain + Int64/Decimal string coercions
 
-Toolchain lifted to `@sap/cds` 10.0.3; code keeps running in both CAP 9 and CAP 10 hosts (peer stays `@sap/cds >=9.0.0`). Full notes: `docs/release-0.6.0.md`.
+Toolchain lifted to `@sap/cds` 10.0.3; code keeps running in both CAP 9 and CAP 10 hosts (peer stays `@sap/cds >=9.0.0`).
 
 - **CAP 10 toolchain**: `@sap/cds ^10`, `@sap/cds-dk ^10`, `@cap-js/sqlite ^3` (better-sqlite3 12), `@cap-js/cds-test ^1`, `@cap-js/cds-types ^0.18`, `@cap-js/cds-typer ^0.40`, `eslint ^10`. Node >= 22 is required (CAP 10 minimum; engines field unchanged).
 - **Int64/Decimal coercions**: CAP 10 returns Integer64/Decimal values from the DB as strings. All arithmetic read sites are coerced; this also fixes a catch-up bug that would have surfaced under CAP 10 (`"0" + 1 = "01"` as the start height). `getHealth`/`getMetrics` contractually keep returning numbers.
 - **cds-typer workaround**: `cds:types` runs with `--outputDTsFiles false` because the new default emission (.d.ts + .js) crashes tsc 5.9.
 - **Config**: sqlite credentials are now named `url` instead of the deprecated `database`.
 - **Consumer note**: no schema delta, no API change. In a CAP 10 host, OData serializes Integer64/Decimal fields (heights, balances, amounts) as **strings**; coerce accordingly in client code. CAP 9 hosts are unaffected.
-- Verification: typecheck, lint, 54/54 suites with 863/863 tests, smoke:sdk (8/8 SDK packages), integration:providers, integration:contract-registry, `npm audit` 0 findings.
+- Verification: typecheck, lint, 54/54 suites with 863/863 tests, smoke:sdk (8/8 SDK packages), integration:providers, integration:contract-registry, `npm audit` clean.
 
 ## 0.5.2 - 2026-07-09
 
@@ -2363,18 +2348,18 @@ Toolchain lifted to `@sap/cds` 10.0.3; code keeps running in both CAP 9 and CAP 
 
 ### Crawler-free state verification + auth hardening
 
-Adds crawler-independent on-chain state verification and fixes the review_001 P1-P3 security findings. A consumer whose transactions do not flow through NIGHTGATE's own submission pipeline (e.g. a browser wallet signs and submits, handing back only a txHash) can now confirm the on-chain **effect** directly against live contract state. Full notes: `docs/release-0.5.0.md`.
+Adds crawler-independent on-chain state verification and hardens session auth. A consumer whose transactions do not flow through NIGHTGATE's own submission pipeline (e.g. a browser wallet signs and submits, handing back only a txHash) can now confirm the on-chain **effect** directly against live contract state.
 
 - **Crawler-free verification** (all read live contract state via `indexerPublicDataProvider.queryContractState`; clean negative, not a 5xx, when no live provider is configured):
   - `verifyAttestationState(contractAddress, payloadHash, contentRoot?)` confirms a payload hash is present in the vault's attestation map (and, when supplied, that the anchored content root matches).
   - `reindexDisclosures(contractAddress)` reconciles `DisclosureGrants` on demand from live state, for wallet-submitted grant/revoke that bypass the plugin pipeline.
   - `verifyDocument` / `verifyPredicateAttestation` fall back to live state when the local `Transactions` table has no matching row. `verifyDocument` gains optional `contractAddress` / `compiledArtifactRef` (non-breaking). Predicate claim keys are recomputed off-chain (`persistentHash` of `PredicateClaim` / `FieldPredicateClaim`, byte-exact per `scripts/spike-state-verification.mjs`) and looked up in `predicate_results` / `field_predicate_results`.
   - New readers `srv/submission/attestation-state.ts` and `predicate-state.ts`; live e2e via `npm run state-verify:e2e`.
-- **Security hardening (review_001)**:
-  - P1: sessions bound to the owning principal via new `WalletSessions.userId`; every session action, `buildWalletMaterialForSession` (`expectedUserId`), and `getJobStatus` scope to `req.user.id`. Foreign sessionId reads back as 404, unauthenticated callers get 401.
-  - P1: **`allowSelfServiceGranteeRegistration` now defaults to `false`** (was `true`); NIGHTGATE cannot verify ownership of the binding input, so the safe default is off.
-  - P2: admin `invalidateSession` / `invalidateAllSessions` and the TTL cleanup now null both encrypted keys and evict the cached `WalletFacade`.
-  - P3: `jest.config.js` `testTimeout: 60000`.
+- **Security hardening**:
+  - Sessions bound to the owning principal via new `WalletSessions.userId`; every session action, `buildWalletMaterialForSession` (`expectedUserId`), and `getJobStatus` scope to `req.user.id`. Foreign sessionId reads back as 404, unauthenticated callers get 401.
+  - **`allowSelfServiceGranteeRegistration` now defaults to `false`** (was `true`); NIGHTGATE cannot verify ownership of the binding input, so the safe default is off.
+  - Admin `invalidateSession` / `invalidateAllSessions` and the TTL cleanup now null both encrypted keys and evict the cached `WalletFacade`.
+  - `jest.config.js` `testTimeout: 60000`.
 - **Upgrade**: two new columns, `WalletSessions.userId` and `PredicateAttestations.fieldKey`. Fresh installs get them via `cds deploy`; on an **existing** DB run `scripts/apply-schema-delta.mjs` (now reconciles missing columns via `ALTER TABLE ADD COLUMN`) to avoid a data wipe. Legacy sessions without `userId` read back as 404, so users reconnect once. Tests: 827/827.
 
 ## 0.4.3 - 2026-07-02
@@ -2384,7 +2369,7 @@ Adds crawler-independent on-chain state verification and fixes the review_001 P1
 Binds a proven predicate value to a **specific passport field** via a Merkle content root, so a verifier knows the value came from *this* attestation, not an arbitrary committed number. Live-verified on Preview.
 
 - **Compact** (`attestation-vault.compact`): new `anchorContentRoot(payload_hash, content_root)` + `proveFieldPredicate(payload_hash, field_key, threshold, op)` circuits. The circuit recomputes the field's Merkle leaf from the witnessed value + inclusion path, folds to a root (depth-4, unrolled), asserts it equals the anchored content root, then checks the predicate. Pure `leafHash` / `nodeHash` exported so the off-chain builder hashes identically.
-- **Consolidation**: `bindPassport` (+ `passport_bindings`) folded in from the former NIGHTPASS passport-attestation contract; one contract now covers the full surface. Recompiled `managed/` (compactc 0.31.0): 8 circuits + prover/verifier keys.
+- **Consolidation**: `bindPassport` (+ `passport_bindings`) folded in from the former passport-attestation contract; one contract now covers the full surface. Recompiled `managed/` (compactc 0.31.0): 8 circuits + prover/verifier keys.
 - **Plugin wiring**: `merkleProof` threaded through both witness builders (browser + server, kept in lockstep) and the full wallet-worker RPC path. New `issueFieldPredicateAttestation` action + handler (anchors the root if needed, then proves); browser prepare helpers.
 
 ## 0.4.2 - 2026-07-01
@@ -2395,7 +2380,7 @@ Adds the Midnight **Preview** network (the active public dev chain since 2026-01
 
 - **`preview` is now a valid `NightgateNetwork`** (`cds.requires.nightgate.network`), with default endpoints: indexer `https://indexer.preview.midnight.network/api/v4/graphql` (+ WS), node `wss://rpc.preview.midnight.network/`. Proof server via `--network preview` (docker-compose `NIGHTGATE_PROOF_NETWORK`).
 - Replaced two hard-coded network unions in `TransactionSubmitter` (`TransactionSubmitterDeps.network`, `classifySubmissionError`) with the canonical `NightgateNetwork` type so they no longer drift.
-- Live-validated: the browser connector (NIGHTPASS) ran a full deploy + attest + zero-knowledge predicate round-trip on Preview against the public indexer. Tests 779/779, typecheck clean.
+- Live-validated: the browser connector ran a full deploy + attest + zero-knowledge predicate round-trip on Preview against the public indexer. Tests 779/779, typecheck clean.
 
 ## 0.4.1 - 2026-06-29
 
@@ -2410,7 +2395,7 @@ Adds the Midnight **Preview** network (the active public dev chain since 2026-01
 
 ### Browser / connector surface for wallet-driven AttestationVault calls
 
-Exposes NIGHTGATE building blocks so a browser dApp (NIGHTPASS via the Lace DApp-Connector) can attest / grant / revoke on the AttestationVault without the Compact toolchain or a copy of `managed/`. The headless server-side submission path is unchanged.
+Exposes NIGHTGATE building blocks so a browser dApp on the Lace DApp-Connector can attest / grant / revoke on the AttestationVault without the Compact toolchain or a copy of `managed/`. The headless server-side submission path is unchanged.
 
 - **`@odatano/nightgate/browser` (ESM)**: attester-secret derivation + witnesses, `FetchZkConfigProvider`, `InMemoryPrivateStateProvider`, `createNightgateConnectorProviders`, and `prepareAttest` / `prepareGrantDisclosure` / `prepareRevokeDisclosure` call helpers. New `./browser` and `./browser/attestation-vault` subpath exports; `check:browser` script; optional `@midnight-ntwrk/dapp-connector-api` peer dep.
 - **HTTP routes** (mounted in the security-header bootstrap hook): `GET /zk-config/<contract>/{keys,zkir}/<circuit>` (ETag / 304 / cache) serves a contract's proving artifacts, and `GET /contract-manifest` advertises network, zk-config base URL, and registered contracts. Only registered contracts are servable: `contract-registry.getContractRegistration()` is the security boundary.
@@ -2439,9 +2424,9 @@ Live-validated on preprod through prove + balance via Lace; submit is gated only
 
 ## 0.3.4 - 2026-06-07
 
-### 2026-06-07: On-chain disclosure grants (for NIGHTPASS)
+### 2026-06-07: On-chain disclosure grants
 
-Surfaces the existing attester-gated `AttestationVault` tiered-disclosure ACL through the plugin so tier **entitlement** becomes on-chain source of truth. No Compact change: the `grantDisclosure` / `revokeDisclosure` circuits already existed. Live-validated on preprod through grant → chain index → `active=true` read-back (the live revoke is pending, blocked by a preprod indexer / dust-sync limitation, not the feature). FR: `docs/feature-requests/expose-disclosure-grants.md`.
+Surfaces the existing attester-gated `AttestationVault` tiered-disclosure ACL through the plugin so tier **entitlement** becomes on-chain source of truth. No Compact change: the `grantDisclosure` / `revokeDisclosure` circuits already existed. Live-validated on preprod through grant → chain index → `active=true` read-back (the live revoke is pending, blocked by a preprod indexer / dust-sync limitation, not the feature).
 
 - **Write side**: `grantDisclosure` / `revokeDisclosure` async-job OData actions on `NightgateService`. Attester-only (enforced in-circuit), idempotency-key dedupe, rate-limited, mainnet-gated.
 - **Read side**: `DisclosureGrants` entity, chain-derived from the on-chain `disclosures` ledger Map via the artifact's `ledger()` decoder. The outer map is **not iterable** (member/lookup only), so grants are enumerated via the iterable `attestation_owners` then drilled into the inner per-payload map. Reconciled to on-chain state by a best-effort post-submit reindexer (`srv/submission/disclosure-indexer.ts`).
@@ -2460,7 +2445,7 @@ Surfaces the existing attester-gated `AttestationVault` tiered-disclosure ACL th
 
 ### 2026-06-01: Typed argument coercion for `submitContractCall`
 
-The generic `submitContractCall` action can now pass `Bytes<N>` (and other non-JSON-native) circuit arguments. Previously only the built-in `attest` / `commitValue` / `provePredicate` wrappers (which encode internally) worked, so any consumer-registered circuit taking `Bytes<N>` was uncallable via the public OData surface. Reported by NIGHTPASS (T19); unblocks calls like `bindPassport(passportId: Bytes<32>, …)`. FR: `docs/feature-requests/submitcontractcall-bytes-args.md`.
+The generic `submitContractCall` action can now pass `Bytes<N>` (and other non-JSON-native) circuit arguments. Previously only the built-in `attest` / `commitValue` / `provePredicate` wrappers (which encode internally) worked, so any consumer-registered circuit taking `Bytes<N>` was uncallable via the public OData surface. Unblocks calls like `bindPassport(passportId: Bytes<32>, …)`.
 
 - New `srv/submission/arg-coercion.ts`, wired into the `submitContractCall` handler. Two encodings supported: introspected convention (circuit arg types from the artifact's `contract-info.json`) and explicit tagged values. Invalid hex / wrong byte length / non-integer `Uint` surface as a clean `400`, not a deep circuit type error.
 - Docs: `docs/actions.md` → *Encoding circuit args*. Tests: full suite 709/709 (+18).
@@ -2511,7 +2496,7 @@ All nine long-running OData actions now return `{ jobId, status }` immediately a
 
 ### 2026-05-20: Attestation / Documents / Disclosure surface (T11–T14)
 
-The published consumer surface that `@odatano/passport` (and other apps) import on top of the plugin.
+The published consumer surface that apps import on top of the plugin.
 
 - **T11** - abstract `AttestationService` CDS mixin (`src/sdk/AttestationService.cds` / `.ts`) with `Public` / `Disclosed` / `Authority` role-tier projections over `Attestations`, wired by `registerAttestationServiceHandlers`. Exported as `@odatano/nightgate/sdk/AttestationService` (+ `.cds`).
 - **T12** - `Documents` entity + `anchorDocument` action: anchors a content hash on-chain via the `attest` circuit. Caller-managed storage by design - NIGHTGATE stores only the `sha256` + a caller-supplied `storageRef` (`file://` / `s3://` / `ipfs://`), never the document bytes.
@@ -2575,7 +2560,7 @@ The hosted `indexer.preprod.midnight.network` was observed returning 503s. Added
 
 ### Code-quality cleanup pass (2026-05-19)
 
-Repo-wide audit found 15 sloppiness items (lazy `as any` casts, silent `catch {}` blocks, duck-typed fallback chains, etc.). All fixable findings cleaned up; one (Tier 3 `typeof timer.unref` guard) was reverted after tests showed it was a load-bearing contract, not laziness.
+15 sloppiness items (lazy `as any` casts, silent `catch {}` blocks, duck-typed fallback chains, etc.). All fixable ones cleaned up; one (Tier 3 `typeof timer.unref` guard) was reverted after tests showed it was a load-bearing contract, not laziness.
 
 - `srv/utils/nightgate-config.ts:getNightgatePluginConfig()` - new typed accessor for `cds.requires.nightgate`. Consolidates 9 separate `(cds.env as any).requires?.nightgate || {}` callsites into one with a proper `NightgatePluginConfig` interface.
 - `db` fields on service classes typed as `cds.DatabaseService` (was `any`). 8 sites cleaned.

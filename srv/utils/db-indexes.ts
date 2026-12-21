@@ -1,6 +1,5 @@
 // Extra indexes for frequent queries, created at startup if missing. CDS only creates keys and unique constraints.
 // HANA is skipped because its own deployer manages indexes.
-// SPDX-License-Identifier: Apache-2.0
 import { errorMessage } from './errors';
 import type cds from '@sap/cds';
 import type { DbRunner } from './db-types';
@@ -63,7 +62,7 @@ export function indexStatement(spec: IndexSpec, kind?: string): string {
 }
 
 /** Creates every missing index. `kind` is the CAP database kind.
- *  A failing index is logged and skipped. If a unique index fails because of duplicates, the old index stays. */
+ *  A failing index is logged and skipped, and the older indexes it replaces stay. */
 export async function ensureIndexes(
     db: DbRunner,
     kind: string | undefined,
@@ -252,6 +251,39 @@ export function toTextInStoredModel(csn: StoredModel, changes: readonly ColumnTo
         const element = csn.definitions?.[change.entity]?.elements?.[change.column];
         if (!element || element.type === 'cds.String') continue;
         Object.assign(element, { type: 'cds.String', length: change.length });
+        changed++;
+    }
+    return changed;
+}
+
+/** A text column the model holds shorter now. `cds deploy` refuses that change, so PostgreSQL gets it before the deploy. SQLite enforces no length. */
+export interface ShorterColumn {
+    entity: string;
+    table: string;
+    column: string;
+    length: number;
+}
+
+export const SHORTER_COLUMNS: readonly ShorterColumn[] = [
+    { entity: 'midnight.BackgroundJobs', table: 'midnight_BackgroundJobs', column: 'sessionId', length: 36 },
+    { entity: 'midnight.LearnedTokenTypes', table: 'midnight_LearnedTokenTypes', column: 'sponsorSessionId', length: 36 }
+];
+
+/** The columns a database still holds longer. `lengthOf` names the length a column has now, or nothing when it is missing or has none. */
+export function pendingShorterColumns(lengthOf: (table: string, column: string) => number | null | undefined): ShorterColumn[] {
+    return SHORTER_COLUMNS.filter(change => {
+        const length = lengthOf(change.table, change.column);
+        return typeof length === 'number' && length > change.length;
+    });
+}
+
+/** Gives the columns their shorter length in a stored model, where PostgreSQL keeps a UUID as text. Returns how many elements it changed. */
+export function shortenInStoredModel(csn: StoredModel, changes: readonly ShorterColumn[]): number {
+    let changed = 0;
+    for (const change of changes) {
+        const element = csn.definitions?.[change.entity]?.elements?.[change.column];
+        if (!element || element.type !== 'cds.String' || element.length === change.length) continue;
+        element.length = change.length;
         changed++;
     }
     return changed;

@@ -2,19 +2,19 @@
  * Deploys contracts and calls their circuits from the worker.
  */
 
-import { proofRequestTimeoutMs } from '../../utils/proof-timeout';
+import type { NightgateNetwork } from '../../utils/nightgate-config';
+import { configMs } from '../../utils/config';
 import { isPreForkKeyMismatch } from '../../utils/runtime-version';
 import { throwIfRpcCancelled } from './cancellation';
 import { runBatchInScope, landedHeight } from '../../../src/shared/batch-call-scope.mjs';
 import type { BatchReport } from '../../../src/shared/batch-segment-order.mjs';
 import { buildWasmProofProvider } from '../wasm-proof-provider';
 import { getContractWitnessFactory, isVaultLineage, type MerkleProofBundle } from '../../submission/contract-witnesses';
-import { type MessagePort } from 'node:worker_threads';
 import { BoundedCache } from './bounded-cache';
-import { ContractsSdkBundle, FacadeEntry, facades, loadContractsSdk, loadLedger, loadSdk, log, resolveProvingMode } from './context';
+import { ContractsSdkBundle, FacadeEntry, loadContractsSdk, loadLedger, loadSdk, log, requireFacade, resolveProvingMode } from './context';
 import { ArtifactContract, ContractRegistration, artifactAssetPath, generationCacheSize, getContractScaffold, onGenerationEvicted } from './artifacts';
 import { createPrivateStateProxy } from './private-state';
-import { BoundSubmitIntent, WorkerWalletProvider, buildSponsoredWalletProvider, buildWorkerWalletProvider } from './submit';
+import { BoundSubmitIntent, type SubmitArgs, WorkerWalletProvider, buildSponsoredWalletProvider, buildWorkerWalletProvider } from './submit';
 import { computeAttesterId, hexToBytes32 } from '@odatano/contract-kit';
 import type { CompiledContract, Witnesses } from '@midnightntwrk/compact-js';
 import type { Ledger9ContractProviders, Ledger9FoundContract } from '@midnightntwrk/midnight-js-contracts';
@@ -47,9 +47,9 @@ export function unregisteredWitnessStub(contractName: string): Witnesses<unknown
     });
 }
 
-export type ArtifactCompiledContract = CompiledContract.CompiledContract<ArtifactContract, unknown>;
+type ArtifactCompiledContract = CompiledContract.CompiledContract<ArtifactContract, unknown>;
 /** What midnight-js needs for a call on an artifact contract. */
-export type ArtifactContractProviders = Ledger9ContractProviders<ArtifactContract>;
+type ArtifactContractProviders = Ledger9ContractProviders<ArtifactContract>;
 type ArtifactPrivateStateProvider = PrivateStateProvider<string, unknown>;
 
 /** Built for each call, because the witnesses carry the session's secret. */
@@ -86,10 +86,10 @@ export async function getOrCompileContract(
 }
 
 // One indexer connection per endpoint. Proving providers are cached per proof server and contract version.
-export const publicDataProviders = new Map<string, Promise<PublicDataProvider>>();
+const publicDataProviders = new Map<string, Promise<PublicDataProvider>>();
 export const zkProviderBundles = new BoundedCache<string, Promise<{ zkConfigProvider: ZKConfigProvider<string>; proofProvider: ProofProvider }>>(generationCacheSize(), (key) => onGenerationEvicted(key.split('|').pop() ?? ''));
 
-export function getPublicDataProvider(indexerHttpUrl: string, indexerWsUrl: string): Promise<PublicDataProvider> {
+function getPublicDataProvider(indexerHttpUrl: string, indexerWsUrl: string): Promise<PublicDataProvider> {
     const key = `${indexerHttpUrl}|${indexerWsUrl}`;
     let p = publicDataProviders.get(key);
     if (!p) {
@@ -104,7 +104,7 @@ export function getPublicDataProvider(indexerHttpUrl: string, indexerWsUrl: stri
     return p;
 }
 
-export function buildWorkerContractProviders(args: {
+function buildWorkerContractProviders(args: {
     indexerHttpUrl: string;
     indexerWsUrl: string;
     proofServerUrl: string;
@@ -122,7 +122,7 @@ export function buildWorkerContractProviders(args: {
                 proofProvider = await buildWasmProofProvider(zkConfigProvider);
                 log('info', 'contract proving: in-process (wasm), proof server not used');
             } else {
-                proofProvider = proof.httpClientProofProvider(args.proofServerUrl, zkConfigProvider, { timeout: proofRequestTimeoutMs() });
+                proofProvider = proof.httpClientProofProvider(args.proofServerUrl, zkConfigProvider, { timeout: configMs('NIGHTGATE_PROOF_TIMEOUT_MS') });
             }
             return { zkConfigProvider, proofProvider };
         })();
@@ -137,7 +137,7 @@ export function buildWorkerContractProviders(args: {
 // Only queries whose answer never changes for an address are cached.
 // The current contract state is never cached, because its verifier keys can change
 // and every call must be built on fresh state.
-export const FIND_CONTRACT_CACHED_METHODS = new Set(['watchForDeployTxData', 'queryDeployContractState']);
+const FIND_CONTRACT_CACHED_METHODS = new Set(['watchForDeployTxData', 'queryDeployContractState']);
 // Limited in size, because the worker may run for months.
 export const findContractQueryCache = new BoundedCache<string, Promise<unknown>>(256);
 
@@ -222,12 +222,11 @@ export function wrapProvidersForTiming(providers: ArtifactContractProviders, tim
     return { ...providers, proofProvider, walletProvider, midnightProvider };
 }
 
-
 /** How long a contract transaction built here stays valid. */
-export const CONTRACT_TX_TTL_SECONDS = 3600;
+const CONTRACT_TX_TTL_SECONDS = 3600;
 
 /** The providers one contract call needs: indexer and proof server for the artifact, a private-state proxy to the main thread under `proxyId`, and the paying wallet. */
-export async function contractCallProviders(a: {
+async function contractCallProviders(a: {
     contractName: string; registration: ContractRegistration; proxyId: string;
     indexerHttpUrl: string; indexerWsUrl: string; proofServerUrl: string; networkId: string;
     walletProvider: WorkerWalletProvider;
@@ -260,7 +259,7 @@ export async function contractCallProviders(a: {
 }
 
 /** Finds a deployed contract for this wallet. Seeds initial private state only when none exists, because seeding overwrites. */
-export async function findContractForWallet(contracts: ContractsSdkBundle['contracts'], providers: ArtifactContractProviders, privateStateProvider: ArtifactPrivateStateProvider, a: {
+async function findContractForWallet(contracts: ContractsSdkBundle['contracts'], providers: ArtifactContractProviders, privateStateProvider: ArtifactPrivateStateProvider, a: {
     contractAddress: string; compiledContract: ArtifactCompiledContract; privateStateId: string; initialPrivateState?: unknown;
     /** Names the caller in the seeding log line; none logs nothing. */
     site?: string;
@@ -286,6 +285,32 @@ export async function findContractForWallet(contracts: ContractsSdkBundle['contr
     }
 }
 
+/** The start every call path shares: the providers for the paying wallet and the deployed contract found with them. */
+export async function prepareContractCall(a: {
+    contractName: string; registration: ContractRegistration; proxyId: string;
+    indexerHttpUrl: string; indexerWsUrl: string; proofServerUrl: string; networkId: string;
+    walletProvider: WorkerWalletProvider;
+    contractAddress: string; compiledContract: ArtifactCompiledContract; initialPrivateState?: unknown;
+    /** Names the caller in the seeding log line; none logs nothing. */
+    site?: string;
+    /** Records the phases of the preparation and of the calls made through the providers. */
+    timing?: { timer: PhaseTimer; callRegion: { start: number } };
+}) {
+    const built = await contractCallProviders({
+        contractName: a.contractName, registration: a.registration, proxyId: a.proxyId, indexerHttpUrl: a.indexerHttpUrl,
+        indexerWsUrl: a.indexerWsUrl, proofServerUrl: a.proofServerUrl, networkId: a.networkId, walletProvider: a.walletProvider, cacheFindQueries: true
+    });
+    a.timing?.timer.mark('providers');
+    const providers = a.timing ? wrapProvidersForTiming(built.providers, a.timing.timer, a.timing.callRegion) : built.providers;
+    const { contracts } = await loadContractsSdk();
+    const found = await findContractForWallet(contracts, providers, built.privateStateProvider, {
+        contractAddress: a.contractAddress, compiledContract: a.compiledContract, privateStateId: a.registration.privateStateId,
+        initialPrivateState: a.initialPrivateState, site: a.site, onProbed: () => a.timing?.timer.mark('stateProbe')
+    });
+    a.timing?.timer.mark('findContract');
+    return { contracts, providers, found };
+}
+
 export async function deployContract({
     sessionId, proxyId, contractName, registration,
     indexerHttpUrl, indexerWsUrl, proofServerUrl,
@@ -298,16 +323,15 @@ export async function deployContract({
     indexerHttpUrl: string;
     indexerWsUrl: string;
     proofServerUrl: string;
-    networkId: string;
+    networkId: NightgateNetwork;
+    /** Initial private state for the new contract. Must be plain JSON. */
     initialPrivateState: unknown;
     /** Optional fee sponsor. This wallet pays the dust fee and sends the tx. */
     sponsorSessionId?: string;
+    /** For attestation vault contracts: the recovery identity (64 hex) passed to the constructor. */
     recoveryId?: string;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
-}) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+} & SubmitArgs) {
+    const entry = requireFacade(sessionId);
     const sponsorEntry = resolveSponsorEntry(sponsorSessionId);
     await loadSdk();
 
@@ -354,20 +378,17 @@ export async function submitContractCall({
     contractAddress: string;
     circuit: string;
     args: unknown[];
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
     indexerHttpUrl: string;
     indexerWsUrl: string;
     proofServerUrl: string;
-    networkId: string;
+    networkId: NightgateNetwork;
     merkleProof?: MerkleProofBundle;
     /** Used on this wallet's first call to the contract. Defaults to `{}`. */
     initialPrivateState?: unknown;
     /** Optional fee sponsor. This wallet pays the dust fee and sends the tx. */
     sponsorSessionId?: string;
-}) {
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+} & SubmitArgs) {
+    const entry = requireFacade(sessionId);
     const sponsorEntry = resolveSponsorEntry(sponsorSessionId);
     const timer = new PhaseTimer();
     const callRegion = { start: 0 };
@@ -378,22 +399,13 @@ export async function submitContractCall({
         const compiledContract = await getOrCompileContract(contractName, registration, entry, merkleProof);
         timer.mark('compile');
         const intent: BoundSubmitIntent = { replyPort: __replyPort, contractAddress, circuits: [circuit] };
-        const built = await contractCallProviders({
-            contractName, registration, proxyId, indexerHttpUrl, indexerWsUrl, proofServerUrl, networkId, cacheFindQueries: true,
-            walletProvider: sponsorEntry ? buildSponsoredWalletProvider(entry, sponsorEntry, intent) : buildWorkerWalletProvider(entry, intent)
-        });
-        timer.mark('providers');
-        const providers = wrapProvidersForTiming(built.providers, timer, callRegion);
-
-        const { contracts } = await loadContractsSdk();
         log('info', `submitContractCall: ${contractName}.${circuit}@${contractAddress.slice(0, 12)}` +
             (sponsorEntry ? ` (fee sponsored by ${String(sponsorSessionId).slice(0, 16)})` : ''));
-
-        const found = await findContractForWallet(contracts, providers, built.privateStateProvider, {
-            contractAddress, compiledContract, privateStateId: registration.privateStateId, initialPrivateState,
-            site: 'submitContractCall', onProbed: () => timer.mark('stateProbe')
+        const { found } = await prepareContractCall({
+            contractName, registration, proxyId, indexerHttpUrl, indexerWsUrl, proofServerUrl, networkId,
+            walletProvider: sponsorEntry ? buildSponsoredWalletProvider(entry, sponsorEntry, intent) : buildWorkerWalletProvider(entry, intent),
+            contractAddress, compiledContract, initialPrivateState, site: 'submitContractCall', timing: { timer, callRegion }
         });
-        timer.mark('findContract');
         const fn = found?.callTx?.[circuit];
         if (typeof fn !== 'function') {
             throw new Error(`Circuit '${circuit}' not found on contract at ${contractAddress}`);
@@ -416,7 +428,7 @@ export async function submitContractCall({
 }
 
 /** Several calls on one contract in one tx. The tx can land with only some calls applied, so callers must check the contract state. */
-export async function submitContractCallBatch({
+async function submitContractCallBatch({
     sessionId, proxyId, contractName, registration,
     contractAddress, calls,
     indexerHttpUrl, indexerWsUrl, proofServerUrl,
@@ -433,7 +445,7 @@ export async function submitContractCallBatch({
     indexerHttpUrl: string;
     indexerWsUrl: string;
     proofServerUrl: string;
-    networkId: string;
+    networkId: NightgateNetwork;
     /** Shared by every call. */
     merkleProof?: MerkleProofBundle;
     initialPrivateState?: unknown;
@@ -442,14 +454,11 @@ export async function submitContractCallBatch({
     /** The calls after `orderedPrefix` do not depend on each other, so they may be reordered. */
     independentCalls?: boolean;
     orderedPrefix?: number;
-    /** Set by the dispatcher. Used to announce the tx before sending it. */
-    __replyPort?: MessagePort;
-}) {
+} & SubmitArgs) {
     if (!Array.isArray(calls) || calls.length === 0) {
         throw new Error('submitContractCallBatch: calls must be a non-empty array');
     }
-    const entry = facades.get(sessionId);
-    if (!entry) throw new Error(`No facade for sessionId=${sessionId.slice(0, 16)}`);
+    const entry = requireFacade(sessionId);
     const sponsorEntry = resolveSponsorEntry(sponsorSessionId);
     const timer = new PhaseTimer();
     const callRegion = { start: 0 };
@@ -476,22 +485,13 @@ export async function submitContractCallBatch({
         );
         timer.mark('compile');
         const intent: BoundSubmitIntent = { replyPort: __replyPort, contractAddress, circuits };
-        const built = await contractCallProviders({
-            contractName, registration, proxyId, indexerHttpUrl, indexerWsUrl, proofServerUrl, networkId, cacheFindQueries: true,
-            walletProvider: sponsorEntry ? buildSponsoredWalletProvider(entry, sponsorEntry, intent) : buildWorkerWalletProvider(entry, intent)
-        });
-        timer.mark('providers');
-        const providers = wrapProvidersForTiming(built.providers, timer, callRegion);
-
-        const { contracts } = await loadContractsSdk();
         log('info', `submitContractCallBatch: ${contractName}.[${circuits.join('+')}]@${contractAddress.slice(0, 12)}` +
             (sponsorEntry ? ` (fee sponsored by ${String(sponsorSessionId).slice(0, 16)})` : ''));
-
-        const found = await findContractForWallet(contracts, providers, built.privateStateProvider, {
-            contractAddress, compiledContract, privateStateId: registration.privateStateId, initialPrivateState,
-            site: 'submitContractCallBatch', onProbed: () => timer.mark('stateProbe')
+        const { contracts, providers, found } = await prepareContractCall({
+            contractName, registration, proxyId, indexerHttpUrl, indexerWsUrl, proofServerUrl, networkId,
+            walletProvider: sponsorEntry ? buildSponsoredWalletProvider(entry, sponsorEntry, intent) : buildWorkerWalletProvider(entry, intent),
+            contractAddress, compiledContract, initialPrivateState, site: 'submitContractCallBatch', timing: { timer, callRegion }
         });
-        timer.mark('findContract');
         callRegion.start = Date.now();
         const report = (event: BatchReport): void => {
             if (event.step === 'ordered') log('info', `submitContractCallBatch: segments${event.stageGrouped ? ' (stage-grouped)' : ''} ${event.before} -> ${event.after}`);

@@ -20,7 +20,7 @@ at the version the builder uses. Use a release that matches the vault you call.
 
 The builder reads files from `/zk-config` only when they were compiled for its
 compact-runtime. Release 0.28 and later read runtime 0.22, which comes from
-Compact toolchain 0.37 and NIGHTGATE 0.49. A different runtime is refused with
+Compact toolchain 0.37 and NIGHTGATE 0.49 or later. A different runtime is refused with
 `EraMismatchError`. Keep the client on the same release line as the server
 it fetches from.
 
@@ -58,7 +58,9 @@ helpers run offline and feed them.
 
 A refused server call throws `NightgateApiError` with `status` and `code`. A
 429 and a retryable 503 also carry `retryAfterSeconds`. `isRetryable(err)`
-says whether the same call may be repeated.
+says whether the same call may be repeated. For a `NightgateJobError` it reads
+the job's `errorCode`. A job in `reconciliation_required` is never retryable,
+because it may be on chain.
 
 A write that got no answer may have started its job on the server. The client
 sends it once more under the same key, and the server answers with the first
@@ -120,7 +122,8 @@ balancing.
 
 The builder returns `{ attestationSecret, attesterId, zkAssets, addresses,
 shieldedKeys, provingMode, walletSync, waitForSync, serializeWalletState,
-buildSponsorable, buildDeploySponsorable, revert, close }`.
+buildSponsorable, buildDeploySponsorable, buildMaintenanceSponsorable, revert,
+close }`.
 
 - `attestationSecret` and `attesterId` belong to the attestation vault. The secret goes into the `prepare*` helpers, the id is the attester of every attestation built here. A builder for another contract carries both and uses neither.
 - `walletSync` is the resolved mode: `'all'`, `'coins'`, `'shielded'` or `'none'`.

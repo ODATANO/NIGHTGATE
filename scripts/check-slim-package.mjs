@@ -1,8 +1,7 @@
 // Checks @odatano/nightgate-tx as a consumer meets it: exports resolve, API present, no server imports, small tarball.
 // Run: npm run check:slim (builds first)
-// SPDX-License-Identifier: Apache-2.0
 
-import { readFile, mkdir, writeFile, rm, access, readdir, stat } from 'node:fs/promises';
+import { readFile, mkdir, writeFile, rm, access, readdir } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -42,14 +41,11 @@ async function main() {
     const pkg = JSON.parse(await readFile(join(PKG_DIR, 'package.json'), 'utf8'));
     console.log(`check-slim-package: ${pkg.name}@${pkg.version}`);
 
-    // 1 + 2: resolve by NAME from a directory that reaches the package only
-    // through node_modules, i.e. exactly how a consumer resolves it.
+    // 1 + 2: a probe module imports every target of the exports map by its file path and prints the names it exports.
     const probeDir = join(PKG_DIR, '.probe');
     await rm(probeDir, { recursive: true, force: true });
-    await mkdir(join(probeDir, 'node_modules', '@odatano'), { recursive: true });
+    await mkdir(probeDir, { recursive: true });
     await writeFile(join(probeDir, 'package.json'), JSON.stringify({ name: 'probe', private: true, type: 'module' }));
-    // A relative junction/symlink is fragile across platforms; a re-export
-    // shim through the real path exercises the SAME exports map.
     const specs = Object.keys(pkg.exports).filter(s => s !== './package.json');
     const probe = join(probeDir, 'probe.mjs');
     await writeFile(probe, specs.map((s, i) => {
@@ -109,6 +105,7 @@ async function main() {
     if (dirty.length) dirty.forEach(bad); else ok(`${sources.length} source files, none referencing CAP or the main package`);
 
     // 4: `files` promises must exist (npm silently ships nothing otherwise).
+    const problemsBefore = problems.length;
     for (const entry of pkg.files) {
         if (entry.startsWith('!') || entry.includes('*')) continue;
         if (!(await exists(join(PKG_DIR, entry)))) bad(`files lists '${entry}' but it does not exist`);
@@ -119,7 +116,7 @@ async function main() {
             if (!(await exists(join(PKG_DIR, f)))) bad(`exports '${spec}' points at missing ${f}`);
         }
     }
-    ok('every declared file and export target exists');
+    if (problems.length === problemsBefore) ok('every declared file and export target exists');
 
     // 5: size. If a prover key ever lands in here, this is what catches it.
     const packed = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json'], { cwd: PKG_DIR, encoding: 'utf8', shell: process.platform === 'win32' }))[0];

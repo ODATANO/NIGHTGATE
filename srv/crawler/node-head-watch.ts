@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 /** Asks the crawler's node for its finalized head on a timer of its own, so a node that stalls and a crawler that stalls can be told apart. */
 import { MidnightNodeProvider } from '../providers/MidnightNodeProvider';
 import { withTimeout } from '../utils/timeout';
@@ -60,6 +59,7 @@ async function poll(watch: Watch, node: HeadSource): Promise<void> {
             return;
         }
         const header = await withTimeout(node.getHeader(hash), CALL_TIMEOUT_MS);
+        if (!header) return;
         const height = MidnightNodeProvider.parseBlockNumber(header.number);
         watch.reading = { ...watch.reading, askedAt, height, movedAt: Date.now() };
         watch.hash = hash;

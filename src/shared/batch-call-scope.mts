@@ -16,6 +16,21 @@ export interface BatchCall {
     before?: () => void;
 }
 
+/** The most circuit calls one transaction carries. */
+export const MAX_BATCH_CALLS = 8;
+
+/** A call as the prepare helpers return it. */
+export interface PreparedCall {
+    circuitId: string;
+    args?: unknown[] | null;
+    before?: () => void;
+}
+
+/** The calls of a batch in the form `runBatchInScope` takes. */
+export function batchCallsOf(calls: readonly PreparedCall[]): BatchCall[] {
+    return calls.map(c => ({ circuit: c.circuitId, args: c.args ?? [], ...(typeof c.before === 'function' ? { before: c.before } : {}) }));
+}
+
 /** What the SDK reports about a landed transaction. */
 export interface LandedTx { txId?: unknown; txHash?: unknown; status?: unknown; blockHeight?: unknown }
 
@@ -41,8 +56,10 @@ interface BatchProviders {
 
 /** The block height a finalized tx landed in, or null when the SDK reported none. */
 export function landedHeight(pub: LandedTx | undefined): number | null {
-    const h = Number(pub?.blockHeight);
-    return Number.isInteger(h) && h >= 0 ? h : null;
+    const reported = pub?.blockHeight;
+    if (typeof reported !== 'number' && typeof reported !== 'bigint') return null;
+    const h = Number(reported);
+    return Number.isSafeInteger(h) && h >= 0 ? h : null;
 }
 
 export interface BatchScopeResult {
@@ -84,7 +101,7 @@ export function lastCallSegmentId(txCtx: unknown, codec: UnprovenTxCodec): numbe
 /** Runs several circuit calls on one contract as one transaction, in call order unless `orderOpts.independentCalls` is set. */
 export async function runBatchInScope(
     contracts: ScopedContracts,
-    providers: unknown,
+    providers: BatchProviders,
     found: FoundBatchContract,
     calls: BatchCall[],
     contractAddress: string,
@@ -92,45 +109,44 @@ export async function runBatchInScope(
     scopeOpts: BatchScopeOptions = {}
 ): Promise<BatchScopeResult> {
     if (!Array.isArray(calls) || calls.length === 0) {
-        throw new Error('submitContractCallBatch: calls must be a non-empty array');
+        throw new Error('batch: calls must be a non-empty array');
     }
     const scoped = contracts?.withContractScopedTransaction?.bind(contracts);
     if (typeof scoped !== 'function') {
         throw new Error(
-            'submitContractCallBatch: withContractScopedTransaction not found in ' +
+            'batch: withContractScopedTransaction not found in ' +
             '@midnightntwrk/midnight-js-contracts; the installed SDK does not support batched call transactions'
         );
     }
-    for (const c of calls) {
-        if (typeof found?.callTx?.[c.circuit] !== 'function') {
-            throw new Error(`Circuit '${c.circuit}' not found on contract at ${contractAddress}`);
-        }
-    }
+    const steps = calls.map((call) => {
+        const callTx = found?.callTx?.[call.circuit];
+        if (typeof callTx !== 'function') throw new Error(`Circuit '${call.circuit}' not found on contract at ${contractAddress}`);
+        return { call, callTx };
+    });
 
     const circuits = calls.map(c => c.circuit);
     // Each call gets a random segment id from the SDK, and the ledger applies calls by
     // ascending id. The wrapper renumbers them into call order before proving.
-    const providersAny = providers as BatchProviders | undefined;
     const { onPrivateState, ...sdkScopeOpts } = scopeOpts;
     // Filled while the calls are built. The wrapper reads it at proving time.
     const segmentIds: number[] = [];
-    const networkId = providersAny?.config?.networkId;
-    const reader = providersAny?.publicDataProvider;
+    const networkId = providers.config?.networkId;
+    const reader = providers.publicDataProvider;
     const preflight = networkId && reader && typeof reader.queryZSwapAndContractState === 'function'
         ? (tx: Parameters<typeof checkBatchGas>[0]) => checkBatchGas(tx, reader, networkId, contractAddress, circuits, orderOpts.report)
         : undefined;
-    const proofProvider = providersAny?.proofProvider;
+    const proofProvider = providers.proofProvider;
     const scopedProviders = proofProvider && typeof proofProvider.proveTx === 'function'
-        ? { ...providersAny, proofProvider: withOrderedBatchSegments(proofProvider, circuits, { ...orderOpts, segmentIds }, preflight) }
+        ? { ...providers, proofProvider: withOrderedBatchSegments(proofProvider, circuits, { ...orderOpts, segmentIds }, preflight) }
         : providers;
     const codec = await unprovenTxCodec();
 
     const finalized = await scoped(
         scopedProviders,
         async (txCtx: unknown) => {
-            for (const c of calls) {
-                c.before?.();
-                await found.callTx![c.circuit]!(txCtx, ...(c.args ?? []));
+            for (const { call, callTx } of steps) {
+                call.before?.();
+                await callTx(txCtx, ...(call.args ?? []));
                 segmentIds.push(lastCallSegmentId(txCtx, codec));
             }
             onPrivateState?.(lastCallPrivateState(txCtx));

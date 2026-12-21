@@ -1,5 +1,4 @@
 // Binds each encrypted value to its column and row id. A value copied into another row or column will not decrypt.
-// SPDX-License-Identifier: Apache-2.0
 
 import type { EnvelopeBinding } from './crypto';
 

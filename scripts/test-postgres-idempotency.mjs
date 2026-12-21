@@ -9,7 +9,7 @@ let Client;
 try {
     ({ Client } = require('pg'));
 } catch {
-    console.log('SKIP: the `pg` driver is not installed (npm i -D @cap-js/postgres).');
+    console.log('SKIP: the `pg` driver is not installed (npm ci).');
     process.exit(0);
 }
 

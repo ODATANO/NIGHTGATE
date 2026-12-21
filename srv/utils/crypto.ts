@@ -20,14 +20,14 @@ export const BOUND_ENVELOPE_VERSION = 'v3';
 /** The key id that `ENCRYPTION_KEY` gets in the ring. */
 export const LEGACY_KEY_ID = '1';
 /** Secrets shorter than this are refused in production and warned about elsewhere. */
-export const MIN_SECRET_LENGTH = 32;
+const MIN_SECRET_LENGTH = 32;
 
 /** What a value belongs to. A value copied to another column or row will not decrypt. */
 export interface EnvelopeBinding {
     purpose: string;
     subject: string;
 }
-export const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,16}$/;
+const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,16}$/;
 const KEK_INFO = 'nightgate/kek/v2';
 
 export class UnknownEncryptionKeyError extends NightgateError {
@@ -126,7 +126,6 @@ export function parseKeyRingSpec(env: NodeJS.ProcessEnv = process.env): KeyRingS
     return { activeId: active || keys[0].id, keys };
 }
 
-
 let pinnedRing: KeyRing | undefined;
 let cachedRing: { snapshot: string; ring: KeyRing } | undefined;
 let devFallback: KeyRing | undefined;
@@ -151,7 +150,7 @@ export function getEncryptionKey(): KeyRing {
             if (production) {
                 throw new Error(`encryption key '${k.id}' is shorter than ${MIN_SECRET_LENGTH} characters; production requires a high-entropy secret of at least ${MIN_SECRET_LENGTH} characters (hex or base64) in ENCRYPTION_KEY / ENCRYPTION_KEYS`);
             }
-            log.warn(`encryption key '${k.id}' is shorter than ${MIN_SECRET_LENGTH} characters; use a high-entropy ${MIN_SECRET_LENGTH}+ byte secret (hex or base64), production refuses to start with it`);
+            log.warn(`encryption key '${k.id}' is shorter than ${MIN_SECRET_LENGTH} characters; use a high-entropy secret of at least ${MIN_SECRET_LENGTH} characters (hex or base64), production refuses to start with it`);
         }
         // Never trimmed: data written under the key as given would become unreadable.
         const single = process.env.ENCRYPTION_KEY ?? '';
@@ -256,12 +255,6 @@ export function decrypt(combined: string, key: EncryptionKey, binding: EnvelopeB
     } finally {
         dek.fill(0);
     }
-}
-
-/** Derives a secret from a ring key and the given material. The material alone is not enough to get it. */
-export function deriveBoundSecret(ring: KeyRing, keyId: string, material: string, info: string): Buffer {
-    const ikm = Buffer.concat([ring.kek(keyId), Buffer.from(material, 'utf8')]);
-    return Buffer.from(crypto.hkdfSync('sha256', ikm, keyId, info, 32));
 }
 
 export function hashViewingKey(viewingKey: string): string {

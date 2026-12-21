@@ -2,40 +2,9 @@
 // Run: npm run sync:start
 // Env: LACE_VIEWING_KEY, LACE_MNEMONIC, NIGHTGATE_URL (default http://localhost:4004).
 
-import { Agent, setGlobalDispatcher } from 'undici';
+import { URL_BASE, ENDPOINT, fail, step, pretty, post, walletCredentials } from './lib/e2e-client.mjs';
 
-// connectWalletForSigning pre-warms the facade fire-and-forget, so the HTTP
-// response is fast. We still bump the default headers timeout for safety.
-setGlobalDispatcher(new Agent({
-    headersTimeout: 0,
-    bodyTimeout: 0,
-    connectTimeout: 30_000
-}));
-
-const URL_BASE = process.env.NIGHTGATE_URL || 'http://localhost:4004';
-const ENDPOINT = `${URL_BASE}/odata/v4/midnight`;
-const VK       = process.env.LACE_VIEWING_KEY;
-const MNEMONIC = (process.env.LACE_MNEMONIC || '').trim();
-
-function fail(msg) { console.error(`FAIL ${msg}`); process.exit(1); }
-function step(name) { console.log(`\n--- ${name} ---`); }
-function pretty(o) { return JSON.stringify(o, null, 2); }
-
-if (!VK)       fail('LACE_VIEWING_KEY env var is required (set in .env)');
-if (!MNEMONIC) fail('LACE_MNEMONIC env var is required (set in .env)');
-if (!/^[0-9a-fA-F]{64}$/.test(VK)) fail('LACE_VIEWING_KEY must be 64 hex chars');
-
-async function post(path, body) {
-    const r = await fetch(`${ENDPOINT}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-    });
-    const text = await r.text();
-    let parsed;
-    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
-    return { status: r.status, body: parsed };
-}
+const { viewingKey: VK, mnemonic: MNEMONIC } = walletCredentials();
 
 (async () => {
     step(`1. connectWallet → ${URL_BASE}`);
@@ -50,10 +19,9 @@ async function post(path, body) {
     if (r.status !== 200 && r.status !== 201) fail(`HTTP ${r.status}: ${pretty(r.body)}`);
     console.log(`OK   ${pretty(r.body)}`);
 
-    console.log('\nSync kicked off. Watch the server log for:');
+    console.log('\nSync kicked off. The server log shows:');
     console.log('  [worker] facade started for ...');
-    console.log('  [facade-persist] saved <sid> sh=N un=N du=N   (every ~30 s)');
-    console.log('\nProgress check (separate terminal):');
-    console.log('  sqlite3 db/midnight.db "SELECT length(shieldedStateBlob) AS sh, length(dustStateBlob) AS du, updatedAt FROM midnight_WalletSyncStates"');
+    console.log('\nProgress check:');
+    console.log(`  GET ${ENDPOINT}/getWalletSyncProgress(sessionId=${sessionId})`);
     console.log(`\nSession to reuse: ${sessionId}`);
 })();

@@ -1,6 +1,5 @@
 // Two extra login routes for `@odatano/cap-auth`. One accepts agent tokens, the other opens the optional public verify service.
 // Both pass the request on as a placeholder user that owns nothing. The agent grant check verifies the token later.
-// SPDX-License-Identifier: Apache-2.0
 
 import cds from '@sap/cds';
 import { registerTransportLane, inLaneOf, markerUser, requestPath, setHeader, type TransportLane } from '@odatano/cap-auth';
@@ -8,9 +7,9 @@ import { AGENT_TOKEN_HEADER, AGENT_TOKEN_TRANSPORT_USER, PUBLIC_VERIFY_TRANSPORT
 import { configFlag } from './config';
 import { errorMessage } from './errors';
 
-export const AGENT_LANE_PREFIX = '/odata/v4/midnight';
+const AGENT_LANE_PREFIX = '/odata/v4/midnight';
 
-export const agentTokenLane: TransportLane = {
+const agentTokenLane: TransportLane = {
     name: 'agent-token',
     match: (req) => {
         const token = req.headers?.[AGENT_TOKEN_HEADER];
@@ -20,7 +19,7 @@ export const agentTokenLane: TransportLane = {
 };
 
 /** Allows requests from any web origin, only for the public verify service. That service rate-limits by client address. */
-export const publicVerifyLane: TransportLane = {
+const publicVerifyLane: TransportLane = {
     name: 'public-verify',
     match: (req) => configFlag('NIGHTGATE_PUBLIC_VERIFY') && inLaneOf(requestPath(req), PUBLIC_VERIFY_LANE_PREFIX),
     authenticate: (req, res) => {

@@ -1,14 +1,6 @@
-/**
- * Tests for the browser providers (src/browser/providers.mjs): the proving modality and the zk config wiring.
- *
- * The property that matters most here is a SECURITY one, not a plumbing one: asking for
- * wallet-delegated proving and silently getting a remote proof server would move the transaction
- * preimage off the user's machine without the caller ever knowing. So `proving:'wallet'` must
- * throw rather than degrade, and the assembled modality is reported back for logging.
- *
- * The midnight-js imports are stubbed at the seam (same policy as wasm-proof-provider.test.ts); the real
- * prove loop is exercised by the live wallet-proving lane.
- */
+/** The browser providers of src/browser/providers.mjs: the proving modality and the zk config.
+ *  `proving: 'wallet'` throws instead of falling back to a proof server, which would send the transaction preimage away from the user.
+ *  The midnight-js imports are stubbed at the seam. */
 import { createHash } from 'node:crypto';
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 
@@ -134,7 +126,7 @@ describe('createNightgateConnectorProviders: zk config', () => {
         }) as unknown as typeof fetch;
     }
     const connector = {
-        getConfiguration: async () => ({ indexerUri: 'https://indexer.example/graphql', indexerWsUri: 'wss://indexer.example/graphql/ws', substrateNodeUri: 'wss://node.example', networkId: 'preprod', proofServerUrl: 'http://localhost:6300' }),
+        getConfiguration: async () => ({ indexerUri: 'https://indexer.example/graphql', indexerWsUri: 'wss://indexer.example/graphql/ws', substrateNodeUri: 'wss://node.example', networkId: 'preprod', proverServerUri: 'http://localhost:6300' }),
         getShieldedAddresses: async () => ({ shieldedCoinPublicKey: 'cpk', shieldedEncryptionPublicKey: 'epk', shieldedAddress: 'addr' })
     };
     const assemble = (files: Record<string, Uint8Array | string>, extra: Record<string, unknown> = {}) => createNightgateConnectorProviders({

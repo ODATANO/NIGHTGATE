@@ -5,7 +5,7 @@ import type { NightgateConfig } from './nightgate-config';
 import { configString, configInt, configFlag } from './config';
 import { isProduction } from './production';
 
-export const NIGHTGATE_RUNTIME_MODE = 'single-instance' as const;
+const NIGHTGATE_RUNTIME_MODE = 'single-instance' as const;
 
 const instanceId = (
     configString('NIGHTGATE_INSTANCE_ID')
@@ -13,6 +13,11 @@ const instanceId = (
     || process.env.HOSTNAME
     || crypto.randomUUID()
 ).trim();
+
+/** This process's id, the same for the instance lease and the job leases. */
+export function runtimeInstanceId(): string {
+    return instanceId;
+}
 
 export interface RuntimeTopology {
     instanceId: string;
@@ -27,7 +32,7 @@ export interface RuntimeTopology {
 
 export class UnsupportedRuntimeTopologyError extends NightgateError {
     constructor(public readonly topology: RuntimeTopology) {
-        super('RUNTIME_TOPOLOGY_UNSUPPORTED', `Unsupported Nightgate runtime topology: ${topology.errors.join(' ')}`);
+        super('RUNTIME_TOPOLOGY_UNSUPPORTED', `Unsupported NIGHTGATE runtime topology: ${topology.errors.join(' ')}`);
     }
 }
 
@@ -39,8 +44,9 @@ function positiveInteger(value: unknown): number | undefined {
 }
 
 function configuredReplicaCount(config: NightgateConfig): number {
+    // The operator's variable wins over what the platform reports, and that over the CDS key.
     // WEB_CONCURRENCY is ignored on purpose. It counts worker processes inside one instance, not instances.
-    return configInt('NIGHTGATE_REPLICA_COUNT')
+    return configInt('NIGHTGATE_REPLICA_COUNT', null)
         ?? positiveInteger(process.env.CF_INSTANCE_COUNT)
         ?? positiveInteger(process.env.KUBERNETES_REPLICA_COUNT)
         ?? positiveInteger(config.replicaCount)
@@ -62,7 +68,6 @@ function multitenancyEnabled(): boolean {
     if (configured && typeof configured === 'object' && (configured as { enabled?: unknown }).enabled !== false) return true;
     return process.env.CDS_MULTITENANCY === 'true';
 }
-
 
 function databaseKind(): string {
     const db: { kind?: unknown; impl?: unknown } = cds.env.requires?.db ?? {};
@@ -115,10 +120,10 @@ export function getRuntimeTopology(config: NightgateConfig = {}): RuntimeTopolog
     }
     const cfIndex = cfInstanceIndex();
     if (cfIndex != null && cfIndex > 0) {
-        errors.push(`CF_INSTANCE_INDEX is ${cfIndex}; Cloud Foundry scaled Nightgate to multiple instances. Only instance 0 may run the crawler, wallet cache and job scheduler - scale to a single instance.`);
+        errors.push(`CF_INSTANCE_INDEX is ${cfIndex}; Cloud Foundry scaled NIGHTGATE to multiple instances. Only instance 0 may run the crawler, wallet cache and job scheduler - scale to a single instance.`);
     }
     if (multitenancy) {
-        errors.push('CAP multitenancy is enabled, but Nightgate background work does not yet persist and restore tenant context.');
+        errors.push('CAP multitenancy is enabled, but NIGHTGATE background work does not yet persist and restore tenant context.');
     }
 
     // With an open auth kind every request is a privileged user and could even export signing keys.

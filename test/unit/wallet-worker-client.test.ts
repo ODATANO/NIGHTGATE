@@ -1,76 +1,16 @@
-/**
- * Tests for srv/midnight/wallet-worker-client.ts.
- *
- * Mocks node:worker_threads with a fake Worker that immediately emits 'ready'
- * and routes postMessage'd RPC requests back through a synthetic reply on the
- * supplied MessageChannel. Lets us exercise lifecycle (start/stop), the RPC
- * helper success + error paths, push-event dispatch (state-save, log,
- * private-state-rpc), and the typed wrappers.
- */
+/** srv/midnight/wallet-worker-client.ts with a fake Worker that answers each RPC over the given MessageChannel: start and stop,
+ *  RPC success and errors, pushed events, and the typed wrappers. */
 
 import type { Mock, MockInstance } from 'vitest';
 import cds from '@sap/cds';
 import { WorkerSubmitError } from '../../srv/midnight/wallet-worker-protocol';
 import type { SubmitIntent } from '../../srv/midnight/worker/submit';
-import { isNightgateError, findNightgateError } from '../../srv/utils/errors';
-import { EventEmitter } from 'node:events';
-
-type SentMessage = {
-    msg: any;
-    transfer?: ReadonlyArray<unknown>;
-};
-
-/** Responder a NEW fake worker starts with (a respawn happens inside the client, before a test can reach it). */
-let defaultResponder: (msg: any) => any | undefined = () => undefined;
-
-class FakeWorker extends EventEmitter {
-    sent: SentMessage[] = [];
-    terminated = false;
-    /** Programmable: how to respond when the main thread posts an rpc message. */
-    rpcResponder: (msg: any) => any | undefined = defaultResponder;
-
-    constructor(_entry: string, _opts?: unknown) {
-        super();
-        // Emit `ready` on next tick so startWalletWorker can await it.
-        setImmediate(() => this.emit('message', { kind: 'ready' }));
-    }
-
-    postMessage(msg: any, transfer?: ReadonlyArray<unknown>): void {
-        this.sent.push({ msg, transfer });
-        if (msg?.kind === 'rpc' && msg.port) {
-            const reply = this.rpcResponder(msg);
-            if (reply !== undefined) {
-                // Reply on the next tick to model async worker handling.
-                setImmediate(() => msg.port.postMessage(reply));
-            }
-        }
-    }
-
-    async terminate(): Promise<void> {
-        this.terminated = true;
-        this.emit('exit', 0);
-    }
-
-    off(event: string, listener: (...args: any[]) => void): this {
-        return this.removeListener(event, listener);
-    }
-}
-
-let latestWorker: FakeWorker | undefined;
+import { isNightgateError, findNightgateError, NightgateError } from '../../srv/utils/errors';
+import { fakeWorkers, type FakeWorker, type Responder } from '../fixtures/fake-worker';
 
 vi.mock('node:worker_threads', async () => {
-    const actual = await vi.importActual('node:worker_threads');
-    return {
-        ...actual,
-        // Must be constructable (`new Worker(...)` in the client); a
-        // constructor returning an object substitutes it for `this`.
-        Worker: class {
-            constructor(entry: string, opts?: unknown) {
-                latestWorker = new FakeWorker(entry, opts);
-                return latestWorker as any;
-            }
-        }
-    };
+    const { workerThreadsWithFakeWorker } = await vi.importActual<typeof import('../fixtures/fake-worker')>('../fixtures/fake-worker');
+    return workerThreadsWithFakeWorker(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
 
 import {
@@ -91,13 +31,21 @@ import {
     walletWaitForSyncedState,
     walletGetSyncProgress,
     getWalletWorkerStatus,
-    __resetWalletWorkerForTests
+    __resetWalletWorkerForTests,
+    type WalletSubmitContractCallArgs
 } from '../../srv/midnight/wallet-worker-client';
 
-async function startWithResponder(responder: (msg: any) => any | undefined): Promise<FakeWorker> {
+/** A circuit call on a registered contract; the fake worker never reads the fields. */
+const CALL_ARGS: WalletSubmitContractCallArgs = {
+    sessionId: 's1', proxyId: 'p', contractName: 'counter', contractAddress: 'c', circuit: 'increment', args: [],
+    registration: { artifactPath: '/a', artifactDigest: 'ab'.repeat(32), privateStateId: 'p', zkConfigPath: '/zk' },
+    indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '', networkId: 'preprod'
+};
+
+async function startWithResponder(responder: Responder): Promise<FakeWorker> {
     await startWalletWorker();
-    const w = latestWorker!;
-    w.rpcResponder = responder;
+    const w = fakeWorkers.latest()!;
+    w.respond = responder;
     return w;
 }
 
@@ -109,8 +57,7 @@ describe('wallet-worker-client', () => {
         logSpy = vi.spyOn(cds.log('nightgate:worker-client'), 'info').mockImplementation(() => {});
         warnSpy = vi.spyOn(cds.log('nightgate:worker-client'), 'warn').mockImplementation(() => {});
         __resetWalletWorkerForTests();
-        latestWorker = undefined;
-        defaultResponder = () => undefined;
+        fakeWorkers.reset();
     });
 
     afterEach(async () => {
@@ -130,9 +77,9 @@ describe('wallet-worker-client', () => {
 
         it('startWalletWorker is idempotent: second call reuses the existing worker', async () => {
             await startWalletWorker();
-            const first = latestWorker;
+            const first = fakeWorkers.latest();
             await startWalletWorker();
-            expect(latestWorker).toBe(first);
+            expect(fakeWorkers.latest()).toBe(first);
         });
 
         it('stopWalletWorker is safe to call when no worker is running', async () => {
@@ -141,7 +88,7 @@ describe('wallet-worker-client', () => {
 
         it('stopWalletWorker terminates the worker after the graceful window', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             await stopWalletWorker(10);
             expect(w.terminated).toBe(true);
         });
@@ -170,14 +117,14 @@ describe('wallet-worker-client', () => {
 
     describe('rotation', () => {
         it('a WORKER_ROTATING refusal marks the worker draining; the call is retried on the respawn', async () => {
-            defaultResponder = () => ({ ok: true, result: { evicted: true } });
+            fakeWorkers.respond = () => ({ ok: true, result: { evicted: true } });
             const w1 = await startWithResponder(() => {
                 // the worker refuses on the call port; its `rotating` announcement and exit follow
                 setImmediate(() => { w1.emit('message', { kind: 'rotating', generations: 32, inflight: 0 }); w1.emit('exit', 0); });
                 return { ok: false, error: { name: 'WORKER_ROTATING', message: 'rotating' } };
             });
             await expect(walletEvict('s1')).resolves.toEqual({ evicted: true });
-            expect(latestWorker).not.toBe(w1);
+            expect(fakeWorkers.latest()).not.toBe(w1);
             expect(getWalletWorkerStatus().rotationCount).toBe(1);
         });
 
@@ -193,7 +140,7 @@ describe('wallet-worker-client', () => {
         });
 
         it('rotation-done: the client terminates the worker; a read cut in flight is repeated once, a submit is not', async () => {
-            defaultResponder = (msg) => ({ ok: true, result: msg.method === 'getBalance' ? { balance: 'fresh' } : { txId: 'never' } });
+            fakeWorkers.respond = (msg) => ({ ok: true, result: msg.method === 'getBalance' ? { balance: 'fresh' } : { txId: 'never' } });
             const w1 = await startWithResponder(() => undefined); // never answers: both calls stay in flight
             const read = walletGetBalance({ sessionId: 's1' });
             // settle the rejection as it happens: an unobserved rejection between the
@@ -209,17 +156,37 @@ describe('wallet-worker-client', () => {
         });
 
         it('a drain that exceeds NIGHTGATE_WORKER_DRAIN_MAX_MS terminates the draining worker', async () => {
-            process.env.NIGHTGATE_WORKER_DRAIN_MAX_MS = '20';
+            vi.stubEnv('NIGHTGATE_WORKER_DRAIN_MAX_MS', '20');
+            fakeWorkers.respond = () => ({ ok: true, result: { evicted: false } });
+            const w1 = await startWithResponder(() => undefined);
+            w1.emit('message', { kind: 'rotating', generations: 32, inflight: 1 }); // announces, never exits
+            await expect(walletEvict('s1')).resolves.toEqual({ evicted: false });
+            expect(w1.terminated).toBe(true);
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/drain exceeded 20ms/));
+        });
+
+        it('a drain past the limit ends the worker also when no call waits for it', async () => {
+            vi.stubEnv('NIGHTGATE_WORKER_DRAIN_MAX_MS', '20');
+            const w1 = await startWithResponder(() => undefined);
+            w1.emit('message', { kind: 'rotating', generations: 32, inflight: 1 }); // announces, never exits
+            await vi.waitUntil(() => w1.terminated);
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/drain exceeded 20ms/));
+            expect(getWalletWorkerStatus().rotationCount).toBe(1);
+        });
+
+        it('a worker that exits within the drain limit is left alone', async () => {
+            vi.stubEnv('NIGHTGATE_WORKER_DRAIN_MAX_MS', '20');
+            const w1 = await startWithResponder(() => undefined);
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
             try {
-                defaultResponder = () => ({ ok: true, result: { evicted: false } });
-                const w1 = await startWithResponder(() => undefined);
-                w1.emit('message', { kind: 'rotating', generations: 32, inflight: 1 }); // announces, never exits
-                await expect(walletEvict('s1')).resolves.toEqual({ evicted: false });
-                expect(w1.terminated).toBe(true);
-                expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/drain exceeded 20ms/));
+                w1.emit('message', { kind: 'rotating', generations: 32, inflight: 1 });
+                w1.emit('exit', 0);
+                await vi.advanceTimersByTimeAsync(1_000);
             } finally {
-                delete process.env.NIGHTGATE_WORKER_DRAIN_MAX_MS;
+                vi.useRealTimers();
             }
+            expect(w1.terminated).toBe(false);
+            expect(warnSpy).not.toHaveBeenCalledWith(expect.stringMatching(/drain exceeded/));
         });
 
         it('a late exit event of a stopped worker does not orphan its replacement', async () => {
@@ -227,12 +194,12 @@ describe('wallet-worker-client', () => {
             w1.terminate = async () => { w1.terminated = true; }; // exit event arrives LATER
             await stopWalletWorker(10);
             await startWalletWorker();
-            const w2 = latestWorker!;
+            const w2 = fakeWorkers.latest()!;
             expect(w2).not.toBe(w1);
-            w2.rpcResponder = () => ({ ok: true, result: { evicted: true } });
+            w2.respond = () => ({ ok: true, result: { evicted: true } });
             w1.emit('exit', 0); // the stopped worker's exit lands after the replacement started
             await expect(walletEvict('s1')).resolves.toEqual({ evicted: true });
-            expect(latestWorker).toBe(w2); // no third worker was spawned
+            expect(fakeWorkers.latest()).toBe(w2); // no third worker was spawned
             expect(getWalletWorkerStatus().exitCount ?? 0).toBe(0); // a stop is not a crash
         });
     });
@@ -248,25 +215,19 @@ describe('wallet-worker-client', () => {
             await expect(walletEvict('s1')).rejects.toMatchObject({ name: 'TxFailedError', message: 'reverted' });
         });
 
-        it('rejects with a plain Error when the failure payload is a bare string', async () => {
-            await startWithResponder(() => ({ ok: false, error: 'badness' }));
-            await expect(walletEvict('s1')).rejects.toThrow('badness');
-        });
-
         it('falls back to "worker rpc failed" for an unrecognised payload shape', async () => {
             await startWithResponder(() => ({ ok: false }));
             await expect(walletEvict('s1')).rejects.toThrow('worker rpc failed');
         });
 
         it('rebuilds a WorkerSubmitError from a classified failure payload (code and friends as data)', async () => {
-            const calls = [{ name: 'attest', segId: 1158, stages: 'f' }];
             await startWithResponder(() => ({ ok: false, error: {
                 name: 'Error', message: 'Transaction submission error <- 1010: Custom error: 196',
-                code: 'dust-race', ledgerCode: '1010/196', retryable: true, causes: ['1010: Custom error: 196'], calls
+                code: 'dust-race', ledgerCode: '1010/196', causes: ['1010: Custom error: 196']
             } }));
             const err: any = await walletEvict('s1').then(() => null, e => e);
             expect(err).toBeInstanceOf(WorkerSubmitError);
-            expect(err).toMatchObject({ name: 'Error', code: 'dust-race', ledgerCode: '1010/196', retryable: true, causes: ['1010: Custom error: 196'], calls });
+            expect(err).toMatchObject({ name: 'Error', code: 'dust-race', ledgerCode: '1010/196', causes: ['1010: Custom error: 196'] });
             expect(err.message).toMatch(/Custom error: 196/);
         });
 
@@ -286,9 +247,9 @@ describe('wallet-worker-client', () => {
                 workerPort.on('message', (m: any) => { if (m?.kind === 'cancel') cancels.push(m); });
                 return undefined; // never answers
             });
-            await expect(walletGetBalance({ sessionId: 's1', networkId: 'preprod', rpcTimeoutMs: 30 } as any))
+            await expect(walletGetBalance({ sessionId: 's1', rpcTimeoutMs: 30 }))
                 .rejects.toThrow(/timed out after 30ms/);
-            await new Promise(r => setTimeout(r, 20));
+            await vi.waitUntil(() => cancels.length > 0);
             expect(cancels).toEqual([{ kind: 'cancel' }]);
             workerPort?.close();
         });
@@ -307,7 +268,7 @@ describe('wallet-worker-client', () => {
 
         it('a classified failure keeps its coded error as cause', async () => {
             await startWithResponder(() => ({ ok: false, error: {
-                name: 'NightgateError', message: 'm', code: 'transport', ledgerCode: 'wallet-not-synced', retryable: true,
+                name: 'NightgateError', message: 'm', code: 'transport', ledgerCode: 'wallet-not-synced',
                 nightgate: { name: 'NightgateError', code: 'WALLET_NOT_SYNCED', status: 503, retryable: true, message: 'm' }
             } }));
             const err: any = await walletEvict('s1').then(() => null, e => e);
@@ -374,11 +335,7 @@ describe('wallet-worker-client', () => {
                 return undefined;
             });
             const persisted: any[] = [];
-            const result = await walletSubmitContractCall({
-                sessionId: 's1', proxyId: 'p', contractName: 'counter', contractAddress: 'c', circuit: 'increment', args: [],
-                registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
-                indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '', networkId: 'preprod'
-            } as any, async (intent) => { persisted.push(intent); });
+            const result = await walletSubmitContractCall(CALL_ARGS, async (intent) => { persisted.push(intent); });
             expect(result).toEqual({ txHash: 'h1', onChainStatus: 'ok' });
             // the ttl rides along: the confirmer's deadline for a broadcast that never lands
             expect(persisted).toEqual([expect.objectContaining({ txId: 'id-h1', txHash: 'h1', contractAddress: 'c', circuits: ['increment'], ttl: '2026-09-10T06:31:34.000Z' })]);
@@ -398,11 +355,7 @@ describe('wallet-worker-client', () => {
                 return undefined;
             });
             const persisted: SubmitIntent[] = [];
-            await walletSubmitContractCall({
-                sessionId: 's1', proxyId: 'p', contractName: 'counter', contractAddress: 'c', circuit: 'increment', args: [],
-                registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
-                indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '', networkId: 'preprod'
-            } as any, async (intent) => { persisted.push(intent); });
+            await walletSubmitContractCall(CALL_ARGS, async (intent) => { persisted.push(intent); });
             expect(persisted).toEqual([announced]);
         });
 
@@ -410,28 +363,27 @@ describe('wallet-worker-client', () => {
             const acks: any[] = [];
             await startWithResponder((msg) => {
                 msg.port.on('message', (m: any) => { if (m?.kind === 'submit-intent-ack') acks.push(m); });
+                msg.port.on('close', () => acks.push('closed'));
                 msg.port.postMessage({ kind: 'submit-intent', txId: 'id-h-late', txHash: 'h-late', contractAddress: 'c', circuits: ['attest'] });
-                // the worker gave up waiting for the ack: it answers without broadcasting
-                setImmediate(() => msg.port.postMessage({ ok: false, error: {
+                // The worker gave up waiting for the ack and answers without broadcasting.
+                msg.port.postMessage({ ok: false, error: {
                     name: 'Error', message: 'submit-intent was not acknowledged by the main thread within 120000ms; not broadcasting',
-                    code: 'pre-mempool-reject', ledgerCode: 'intent-timeout', retryable: false
-                } }));
+                    code: 'pre-mempool-reject', ledgerCode: 'intent-timeout'
+                } });
                 return undefined;
             });
             const events: string[] = [];
-            const err: any = await walletSubmitContractCall({
-                sessionId: 's1', proxyId: 'p', contractName: 'counter', contractAddress: 'c', circuit: 'increment', args: [],
-                registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
-                indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '', networkId: 'preprod'
-            } as any, async () => {
-                await new Promise((r) => setTimeout(r, 50));
+            // A port hands over all queued messages before an immediate runs, so the answer is in when the hook ends.
+            const err: any = await walletSubmitContractCall(CALL_ARGS, async () => {
+                await new Promise((r) => setImmediate(r));
                 events.push('committed');
             }).then(() => null, (e) => { events.push('rejected'); return e; });
             expect(events).toEqual(['committed', 'rejected']);
             expect(err).toBeInstanceOf(WorkerSubmitError);
             expect(err).toMatchObject({ code: 'pre-mempool-reject', ledgerCode: 'intent-timeout' });
-            await new Promise((r) => setTimeout(r, 20));
-            expect(acks).toEqual([]);
+            // A port delivers its messages before its close, so an ack would come before 'closed'.
+            await vi.waitUntil(() => acks.length > 0);
+            expect(acks).toEqual(['closed']);
             expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/h-late.*not acknowledged/));
         });
 
@@ -441,42 +393,29 @@ describe('wallet-worker-client', () => {
                 return undefined;
             });
             const events: string[] = [];
-            await walletSubmitContractCall({
-                sessionId: 's1', proxyId: 'p', contractName: 'counter', contractAddress: 'c', circuit: 'increment', args: [],
-                registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
-                indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '', networkId: 'preprod'
-            } as any, async () => {
+            // Immediates run in order, so the exit lands while the hook still waits.
+            await walletSubmitContractCall(CALL_ARGS, async () => {
                 setImmediate(() => w.emit('exit', 1));
-                await new Promise((r) => setTimeout(r, 50));
+                await new Promise((r) => setImmediate(r));
                 events.push('committed');
             }).then(() => null, () => { events.push('rejected'); });
             expect(events).toEqual(['committed', 'rejected']);
         });
 
         it('a hook that never settles holds the answer at most NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS', async () => {
-            const prev = process.env.NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS;
-            process.env.NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS = '1000';
-            try {
-                await startWithResponder((msg) => {
-                    msg.port.postMessage({ kind: 'submit-intent', txId: 'id-h-stuck', txHash: 'h-stuck', contractAddress: 'c', circuits: ['attest'] });
-                    setImmediate(() => msg.port.postMessage({ ok: false, error: { name: 'Error', message: 'not broadcasting' } }));
-                    return undefined;
-                });
-                const started = Date.now();
-                const err: any = await walletSubmitContractCall({
-                    sessionId: 's1', proxyId: 'p', contractName: 'counter', contractAddress: 'c', circuit: 'increment', args: [],
-                    registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
-                    indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '', networkId: 'preprod'
-                } as any, () => new Promise<void>(() => undefined)).then(() => null, (e) => e);
-                const elapsed = Date.now() - started;
-                expect(err?.message).toBe('not broadcasting');
-                expect(elapsed).toBeGreaterThanOrEqual(900);
-                expect(elapsed).toBeLessThan(3000);
-                expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/1 submit-intent hook\(s\) still pending after 1000ms/));
-            } finally {
-                if (prev === undefined) delete process.env.NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS;
-                else process.env.NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS = prev;
-            }
+            vi.stubEnv('NIGHTGATE_SUBMIT_INTENT_ACK_TIMEOUT_MS', '1000');
+            await startWithResponder((msg) => {
+                msg.port.postMessage({ kind: 'submit-intent', txId: 'id-h-stuck', txHash: 'h-stuck', contractAddress: 'c', circuits: ['attest'] });
+                setImmediate(() => msg.port.postMessage({ ok: false, error: { name: 'Error', message: 'not broadcasting' } }));
+                return undefined;
+            });
+            const started = Date.now();
+            const err: any = await walletSubmitContractCall(CALL_ARGS, () => new Promise<void>(() => undefined)).then(() => null, (e) => e);
+            const elapsed = Date.now() - started;
+            expect(err?.message).toBe('not broadcasting');
+            expect(elapsed).toBeGreaterThanOrEqual(900);
+            expect(elapsed).toBeLessThan(3000);
+            expect(warnSpy).toHaveBeenCalledWith(expect.stringMatching(/1 submit-intent hook\(s\) still pending after 1000ms/));
         });
 
         it('walletDeployContract / walletSubmitContractCall route to their RPC methods', async () => {
@@ -485,7 +424,7 @@ describe('wallet-worker-client', () => {
                 sessionId: 's1',
                 proxyId: 'p',
                 contractName: 'counter',
-                registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
+                registration: { artifactPath: '/a', artifactDigest: 'ab'.repeat(32), privateStateId: 'p', zkConfigPath: '/zk' },
                 indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '',
                 networkId: 'preprod',
                 initialPrivateState: {}
@@ -494,17 +433,7 @@ describe('wallet-worker-client', () => {
 
             captured.length = 0;
             await startWithResponder(captureResponder({ txHash: 'tx', onChainStatus: 'ok' }));
-            await walletSubmitContractCall({
-                sessionId: 's1',
-                proxyId: 'p',
-                contractName: 'counter',
-                registration: { artifactPath: '/a', privateStateId: 'p', zkConfigPath: '/zk' },
-                contractAddress: 'addr',
-                circuit: 'inc',
-                args: [],
-                indexerHttpUrl: '', indexerWsUrl: '', proofServerUrl: '',
-                networkId: 'preprod'
-            });
+            await walletSubmitContractCall(CALL_ARGS);
             expect(captured[0].method).toBe('submitContractCall');
         });
     });
@@ -512,7 +441,7 @@ describe('wallet-worker-client', () => {
     describe('push-event dispatch', () => {
         it('forwards state-save events to the registered sink and acks on success', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             const sink = vi.fn().mockResolvedValue(undefined);
             setStateSaveSink(sink);
             const pmSpy = vi.spyOn(w, 'postMessage');
@@ -526,7 +455,7 @@ describe('wallet-worker-client', () => {
 
         it('does NOT ack a state-save whose sink rejects', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             const sink = vi.fn().mockRejectedValue(new Error('persist down'));
             setStateSaveSink(sink);
             const pmSpy = vi.spyOn(w, 'postMessage');
@@ -539,7 +468,7 @@ describe('wallet-worker-client', () => {
 
         it('serializes state-save persists in arrival order (dust-restore push relies on last-sent-wins)', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             const order: string[] = [];
             let releaseFirst!: () => void;
             const sink = vi.fn(async (ev: any) => {
@@ -570,7 +499,7 @@ describe('wallet-worker-client', () => {
 
         it('caches pushed sync-progress snapshots for synchronous reads', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             const snapshot = {
                 sessionId: 'acct-1', appliedIndex: '1200', streamTip: '1500',
                 behindEvents: '300', eventsPerSecond: 12.5, etaSeconds: 24,
@@ -593,7 +522,7 @@ describe('wallet-worker-client', () => {
 
         it('keeps the last dust figures through a push that carries none', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             const dust = { balance: '5000', availableNotes: 4, pendingNotes: 0, restoreCount: 0, registeredNightUtxos: 3, totalNightUtxos: 3, at: '2026-09-26T09:00:00.000Z' };
             w.emit('message', { kind: 'sync-progress', sessionId: 'acct-4', snapshot: { sessionId: 'acct-4', appliedIndex: '9', caughtUp: true, dust } });
             w.emit('message', { kind: 'sync-progress', sessionId: 'acct-4', snapshot: { sessionId: 'acct-4', appliedIndex: '12', caughtUp: false } });
@@ -618,7 +547,7 @@ describe('wallet-worker-client', () => {
 
         it('clears every snapshot when the worker exits', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             w.emit('message', {
                 kind: 'sync-progress', sessionId: 'acct-3',
                 snapshot: { sessionId: 'acct-3', appliedIndex: '9', caughtUp: false }
@@ -631,7 +560,7 @@ describe('wallet-worker-client', () => {
 
         it('relays "log" messages through the nightgate:worker CAP channel by level', async () => {
             await startWalletWorker();
-            const w = latestWorker!;
+            const w = fakeWorkers.latest()!;
             const infoSpy = vi.spyOn(cds.log('nightgate:worker'), 'info').mockImplementation(() => {});
             const wSpy = vi.spyOn(cds.log('nightgate:worker'), 'warn').mockImplementation(() => {});
 
@@ -673,10 +602,7 @@ describe('wallet-worker-client', () => {
                 }
             });
 
-            // Unreffed MessagePorts created here are tracked so afterEach can
-            // close them. An unclosed MessagePort keeps Node's event loop open,
-            // and across this describe block that would otherwise leak ~6 ports
-            // and cause the test runner's worker pool to force-exit the worker.
+            // An open MessagePort keeps Node's event loop running, so afterEach closes every port made here.
             const trackedPorts: any[] = [];
 
             // worker_threads is mocked above; the RPC plumbing needs the REAL
@@ -688,16 +614,16 @@ describe('wallet-worker-client', () => {
                     await vi.importActual<any>('node:worker_threads'));
             });
 
-            function emitRpc(method: string, args: unknown[], opts: { withPort?: boolean; proxyId?: string } = {}) {
+            function emitRpc(method: string, args: unknown[], opts: { proxyId?: string } = {}) {
                 const { port1, port2 } = new RealMessageChannel();
                 trackedPorts.push(port2);
                 const proxyId = opts.proxyId ?? 'proxy-1';
-                latestWorker!.emit('message', {
+                fakeWorkers.latest()!.emit('message', {
                     kind: 'private-state-rpc',
                     proxyId,
                     method,
                     args,
-                    port: opts.withPort === false ? undefined : port1
+                    port: port1
                 });
                 return { port2 };
             }
@@ -723,7 +649,15 @@ describe('wallet-worker-client', () => {
                 const { port2 } = emitRpc('get', ['addr', 'k']);
                 const reply: any = await new Promise(resolve => port2.once('message', resolve));
                 expect(reply.ok).toBe(false);
-                expect(reply.error).toEqual({ name: 'NotFound', message: 'not found' });
+                expect(reply.error).toEqual({ name: 'NotFound', message: 'not found', causes: [] });
+            });
+
+            it('a coded error of the provider keeps its code on the way to the worker', async () => {
+                contractView.get.mockRejectedValueOnce(new NightgateError('ACCOUNT_KEY_UNAVAILABLE', 'the account key could not be read'));
+                const { port2 } = emitRpc('get', ['addr', 'k']);
+                const reply: any = await new Promise(resolve => port2.once('message', resolve));
+                expect(reply.ok).toBe(false);
+                expect(reply.error.nightgate).toMatchObject({ code: 'ACCOUNT_KEY_UNAVAILABLE', status: 503, retryable: true });
             });
 
             it('replies with an Unsupported error for an unknown method', async () => {
@@ -734,7 +668,7 @@ describe('wallet-worker-client', () => {
             });
 
             it('warns when a message arrives without a port', () => {
-                latestWorker!.emit('message', {
+                fakeWorkers.latest()!.emit('message', {
                     kind: 'private-state-rpc',
                     proxyId: 'proxy-1',
                     method: 'get',

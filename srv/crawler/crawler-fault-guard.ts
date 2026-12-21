@@ -1,6 +1,6 @@
 // Keeps a lost or slow node connection in the crawler from shutting down the server. The crawler retries on its own.
-// CAP ends the process on any unhandled fault, and adding a second listener cannot stop that.
-// So this turns off CAP's shutdown switch before CAP reads it. Other faults still go to `cds.shutdown`.
+// CAP ends the process on any unhandled fault, so this turns CAP's switch off and hands every other process fault to `cds.shutdown` itself.
+// CAP reads the same switch per request: with the guard, a TypeError in a handler or a `cds.spawn` job answers 500 and the process stays up.
 
 import cds from '@sap/cds';
 import { errorMessage } from '../utils/errors';
@@ -80,7 +80,7 @@ export function installCrawlerFaultGuard(): void {
     if (installed) return;
     installed = true;
 
-    // cds serve reads this flag when the server starts listening, which happens after this call.
+    // With the flag off, cds serve adds no fault listeners when the server starts listening. Listeners it added earlier are replaced below.
     const server: { shutdown_on_uncaught_errors?: unknown } = cds.env.server ?? (cds.env.server = {});
     previousShutdownFlag = server.shutdown_on_uncaught_errors;
     server.shutdown_on_uncaught_errors = false;
@@ -97,8 +97,8 @@ export function installCrawlerFaultGuard(): void {
     log.info('crawler fault guard installed: a node transport fault no longer shuts the server down');
 }
 
-/** For tests: restores the listeners that were in place before. */
-export function uninstallCrawlerFaultGuard(): void {
+/** Test hook: restores the listeners that were in place before. */
+export function __uninstallCrawlerFaultGuardForTests(): void {
     if (!installed) return;
     for (const listener of process.listeners('unhandledRejection')) process.removeListener('unhandledRejection', listener);
     for (const listener of delegates.unhandledRejection ?? []) process.on('unhandledRejection', listener);

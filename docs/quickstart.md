@@ -103,7 +103,7 @@ The job's `result` carries `txId`, `txHash` and `contractAddress`. `npm run depl
 
 The contracts are npm dependencies, registered in `cds.requires.nightgate.contracts` with one `{ "package": "..." }` entry each: `@odatano/contract-counter`, `-attestation-vault`, `-attestation-vault-32`, `-token-factory`, `-holder-registry`. `counter` is the example contract of this guide. The development profile also registers `@odatano/contract-shielded-token`, a token the test runs mint. Sources: [NIGHTGATE-CONTRACTS](https://github.com/ODATANO/NIGHTGATE-CONTRACTS).
 
-The packages ship verifier keys and zkir but no prover keys. The first proving job fetches them. `NIGHTGATE_ZK_ASSET_URL` overrides the source. Without outbound access, run `npx nightgate-fetch-keys <contract>` once.
+The packages ship verifier keys and zkir but no prover keys. The first deploy or call of a contract fetches them. `NIGHTGATE_ZK_ASSET_URL` overrides the source. Without outbound access, run `node scripts/fetch-contract-keys.mjs <contract>` once.
 
 ## Proving
 

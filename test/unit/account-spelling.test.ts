@@ -1,8 +1,7 @@
-/**
- * One viewing key is one account. An account stored under another spelling of the key moves to the
- * account of the lowercase spelling, over real rows with the real encryption.
- */
+/** One viewing key is one account. An account stored under another spelling of the key moves to the lowercase spelling.
+ *  Runs over real rows with the real encryption. */
 
+import assert from 'node:assert/strict';
 import cds from '@sap/cds';
 import { KeyRing, decrypt, encrypt, hashViewingKey, setKeyRing, getEncryptionKey, __resetKeyRingForTests } from '../../srv/utils/crypto';
 import { walletSessionViewingKeyBinding } from '../../srv/utils/envelope-bindings';
@@ -13,6 +12,8 @@ import { CapDbPrivateStateProvider } from '../../srv/midnight/CapDbPrivateStateP
 import { loadSyncState, saveSyncState, __resetDbHandleForTests, __resetEncryptionCacheForTests } from '../../srv/submission/wallet-sync-state-store';
 import { resolveAccountDek, privateStatePasswordFromDek, clearAllAccountDeks } from '../../srv/submission/account-keys';
 import { adoptStoredSpellings } from '../../srv/sessions/wallet-session-sweep';
+import { recordsOf, type DbRunner } from '../../srv/utils/db-types';
+import { AccountKeys, PrivateStates, WalletSessions, WalletSyncStates } from '#cds-models/midnight';
 
 cds.test(__dirname + '/../..');
 
@@ -23,13 +24,13 @@ const TABLES = ['midnight.AccountKeys', 'midnight.PrivateStates', 'midnight.Cont
 const signingKey = (pair: string) => ({ tag: 'schnorr' as const, value: pair.repeat(32) });
 
 describe('one account per viewing key', () => {
-    let db: any;
+    let db: cds.DatabaseService;
     const { INSERT, SELECT, UPDATE, DELETE } = cds.ql;
     let n = 0;
     /** A fresh key per test, in lowercase. Its upper case spelling is `.toUpperCase()`. */
     const freshKey = (): string => `ab${(++n).toString(16).padStart(2, '0')}`.repeat(16);
 
-    beforeAll(async () => { db = await cds.connect.to('db'); });
+    beforeAll(async () => { await cds.connect.to('db'); db = cds.db; });
 
     beforeEach(async () => {
         __resetKeyRingForTests();
@@ -60,12 +61,12 @@ describe('one account per viewing key', () => {
     async function storedUnder(viewingKey: string): Promise<Record<string, number>> {
         const counts: Record<string, number> = {};
         for (const table of TABLES) {
-            counts[table.split('.')[1]] = (await db.run(SELECT.from(table).columns('accountId').where({ accountId: deriveAccountId(viewingKey) }))).length;
+            counts[table.split('.')[1]] = (await recordsOf(db, SELECT.from(table).columns('accountId').where({ accountId: deriveAccountId(viewingKey) }))).length;
         }
         return counts;
     }
     const NOTHING = { AccountKeys: 0, PrivateStates: 0, ContractSigningKeys: 0, WalletSyncStates: 0 };
-    const move = (spelling: string) => db.tx((tx: any) => moveAccountOfSpelling(tx, RING, spelling));
+    const move = (spelling: string) => db.tx((tx) => moveAccountOfSpelling(tx, RING, spelling));
 
     test('the spellings an account may still be stored under', () => {
         const key = 'ab'.repeat(32);
@@ -140,7 +141,7 @@ describe('one account per viewing key', () => {
         const upper = lower.toUpperCase();
         await (await providerFor(upper)).forContract(CONTRACT).set('ps-good', { v: 1 });
         const now = new Date().toISOString();
-        await db.run(INSERT.into('midnight.PrivateStates').entries({
+        await db.run(INSERT.into(PrivateStates).entries({
             accountId: deriveAccountId(upper), contractAddress: CONTRACT, privateStateId: 'ps-bad', ciphertext: 'not-a-ciphertext',
             keyScheme: 'dek1', createdAt: now, updatedAt: now
         }));
@@ -159,8 +160,8 @@ describe('one account per viewing key', () => {
         const upper = lower.toUpperCase();
         await saveStates(lower, 'lower');
         await saveStates(upper, 'upper');
-        await db.run(UPDATE.entity('midnight.WalletSyncStates').set({ updatedAt: '2026-01-01T00:00:00.000Z' }).where({ accountId: deriveAccountId(lower) }));
-        await db.run(UPDATE.entity('midnight.WalletSyncStates').set({ updatedAt: movedAt }).where({ accountId: deriveAccountId(upper) }));
+        await db.run(UPDATE.entity(WalletSyncStates).set({ updatedAt: '2026-01-01T00:00:00.000Z' }).where({ accountId: deriveAccountId(lower) }));
+        await db.run(UPDATE.entity(WalletSyncStates).set({ updatedAt: movedAt }).where({ accountId: deriveAccountId(upper) }));
 
         expect(await move(upper)).toEqual({ moved: 0, left: 0 });
         clearAllAccountDeks();
@@ -175,12 +176,12 @@ describe('one account per viewing key', () => {
         const upper = lower.toUpperCase();
         await (await providerFor(upper)).forContract(CONTRACT).set('ps-1', { v: 1 });
         // The row is already written under the lowercase account when the delete fails.
-        await expect(db.tx((tx: any) => moveAccountOfSpelling({
+        await expect(db.tx((tx) => moveAccountOfSpelling({
             run: async (query: any) => {
                 if (query?.DELETE) throw new Error('database gone');
                 return tx.run(query);
             }
-        }, RING, upper))).rejects.toThrow('database gone');
+        } as unknown as DbRunner, RING, upper))).rejects.toThrow('database gone');
 
         clearAllAccountDeks();
         expect(await storedUnder(upper)).toMatchObject({ AccountKeys: 1, PrivateStates: 1 });
@@ -191,14 +192,18 @@ describe('one account per viewing key', () => {
     describe('stored sessions at start', () => {
         async function openSession(sessionId: string, viewingKey: string): Promise<void> {
             const now = new Date().toISOString();
-            await db.run(INSERT.into('midnight.WalletSessions').entries({
+            await db.run(INSERT.into(WalletSessions).entries({
                 sessionId, userId: 'alice', viewingKeyHash: hashViewingKey(viewingKey),
                 encryptedViewingKey: encrypt(viewingKey, RING, walletSessionViewingKeyBinding(sessionId)),
                 connectedAt: now, expiresAt: new Date(Date.now() + 3_600_000).toISOString(), isActive: true
             }));
         }
-        const sessionOf = async (sessionId: string) => db.run(SELECT.one.from('midnight.WalletSessions').where({ sessionId }));
-        const keyOf = async (sessionId: string) => decrypt((await sessionOf(sessionId)).encryptedViewingKey, RING, walletSessionViewingKeyBinding(sessionId));
+        const sessionOf = async (sessionId: string) => db.run(SELECT.one.from(WalletSessions).where({ sessionId }));
+        const keyOf = async (sessionId: string) => {
+            const sealed = (await sessionOf(sessionId))?.encryptedViewingKey;
+            assert(sealed);
+            return decrypt(sealed, RING, walletSessionViewingKeyBinding(sessionId));
+        };
 
         test('a session with another spelling gets the lowercase key and its account moves', async () => {
             const lower = freshKey();
@@ -207,7 +212,8 @@ describe('one account per viewing key', () => {
             await openSession('00000000-0000-4000-8000-0000000000a1', upper);
             await openSession('00000000-0000-4000-8000-0000000000a2', upper);
             await openSession('00000000-0000-4000-8000-0000000000a3', other);
-            const untouched = (await sessionOf('00000000-0000-4000-8000-0000000000a3')).encryptedViewingKey;
+            const untouched = (await sessionOf('00000000-0000-4000-8000-0000000000a3'))?.encryptedViewingKey;
+            assert(untouched);
             await (await providerFor(upper)).forContract(CONTRACT).set('ps-1', { v: 1 });
 
             expect(await adoptStoredSpellings(db)).toBe(1);
@@ -215,9 +221,9 @@ describe('one account per viewing key', () => {
 
             for (const id of ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a2']) {
                 expect(await keyOf(id)).toBe(lower);
-                expect((await sessionOf(id)).viewingKeyHash).toBe(hashViewingKey(lower));
+                expect((await sessionOf(id))?.viewingKeyHash).toBe(hashViewingKey(lower));
             }
-            expect((await sessionOf('00000000-0000-4000-8000-0000000000a3')).encryptedViewingKey).toBe(untouched);
+            expect((await sessionOf('00000000-0000-4000-8000-0000000000a3'))?.encryptedViewingKey).toBe(untouched);
             expect(await (await providerFor(lower)).forContract(CONTRACT).get('ps-1')).toEqual({ v: 1 });
             expect(await storedUnder(upper)).toEqual(NOTHING);
             expect(await adoptStoredSpellings(db)).toBe(0);
@@ -228,7 +234,7 @@ describe('one account per viewing key', () => {
             const upper = lower.toUpperCase();
             await openSession('00000000-0000-4000-8000-0000000000b1', upper);
             await (await providerFor(upper)).forContract(CONTRACT).set('ps-1', { v: 1 });
-            await db.run(UPDATE.entity('midnight.AccountKeys').set({ wrappedDek: 'broken', wrappedDekByViewingKey: 'broken' }).where({ accountId: deriveAccountId(upper) }));
+            await db.run(UPDATE.entity(AccountKeys).set({ wrappedDek: 'broken', wrappedDekByViewingKey: 'broken' }).where({ accountId: deriveAccountId(upper) }));
             clearAllAccountDeks();
 
             expect(await adoptStoredSpellings(db)).toBe(0);
@@ -247,7 +253,7 @@ describe('one account per viewing key', () => {
             await expect(adoptFormerSpellings(db, getEncryptionKey(), lower)).rejects.toMatchObject({ code: 'ACCOUNT_MOVE_BLOCKED' });
             expect(await storedUnder(upper)).toMatchObject({ PrivateStates: 1 });
 
-            await db.run(UPDATE.entity('midnight.WalletSessions').set({ isActive: false, encryptedViewingKey: null }).where({ sessionId: '00000000-0000-4000-8000-0000000000c1' }));
+            await db.run(UPDATE.entity(WalletSessions).set({ isActive: false, encryptedViewingKey: null }).where({ sessionId: '00000000-0000-4000-8000-0000000000c1' }));
             expect(await adoptFormerSpellings(db, getEncryptionKey(), lower)).toEqual({ moved: 1, left: 0 });
             clearAllAccountDeks();
             expect(await (await providerFor(lower)).forContract(CONTRACT).get('ps-1')).toEqual({ v: 1 });

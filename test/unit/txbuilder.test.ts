@@ -6,19 +6,14 @@ import { mkdtemp, rm, readFile, writeFile, mkdir, readdir } from 'node:fs/promis
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildSigningKeyExport } from '../../srv/utils/export-file';
+import { indexerCheck } from '../fixtures/txbuilder-fakes';
 
-// The wallet's sealed handles are replaced by plain records, so a test sees what went in and what came out.
-vi.mock('../../src/txbuilder/wallet-tx.mjs', () => ({
-    sealTx: async (stage: string, tx: unknown, forks: unknown) => ({ sealed: stage, tx, forks }),
-    openTx: async (handle: unknown) => ({ opened: handle })
-}));
+vi.mock('../../src/txbuilder/wallet-tx.mjs', async (importOriginal) =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).walletTxWithPlainHandles(await importOriginal<object>()));
+vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).apiProviderWithIndexerCheck(await importOriginal<object>()));
 
-// The one question to the indexer before a wallet starts is answered here; its own tests ask a stand-in indexer.
-const indexerCheck = vi.hoisted(() => ({ calls: [] as Array<[string, string]>, fail: null as Error | null }));
-vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) => ({
-    ...(await importOriginal<Record<string, unknown>>()),
-    assertIndexerAnswers: async (url: string, who: string) => { indexerCheck.calls.push([url, who]); if (indexerCheck.fail) throw indexerCheck.fail; }
-}));
+beforeEach(() => indexerCheck.reset());
 
 const importTxBuilder = () => import('../../src/txbuilder/index.mjs' as string);
 const importInternals = () => import('../../src/txbuilder/internals.mjs' as string);
@@ -79,22 +74,21 @@ describe('txbuilder: ensureZkAssets', () => {
     });
 
     it('restricting circuits still fetches VERIFIER keys for the whole contract', async () => {
-        // findDeployedContract reads every circuit's verifier key; only the
-        // heavy prover keys may be restricted; restricting the verifier keys
-        // too would fail the first build with ENOENT on attestGuarded.verifier.
+        // findDeployedContract reads the verifier key of every circuit, so only the heavy prover keys
+        // may be restricted. Without the other verifier keys the first build fails with ENOENT.
         const { ensureZkAssets } = await importTxBuilder();
         const seen: string[] = [];
         const res = await ensureZkAssets({
             zkConfigBaseUrl: 'https://s/x', cacheDir: dir,
-            circuits: ['attest'], verifierCircuits: ['attest', 'attestGuarded', 'bindPassport'],
+            circuits: ['attest'], verifierCircuits: ['attest', 'registerDocument', 'bindDocument'],
             fetchFn: (async (u: string) => { seen.push(u); return (await okFetch()(u)); }) as any
         });
         expect(res.fetched).toBe(6); // compiler manifest + 1 prover + 1 zkir + 3 verifiers
         expect(seen.filter(u => u.endsWith('.prover'))).toHaveLength(1);
         expect(seen.filter(u => u.endsWith('.verifier')).sort()).toEqual([
             'https://s/x/keys/attest.verifier',
-            'https://s/x/keys/attestGuarded.verifier',
-            'https://s/x/keys/bindPassport.verifier'
+            'https://s/x/keys/bindDocument.verifier',
+            'https://s/x/keys/registerDocument.verifier'
         ]);
     });
 
@@ -170,9 +164,8 @@ describe('txbuilder: ensureZkAssets', () => {
         })).rejects.toThrow(/HTTP 500/);
     });
 
-    it('never leaves a partial file at the destination (atomic rename)', async () => {
-        // A file at the destination counts as complete forever after, so a write
-        // that dies mid-way must not land there.
+    it('refuses a download shorter than its content-length and writes nothing', async () => {
+        // A file at the destination counts as complete forever after.
         const { ensureZkAssets } = await importTxBuilder();
         await expect(ensureZkAssets({
             zkConfigBaseUrl: 'https://s/x', cacheDir: dir, circuits: ['attest'],
@@ -227,7 +220,7 @@ describe('txbuilder: zkConfigDir assets keep the public ZkAssetResult shape', ()
     });
 
     it('createTxBuilder with zkConfigDir falls back to the vault circuit set when the class cannot be introspected (empty asset dirs do not pass)', async () => {
-        const { createTxBuilder } = await importTxBuilder();
+        const { createTxBuilder, ATTESTATION_VAULT_CIRCUITS } = await importTxBuilder();
         await mkdir(join(dir, 'keys'), { recursive: true });
         await mkdir(join(dir, 'zkir'), { recursive: true });
         await mkdir(join(dir, 'compiler'), { recursive: true });
@@ -236,7 +229,7 @@ describe('txbuilder: zkConfigDir assets keep the public ZkAssetResult shape', ()
         await expect(createTxBuilder({
             seedHex: 'ab'.repeat(64), indexerHttpUrl: 'http://i', indexerWsUrl: 'ws://i', nodeUrl: 'ws://n',
             zkConfigDir: dir, contractClass: Throws as any
-        })).rejects.toThrow(/lacks verifier keys for attest/);
+        })).rejects.toThrow(`lacks verifier keys for ${ATTESTATION_VAULT_CIRCUITS.join(', ')}`);
     });
 
     it('a local directory is described with fetched: 0 (not `downloaded`), cached = key files, source local', async () => {
@@ -261,7 +254,6 @@ describe('txbuilder: zkConfigDir assets keep the public ZkAssetResult shape', ()
         await expect(describeLocalZkAssets(dir, [])).rejects.toThrow(/must hold keys\/ and zkir\/ directories/);
         await rm(join(dir, 'zkir'));
         await mkdir(join(dir, 'zkir'), { recursive: true });
-        await expect(describeLocalZkAssets(dir, [])).rejects.toThrow(/lacks compiler\/contract-manifest\.json/);
         await mkdir(join(dir, 'compiler'), { recursive: true });
         await writeFile(join(dir, COMPILER_MANIFEST), '{}');
         await writeFile(join(dir, 'keys', 'attest.verifier'), 'v');
@@ -397,7 +389,23 @@ describe('txbuilder: a lineage package as the asset source', () => {
         expect((await readdir(cacheDir)).sort()).toEqual(['compiler', 'keys', 'zkir']);
     });
 
-    it('createTxBuilder({ package }) needs neither zkConfigBaseUrl nor contractClass and warms the package keys before anything else', async () => {
+    it('asks the indexer once before any key download, downloads nothing when it does not answer, and does not ask without a wallet sync', async () => {
+        const { createTxBuilder } = await importTxBuilder();
+        await writePackage();
+        const seen: string[] = [];
+        const fetchFn = (async (url: string) => { seen.push(url); throw new Error('download started'); }) as any;
+        const opts = { seedHex: 'ab'.repeat(64), indexerHttpUrl: 'http://i', indexerWsUrl: 'ws://i', nodeUrl: 'ws://n', package: PKG, from: root, fetchFn } as any;
+        indexerCheck.fail = new Error('createTxBuilder: no indexer answers at i (HTTP 410: decommissioned)');
+        await expect(createTxBuilder(opts)).rejects.toBe(indexerCheck.fail);
+        expect(indexerCheck.calls).toEqual([['http://i', 'createTxBuilder']]);
+        expect(seen).toEqual([]);
+
+        indexerCheck.calls.length = 0;
+        await expect(createTxBuilder({ ...opts, walletSync: false })).rejects.toThrow('download started');
+        expect(indexerCheck.calls).toEqual([]);
+    });
+
+    it('createTxBuilder({ package }) needs neither zkConfigBaseUrl nor contractClass and fetches the keys from the release assets', async () => {
         const { createTxBuilder } = await importTxBuilder();
         await writePackage();
         const seen: string[] = [];
@@ -466,11 +474,10 @@ describe('txbuilder: createTxBuilder input validation', () => {
         await expect(createTxBuilder({ ...base, shieldedWallet: wallet, walletState: { shielded: 'saved' } })).rejects.toThrow(/exclude each other/);
     });
 
-    it("server proving is an EXPLICIT opt-in: a bare proofServerUrl does not select it, and 'server' without a URL rejects", async () => {
+    it("refuses an unknown provingMode, and 'server' without a proofServerUrl", async () => {
         const { createTxBuilder } = await importTxBuilder();
         await expect(createTxBuilder({ ...base, provingMode: 'tpu' })).rejects.toThrow(/provingMode must be 'wasm' or 'server'/);
         await expect(createTxBuilder({ ...base, provingMode: 'server' })).rejects.toThrow(/requires proofServerUrl/);
-        // (a proofServerUrl alone keeps wasm: no rejection here; the build path is exercised live)
     });
 
     it('proofTimeoutMs reaches the SDK proof provider as { timeout }; unset keeps the SDK default', async () => {
@@ -488,10 +495,16 @@ describe('txbuilder: createTxBuilder input validation', () => {
         }
     });
 
-    it('exposes the vault circuit set', async () => {
+    it('lists the circuits the contract.json of both vault packages names, once each', async () => {
         const { ATTESTATION_VAULT_CIRCUITS } = await importTxBuilder();
-        expect(ATTESTATION_VAULT_CIRCUITS).toContain('attest');
-        expect(ATTESTATION_VAULT_CIRCUITS).toContain('proveDocumentComparison');
+        const { CONTRACTS } = await import('../../src/browser/index.mjs' as string);
+        for (const name of ['attestation-vault', 'attestation-vault-32']) {
+            const manifest = JSON.parse(await readFile(join('node_modules', '@odatano', `contract-${name}`, 'contract.json'), 'utf8'));
+            expect([...ATTESTATION_VAULT_CIRCUITS].sort(), name).toEqual([...manifest.circuits].sort());
+            expect([...CONTRACTS[name].circuits].sort(), name).toEqual([...manifest.circuits].sort());
+            // Every circuit needs either the attester's key or a document's Merkle data, never both.
+            expect([...CONTRACTS[name].attesterGated, ...CONTRACTS[name].merkleWitnessed].sort(), name).toEqual([...manifest.circuits].sort());
+        }
         expect(new Set(ATTESTATION_VAULT_CIRCUITS).size).toBe(ATTESTATION_VAULT_CIRCUITS.length);
     });
 });
@@ -500,11 +513,12 @@ describe('txbuilder: unbound handover refuses a recipe that carries a balancing 
     const FORKS = { v9: 2_000_000n };
     it('bind:false releases the reserved coins and throws when signRecipe returns a balancingTransaction; bind:true finalizes it', async () => {
         const { buildOnlyWalletProvider } = await importInternals();
-        const recipe: any = { type: 'UNBOUND_TRANSACTION', baseTransaction: { base: true }, balancingTransaction: { balancing: true } };
+        const baseTransaction = { stage: 'Unbound', tx: { base: true } };
+        const recipe: any = { type: 'UNBOUND_TRANSACTION', baseTransaction, balancingTransaction: { balancing: true } };
         const facade = {
             balanceUnboundTransaction: vi.fn(async (): Promise<any> => recipe),
             signRecipe: vi.fn(async (r: any) => r),
-            finalizeRecipe: vi.fn(async () => ({ finalized: true })),
+            finalizeRecipe: vi.fn(async () => ({ stage: 'Finalized', tx: { finalized: true } })),
             revert: vi.fn(async () => { throw new Error('revert failed'); })
         };
         const keystore = { signData: vi.fn(() => new Uint8Array(64)) };
@@ -515,14 +529,34 @@ describe('txbuilder: unbound handover refuses a recipe that carries a balancing 
         expect(facade.revert).toHaveBeenCalledWith(recipe);
         expect(holder.captured).toBeUndefined();
         const bound = buildOnlyWalletProvider(facade, { coinPublicKey: 'c', encryptionPublicKey: 'e' }, keystore, {}, 30, true, FORKS);
-        await expect(bound.balanceTx({ tx: true })).resolves.toEqual({ opened: { finalized: true } });
+        await expect(bound.balanceTx({ tx: true })).resolves.toEqual({ finalized: true });
         // and a recipe WITHOUT balancing hands over the base unbound
-        facade.balanceUnboundTransaction.mockResolvedValueOnce({ type: 'UNBOUND_TRANSACTION', baseTransaction: { base: true } });
+        facade.balanceUnboundTransaction.mockResolvedValueOnce({ type: 'UNBOUND_TRANSACTION', baseTransaction });
         const holder2: any = {};
         const unbound2 = buildOnlyWalletProvider(facade, { coinPublicKey: 'c', encryptionPublicKey: 'e' }, keystore, holder2, 30, false, FORKS);
         await expect(unbound2.balanceTx({ tx: true })).rejects.toThrow('BUILD_ONLY_STOP');
-        expect(holder2.captured).toEqual({ opened: { base: true } });
+        expect(holder2.captured).toEqual({ base: true });
     });
+});
+
+describe('txbuilder: a failed signature or finalize frees the reserved coins', () => {
+    const FORKS = { v9: 2_000_000n };
+    for (const failing of ['signRecipe', 'finalizeRecipe'] as const) {
+        it(`${failing} throws: the recipe is reverted and the error reaches the caller`, async () => {
+            const { buildOnlyWalletProvider } = await importInternals();
+            const recipe: any = { type: 'UNBOUND_TRANSACTION', baseTransaction: { base: true } };
+            const facade = {
+                balanceUnboundTransaction: vi.fn(async (): Promise<any> => recipe),
+                signRecipe: vi.fn(async (r: any) => r),
+                finalizeRecipe: vi.fn(async () => ({ finalized: true })),
+                revert: vi.fn(async () => undefined)
+            };
+            facade[failing].mockRejectedValueOnce(new Error(`${failing} failed`));
+            const provider = buildOnlyWalletProvider(facade, { coinPublicKey: 'c', encryptionPublicKey: 'e' }, { signData: vi.fn(() => new Uint8Array(64)) }, {}, 30, true, FORKS);
+            await expect(provider.balanceTx({ tx: true })).rejects.toThrow(`${failing} failed`);
+            expect(facade.revert).toHaveBeenCalledWith(recipe);
+        });
+    }
 });
 
 // A deploy build names the contract it creates, or fails.
@@ -940,7 +974,7 @@ describe('txbuilder: wallet sync modes', () => {
         expect(walletSyncMode(false)).toBe('none');
         expect(walletSyncMode('shielded')).toBe('shielded');
         expect(walletSyncMode('coins')).toBe('coins');
-        expect(() => walletSyncMode('dust')).toThrow(/true, false, 'shielded' or 'coins'/);
+        expect(() => walletSyncMode('dust')).toThrow(/walletSync must be true, false, 'shielded' or 'coins'/);
         expect(syncedWallets('all')).toEqual(['shielded', 'unshielded', 'dust']);
         expect(syncedWallets('coins')).toEqual(['shielded', 'unshielded']);
         expect(syncedWallets('shielded')).toEqual(['shielded']);

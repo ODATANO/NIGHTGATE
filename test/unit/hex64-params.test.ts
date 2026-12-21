@@ -1,9 +1,7 @@
-/**
- * 32-byte hex parameters are typed `Hex64`, so CAP rejects a malformed value before any handler runs.
- * SPDX-License-Identifier: Apache-2.0
- */
+/** 32-byte hex parameters are typed `Hex64`, so CAP refuses a malformed value before any handler runs. */
 import { describe, it, expect, beforeAll } from 'vitest';
 import cds from '@sap/cds';
+import { modelDefinitions, type ModelOperation } from '../../srv/utils/model-parts';
 
 const HEX64_PARAMS: Record<string, string[]> = {
     'NightgateService.proveFieldPredicate': ['payloadHash', 'attesterId', 'fieldKey', 'fieldSalt', 'contentRoot', 'schemaId'],
@@ -40,19 +38,20 @@ const validate = (cds as unknown as { validate(data: object, target: unknown, op
 const cases = Object.entries(HEX64_PARAMS).flatMap(([op, params]) => params.map(p => [op, p] as const));
 
 describe('Hex64 parameters', () => {
-    let model: any;
+    let model: ReturnType<typeof cds.linked>;
     beforeAll(async () => {
         model = cds.linked(cds.compile.for.nodejs(await cds.load('srv')) as unknown as Parameters<typeof cds.linked>[0]);
     });
 
-    function operation(name: string): any {
+    function operation(name: string): ModelOperation {
         const [service, op] = name.split('.');
-        const found = model.definitions[name] ?? model.definitions[service]?.actions?.[op];
+        const definitions = modelDefinitions(model);
+        const found = definitions[name] ?? definitions[service]?.actions?.[op];
         if (!found) throw new Error(`no operation ${name}`);
         return found;
     }
 
-    function formatErrors(op: any, param: string, value: string): unknown[] {
+    function formatErrors(op: ModelOperation, param: string, value: string): unknown[] {
         return (validate({ [param]: value }, op, { mandatories: false }) ?? []).filter(e => e.code === 'ASSERT_FORMAT' && e.target === param);
     }
 

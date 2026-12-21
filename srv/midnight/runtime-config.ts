@@ -1,6 +1,6 @@
 // Reads NIGHTGATE_* settings for code that also ships in `@odatano/nightgate-tx`.
 // The server reads its config. The package has none, so it reads the environment.
-// SPDX-License-Identifier: Apache-2.0
+import { enumConfigValue, type EnumConfigKey, type EnumConfigValue } from '../utils/config-table';
 
 type ConfigModule = typeof import('../utils/config');
 
@@ -17,10 +17,10 @@ function serverConfig(): ConfigModule | null {
     return table;
 }
 
-/** The server's value for the setting, or the raw environment value outside the server. An empty value counts as unset. */
-export function runtimeConfigEnum<T extends string>(key: string): T | undefined {
+/** The server's value for the setting, or the environment value outside the server. A value the table does not list counts as unset. */
+export function runtimeConfigEnum<K extends EnumConfigKey>(key: K): EnumConfigValue<K> | undefined {
     const t = serverConfig();
-    if (t) return t.configEnum<T>(key);
+    if (t) return t.configEnum(key);
     const v = process.env[key];
-    return v === undefined || v === '' ? undefined : (v as T);
+    return v === undefined ? undefined : enumConfigValue(key, v);
 }

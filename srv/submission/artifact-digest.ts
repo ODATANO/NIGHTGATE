@@ -2,13 +2,7 @@
 // Re-exported from `@odatano/contract-kit/node`, which has no dependencies, so the worker thread and the contracts repository compute the same digest.
 export {
     computeArtifactGenerationDigest,
-    artifactSlotWidth,
     effectiveModuleFormat,
     runtimeNodeModulesDir,
-    isArtifactAssetFile,
-    proverKeyManifestProblems,
-    PROVER_KEY_MANIFEST_FILE,
-    type ArtifactGenerationInput,
-    type DigestFormOptions,
-    type ModuleFormat
+    proverKeyManifestProblems
 } from '@odatano/contract-kit/node';

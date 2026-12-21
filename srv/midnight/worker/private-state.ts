@@ -2,11 +2,15 @@
 
 import { parentPort, MessageChannel } from 'node:worker_threads';
 import type { ContractPrivateStates, PrivateStateProvider } from '@midnightntwrk/midnight-js-types';
+import { errorFromReply } from '../worker-rpc/client';
+import type { WorkerRpcReply } from '../worker-rpc/dispatch';
 
 /** A stuck database must not hold the worker call and its session lock forever. */
 export const PRIVATE_STATE_RPC_TIMEOUT_MS = 60_000;
 
 export function privateStateRpc<T>(proxyId: string, method: string, args: unknown[]): Promise<T> {
+    const main = parentPort;
+    if (!main) return Promise.reject(new Error(`private-state rpc '${method}' needs the main thread, and this code does not run in a worker`));
     return new Promise<T>((resolve, reject) => {
         const { port1, port2 } = new MessageChannel();
         const timer = setTimeout(() => {
@@ -14,21 +18,14 @@ export function privateStateRpc<T>(proxyId: string, method: string, args: unknow
             reject(new Error(`private-state rpc '${method}' was not answered by the main thread within ${PRIVATE_STATE_RPC_TIMEOUT_MS}ms`));
         }, PRIVATE_STATE_RPC_TIMEOUT_MS);
         timer.unref();
-        // The reply comes from the main thread as an untyped worker message.
-        port2.once('message', (msg: { ok?: boolean; result?: unknown; error?: { name?: string; message?: string } } | null) => {
+        port2.once('message', (msg: WorkerRpcReply | null) => {
             clearTimeout(timer);
             port2.close();
-            if (msg?.ok) {
-                resolve(msg.result as T);
-            } else {
-                const payload = msg?.error;
-                const err = new Error(payload?.message ?? String(payload ?? 'private-state rpc failed'));
-                if (payload?.name) err.name = payload.name;
-                reject(err);
-            }
+            if (msg?.ok) resolve(msg.result as T);
+            else reject(msg?.error ? errorFromReply(msg.error) : new Error('private-state rpc failed'));
         });
         port2.once('messageerror', err => { clearTimeout(timer); port2.close(); reject(err); });
-        parentPort!.postMessage(
+        main.postMessage(
             { kind: 'private-state-rpc', proxyId, method, args, port: port1 },
             [port1]
         );

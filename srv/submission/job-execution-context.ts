@@ -18,15 +18,15 @@ export interface ExternalSubmissionHandle {
     submissionId?: string;
     txId?: string;
     txHash?: string;
-    /** Used by markBroadcastOn only. True for the job's first broadcast, false for a rebuilt retry. */
+    /** Used by reportBroadcastOn only. True for the job's first broadcast, false for a rebuilt retry. */
     firstBoundary?: boolean;
 }
 
 interface JobExecutionContext {
     reportExternalExecution: (handle: ExternalSubmissionHandle) => Promise<void>;
     reportSubmitted: (handle: ExternalSubmissionHandle) => Promise<void>;
-    markBroadcastOn: (runner: DbRunner, handle: ExternalSubmissionHandle) => Promise<void>;
-    markSubmissionRejectedOn: (runner: DbRunner, handle: ExternalSubmissionHandle) => Promise<void>;
+    reportBroadcastOn: (runner: DbRunner, handle: ExternalSubmissionHandle) => Promise<void>;
+    reportSubmissionRejectedOn: (runner: DbRunner, handle: ExternalSubmissionHandle) => Promise<void>;
 }
 
 const storage = new AsyncLocalStorage<JobExecutionContext>();
@@ -39,7 +39,7 @@ export function runInJobExecutionContext<T>(
 }
 
 /** No-op outside a background job (TransactionSubmitter is also public API). */
-export async function reportExternalSubmission(handle: ExternalSubmissionHandle): Promise<void> {
+export async function reportSubmitted(handle: ExternalSubmissionHandle): Promise<void> {
     await storage.getStore()?.reportSubmitted(handle);
 }
 
@@ -52,12 +52,12 @@ export async function reportExternalExecution(handle: ExternalSubmissionHandle):
 export async function reportBroadcastOn(runner: DbRunner, handle: ExternalSubmissionHandle): Promise<void> {
     // A process that lost its instance lease throws here, so its worker never broadcasts.
     await assertLeaseHeld(runner);
-    await storage.getStore()?.markBroadcastOn(runner, handle);
+    await storage.getStore()?.reportBroadcastOn(runner, handle);
 }
 
 /**
  * Removes a rejected transaction id from the job inside the caller's transaction, so it commits with the attempt row and the deploy refund. Throws if the job's stored id changed meanwhile.
  */
 export async function reportSubmissionRejectedOn(runner: DbRunner, handle: ExternalSubmissionHandle): Promise<void> {
-    await storage.getStore()?.markSubmissionRejectedOn(runner, handle);
+    await storage.getStore()?.reportSubmissionRejectedOn(runner, handle);
 }

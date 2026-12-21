@@ -1,15 +1,5 @@
-// Anchor a document on Midnight WITHOUT a sponsor: build and prove locally,
-// pay the dust fee from your own wallet, submit to the public node yourself,
-// confirm by transaction identifier. Needs @polkadot/api next to this package
-// (optional peer dependency, used to encode the extrinsic).
-//
-//   npm install @odatano/nightgate-tx @polkadot/api
-//   VAULT=... SEED_HEX=... ZK_CONFIG_URL=... node self-funded.mjs ./mydoc.json
-//
-// The wallet behind SEED_HEX must hold NIGHT registered for dust generation
-// and have dust available; see the NIGHTGATE docs on dust registration.
-//
-// SPDX-License-Identifier: Apache-2.0
+// Anchors a document without a sponsor: the wallet of SEED_HEX pays the fee from its own dust. Needs @polkadot/api.
+//   VAULT=... SEED_HEX=... ZK_CONFIG_URL=... INDEXER_HTTP_URL=... NODE_URL=... node self-funded.mjs ./mydoc.json
 
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -98,7 +88,8 @@ const recipe = await facade.balanceFinalizedTransaction(
 const handle = await facade.finalizeRecipe(recipe);
 const finalized = await openTx(handle);
 const identifier = txIds(finalized).at(-1);
-console.log(`submitting ${identifier.slice(0, 16)}... to ${NODE_URL}`);
+// The node URL can carry a token, so only its host is printed.
+console.log(`submitting ${identifier.slice(0, 16)}... to ${new URL(NODE_URL).host}`);
 let landed;
 for (let attempt = 0; !landed; attempt++) {
     try { await submitFinalized(finalized, { nodeUrl: NODE_URL }); break; }

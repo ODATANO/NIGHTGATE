@@ -7,8 +7,7 @@ import { resolveContract } from './contract-registry';
 import { buildWalletMaterialForSession, attesterIdForSession, type WalletMaterialFactory } from './wallet-material-factory';
 import { refuseSponsorAsActor } from '../utils/session-expiry';
 import { loadCircuitArgTypes } from './arg-coercion';
-import { registerBackgroundJobProcessor, registerBackgroundJobReconciliationFinalizer } from './background-jobs';
-import type { BackgroundJobProcessor, BackgroundJobReconciliationFinalizer } from './background-jobs';
+import { registerBackgroundJobProcessor, registerBackgroundJobReconciliationFinalizer, type BackgroundJobProcessor, type BackgroundJobReconciliationFinalizer } from './background-jobs';
 import { JOB_KINDS, type JobExecutor, type JobFinalizer } from './job-kinds';
 import { reindexDisclosuresForContract } from './disclosure-indexer';
 import { readAttestationStateForContract } from './attestation-state';
@@ -18,9 +17,7 @@ import type { readDisclosureLevelForContract } from './disclosure-grants';
 import { readAttestationStateInWorker, readPredicateStateInWorker } from '../midnight/decode-worker-client';
 import { loadPureCircuitsFromRegistry } from './document-proof';
 import { tokenFactoryOps, type TokenFactoryOps } from './token-factory';
-import { recordPlatformMint } from './platform-mints';
 import type { DbRunner } from '../utils/db-types';
-import { ContractCommandV1 } from './actions/common';
 import { createStateVerifiers, createDisclosureProjection, createSubmissionSupport, type SubmissionContext, type SubmissionDeps } from './actions/context';
 import { registerContractActions } from './actions/contracts';
 import { registerTokenActions } from './actions/tokens';
@@ -33,8 +30,6 @@ import { registerHolderDisclosureActions } from './actions/holder-disclosure';
 import { createContractCommandExecutor } from './executors/contract-command';
 import { createSponsorExecutors } from './executors/sponsor';
 import { createReconciliationFinalizers } from './finalizers/reconciliation';
-
-export { recordProven } from './actions/common';
 
 /** Dependency overrides for tests. */
 export interface SubmissionHandlersOptions {
@@ -80,34 +75,23 @@ export function registerSubmissionHandlers(
     const ctx: SubmissionContext = { ...deps, ...createStateVerifiers(deps), ...projection, ...createSubmissionSupport(deps) };
     const executeContractCommand = createContractCommandExecutor(ctx);
     const { executeSponsorFinalized, executeSponsorUnbound } = createSponsorExecutors(ctx);
-    const { finalizeSponsoredSubmission, finalizeContractProjection, finalizeFactoryMint } = createReconciliationFinalizers(ctx);
+    const { finalizeSponsoredSubmission, finalizeContract } = createReconciliationFinalizers(ctx);
 
     const executors: Record<Exclude<JobExecutor, 'wallet'>, BackgroundJobProcessor> = {
         contract: executeContractCommand,
-        // Record the confirmed mint, so its token type is known to the server
-        // and the minting grant may get swap offers in it sponsored.
-        mintFactoryToken: async (raw, job) => {
-            const result = await executeContractCommand(raw, job) as Record<string, unknown> | undefined;
-            const command = raw as Extract<ContractCommandV1, { op: 'call' }>;
-            const tokenType = command?.mintedTokenType;
-            if (tokenType) {
-                const txHash = typeof result?.txHash === 'string' ? result.txHash : null;
-                await recordPlatformMint(db, [tokenType], { grantId: job.grantId ?? null, sponsorSessionId: command.sponsorSessionId ?? null, txHash });
-            }
-            return { ...(result ?? {}), ...(tokenType ? { tokenType } : {}) };
-        },
         sponsorFinalized: executeSponsorFinalized,
         sponsorUnbound: executeSponsorUnbound,
         reindexDisclosures: projection.executeReindexDisclosures
     };
-    const finalizers: Record<JobFinalizer, BackgroundJobReconciliationFinalizer> = {
-        contractProjection: finalizeContractProjection,
-        sponsoredSubmission: finalizeSponsoredSubmission,
-        factoryMint: finalizeFactoryMint
+    // The wallet kinds register theirs with their executor.
+    const finalizers: Record<Exclude<JobFinalizer, 'wallet'>, BackgroundJobReconciliationFinalizer> = {
+        contract: finalizeContract,
+        sponsored: finalizeSponsoredSubmission
     };
     for (const [kind, def] of Object.entries(JOB_KINDS)) {
-        if (def.executor !== 'wallet') registerBackgroundJobProcessor(kind, 1, def.traits, executors[def.executor]);
-        if (def.finalizer) registerBackgroundJobReconciliationFinalizer(kind, 1, finalizers[def.finalizer]);
+        if (def.executor === 'wallet') continue;
+        registerBackgroundJobProcessor(kind, 1, def.traits, executors[def.executor]);
+        if (def.finalizer && def.finalizer !== 'wallet') registerBackgroundJobReconciliationFinalizer(kind, 1, finalizers[def.finalizer]);
     }
 
     registerContractActions(ctx);

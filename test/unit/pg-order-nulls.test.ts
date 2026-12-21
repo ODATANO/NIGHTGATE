@@ -1,8 +1,5 @@
-/**
- * ORDER BY on PostgreSQL (srv/utils/pg-order-nulls.ts): rendered through the
- * real @cap-js/postgres renderer against a tiny model, so a driver that changes
- * its ordering terms fails here instead of silently sorting the table again.
- */
+/** ORDER BY on PostgreSQL from srv/utils/pg-order-nulls.ts, rendered by the real @cap-js/postgres renderer against a small model.
+ *  A driver that changes its ordering terms fails here. */
 import { describe, it, expect } from 'vitest';
 import cds from '@sap/cds';
 import { installPostgresOrderNulls, stripNullsForNotNull } from '../../srv/utils/pg-order-nulls';
@@ -48,7 +45,9 @@ describe('installPostgresOrderNulls', () => {
     it('renders ORDER BY on the key and on a NOT NULL column without NULLS, a nullable column with it; installs once', () => {
         const { SELECT } = cds.ql;
         expect(installPostgresOrderNulls()).toBe(true);
+        const installed = PostgresService.CQN2SQL.prototype._orderBy;
         expect(installPostgresOrderNulls()).toBe(true);
+        expect(PostgresService.CQN2SQL.prototype._orderBy).toBe(installed);
         const render = renderer();
         expect(render(SELECT.from('t.Blocks').orderBy('ID').limit(1))).toBe('FROM t_Blocks as "$b" ORDER BY "$b".ID ASC LIMIT $1');
         expect(render(SELECT.from('t.Blocks').orderBy('height desc').limit(1))).toBe('FROM t_Blocks as "$b" ORDER BY "$b".height DESC LIMIT $1');

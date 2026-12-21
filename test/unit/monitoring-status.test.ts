@@ -1,34 +1,19 @@
-/**
- * srv/monitoring/status.ts: the builders behind BOTH the OData status
- * functions and the plain /health, /ready and /metrics routes, plus
- * getRuntimeInfo and getWorkerStatus.
- */
+/** srv/monitoring/status.ts: the builders behind the OData status functions, getRuntimeInfo and getWorkerStatus. */
 
-const selectOneWhereSpy = vi.hoisted(() => vi.fn());
-const selectColumnsWhereSpy = vi.hoisted(() => vi.fn());
 const mockDbRun = vi.hoisted(() => vi.fn());
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
-        log: (() => {
-            const _c: Record<string, any> = {};
-            return (name: string) => (_c[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })(),
+        log: mockedCdsLog(),
         env: { requires: { nightgate: {} } },
         ql: {
             SELECT: {
                 // The oldest pending job is read with .columns().where().orderBy().
-                one: { from: vi.fn().mockReturnValue({ where: selectOneWhereSpy, columns: () => ({ where: () => ({ orderBy: vi.fn() }) }) }) },
+                one: { from: vi.fn().mockReturnValue({ where: vi.fn(), columns: () => ({ where: () => ({ orderBy: vi.fn() }) }) }) },
                 // The job gauges aggregate in SQL: .columns().where().groupBy().
                 from: vi.fn().mockReturnValue({
-                    columns: vi.fn().mockReturnValue({
-                        where: (...args: unknown[]) => {
-                            selectColumnsWhereSpy(...args);
-                            return { groupBy: vi.fn() };
-                        }
-                    })
+                    columns: vi.fn().mockReturnValue({ where: () => ({ groupBy: vi.fn() }) })
                 })
             }
         }
@@ -80,6 +65,7 @@ vi.mock('../../srv/utils/nightgate-config', () => ({
     resolveEffectiveProvingMode: () => 'wasm'
 }));
 
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach } from 'vitest';
 import { recordDustCollapseSample, __resetDustCollapseStatsForTests } from '../../srv/midnight/dust-collapse-stats';
 import {
@@ -221,10 +207,8 @@ describe('buildReadiness', () => {
     });
 
     it('is NOT ready when initialisation failed, even with the crawler disabled', async () => {
-        // An un-migrated database makes the schema preflight put NIGHTGATE
-        // offline, while a plain SELECT on the old SyncState table still
-        // succeeds. Without the initialisation check the process would take
-        // traffic with submission and sessions never wired up.
+        // A database without the current schema leaves the server offline, while a plain SELECT on SyncState still works.
+        // Without the check for a finished start, traffic would reach a server whose submission side never started.
         mockRuntimeConfig.mockReturnValue({ crawlerConfig: { enabled: false } });
         mockGetStatus.mockReturnValue({
             initialized: false,
@@ -254,11 +238,8 @@ describe('buildReadiness', () => {
     });
 
     it('is NOT ready while the process has not finished initialising', async () => {
-        // The startup phase, SKIP_AUTO_INIT, a server without a network
-        // and the state after shutdown() all look like mode 'idle'.
-        // None of them can serve, so the load-bearing bit is `initialized`,
-        // not the mode: a successful crawler-less start publishes
-        // initialized:true with the very same 'idle'.
+        // The start phase, SKIP_AUTO_INIT, a server without a network and the state after shutdown() all report mode 'idle'.
+        // None of them can serve. A finished start without the crawler reports 'idle' as well, so `initialized` decides.
         mockRuntimeConfig.mockReturnValue({ crawlerConfig: { enabled: false } });
         mockGetStatus.mockReturnValue({ initialized: false, mode: 'idle' } as any);
         mockDbRun.mockResolvedValueOnce({ syncStatus: 'stopped' });
@@ -270,10 +251,8 @@ describe('buildReadiness', () => {
     });
 
     it('is NOT ready when initialize() finished but went offline', async () => {
-        // The gap between the two guards: a failed crawler start or a failed
-        // submission bootstrap still sets initialized = true and then reports
-        // mode 'offline'. Checking only the flag passed those; checking only
-        // the mode passed the never-initialised ones.
+        // A failed crawler start or a failed submission start sets initialized and then reports mode 'offline'.
+        // So readiness checks both the flag and the mode.
         mockRuntimeConfig.mockReturnValue({ crawlerConfig: { enabled: false } });
         mockGetStatus.mockReturnValue({
             initialized: true,
@@ -288,6 +267,17 @@ describe('buildReadiness', () => {
         expect((readiness.runtimeWarnings as string[]).join(' ')).toContain('submission pipeline');
     });
 
+    it('names the crawler when its start was the only thing that failed, without the error text', async () => {
+        mockGetStatus.mockReturnValue({
+            initialized: true, mode: 'offline', crawlerOnly: true, lastError: 'connect ECONNREFUSED 127.0.0.1:9944'
+        } as any);
+        mockDbRun.mockResolvedValueOnce({ syncStatus: 'stopped' });
+
+        const warnings = ((await buildReadiness(db)).runtimeWarnings as string[]).join(' ');
+        expect(warnings).toContain('not initialized: the crawler failed to start');
+        expect(warnings).not.toContain('ECONNREFUSED');
+    });
+
     it('reports the phase: catching_up while the crawler syncs, ready once it is synced', async () => {
         mockDbRun.mockResolvedValueOnce({ syncStatus: 'syncing', lastIndexedAt: new Date().toISOString() });
         expect(await buildReadiness(db)).toMatchObject({ ready: true, phase: 'catching_up' });
@@ -300,7 +290,7 @@ describe('buildReadiness', () => {
     });
 
     it('never says ready in the phase while a check fails: degraded', async () => {
-        mockDbRun.mockRejectedValueOnce(new Error('ResourceRequest timed out'));
+        mockDbRun.mockRejectedValueOnce(new Error('Pool resource could not be acquired within 30s'));
         expect(await buildReadiness(db)).toMatchObject({ ready: false, phase: 'degraded' });
         // Synced crawler, but the node went quiet: the node check fails.
         mockNodeHead.mockReturnValue(headReading({ askedAt: Date.now() - 2 * MIN }));
@@ -393,7 +383,7 @@ describe('buildReadiness', () => {
     it('is ready while the sponsor pool warms, even when the database read fails or the crawler is behind', async () => {
         // A warming start saturates the thread; a probe that fails on a slow read would restart it into the same warm-up.
         mockPrewarm.mockReturnValue({ running: true, total: 3, warmed: 1, failed: 0, startedAt: null, finishedAt: null });
-        mockDbRun.mockRejectedValueOnce(new Error('ResourceRequest timed out'));
+        mockDbRun.mockRejectedValueOnce(new Error('Pool resource could not be acquired within 30s'));
         const readiness = await buildReadiness(db);
         expect(readiness).toMatchObject({ ready: true, phase: 'warming' });
         expect(readiness.checks).toMatchObject({ database: false });
@@ -403,17 +393,13 @@ describe('buildReadiness', () => {
     });
 
     it('gives up on a hanging database read after NIGHTGATE_READINESS_DB_TIMEOUT_MS and reports database: false', async () => {
-        process.env.NIGHTGATE_READINESS_DB_TIMEOUT_MS = '100';
-        try {
-            mockDbRun.mockReturnValueOnce(new Promise(() => undefined));
-            const started = Date.now();
-            const readiness = await buildReadiness(db);
-            expect(Date.now() - started).toBeLessThan(2000);
-            expect(readiness.ready).toBe(false);
-            expect(readiness.checks).toMatchObject({ database: false });
-        } finally {
-            delete process.env.NIGHTGATE_READINESS_DB_TIMEOUT_MS;
-        }
+        vi.stubEnv('NIGHTGATE_READINESS_DB_TIMEOUT_MS', '100');
+        mockDbRun.mockReturnValueOnce(new Promise(() => undefined));
+        const started = Date.now();
+        const readiness = await buildReadiness(db);
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(readiness.ready).toBe(false);
+        expect(readiness.checks).toMatchObject({ database: false });
     });
 
     it('is ready after a successful crawler-less start, which also reports idle', async () => {
@@ -455,8 +441,8 @@ describe('buildMetricsText', () => {
         const text = await buildMetricsText(db);
         expect(text).toContain('odatano_nightgate_wallet_worker_running 0');
         expect(text).toContain('odatano_nightgate_wallet_worker_inflight_rpcs 3');
-        expect(text).toContain('odatano_nightgate_wallet_worker_exits 2');
-        expect(text).toContain('odatano_nightgate_wallet_worker_rotations 0');
+        expect(text).toContain('odatano_nightgate_wallet_worker_exits_total 2');
+        expect(text).toContain('odatano_nightgate_wallet_worker_rotations_total 0');
     });
 
     it('carries the event-loop lag of the last window', async () => {
@@ -540,10 +526,8 @@ describe('buildRuntimeInfo', () => {
     });
 
     it('flags a digest the process loaded but no longer matches on disk', async () => {
-        // The exact failure this endpoint exists to explain. The per-alias
-        // digest cache keeps serving the LOADED generation, while
-        // resolveContract recomputes uncached and refuses every job, so
-        // reporting only the cached value would hide it completely.
+        // The digest cache keeps answering the loaded generation, while resolveContract computes it again and refuses every job.
+        // The cached value alone would hide that.
         mockListContracts.mockReturnValue(['attestation-vault']);
         mockGetRegistration.mockReturnValue({ privateStateId: 'ps' });
         mockGetDigest.mockReturnValue('loaded-generation');
@@ -568,9 +552,9 @@ describe('buildRuntimeInfo', () => {
         expect(contracts[0].digestError).toContain('Cannot find module');
     });
 
-    it('survives a layout where the package version cannot be read', async () => {
+    it('reports the version of package.json', async () => {
         mockListContracts.mockReturnValue([]);
-        expect(typeof (await buildRuntimeInfo()).version).toBe('string');
+        expect((await buildRuntimeInfo()).version).toBe(JSON.parse(readFileSync('package.json', 'utf8')).version);
     });
 
     it('reports node null while no crawler runs', async () => {
@@ -631,10 +615,8 @@ describe('buildWorkerStatus', () => {
     });
 
     it('counts a resident facade that never reported progress', () => {
-        // The worker only pushes a progress snapshot while a sync WAIT runs, so
-        // a facade restored from persisted state at the tip reports none at
-        // all. Counting snapshots alone would report `facadeCount: 0` for a
-        // warm, sponsoring pool.
+        // The worker pushes a progress snapshot only while a sync wait runs. A facade restored at the tip has none,
+        // so counting snapshots would report no facades for a warm sponsor pool.
         mockWorkerStatus.mockReturnValue({ ...WORKER, facades: [] });
         mockListFacades.mockReturnValue(['acct-restored']);
         try {

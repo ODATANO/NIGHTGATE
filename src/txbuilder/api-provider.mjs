@@ -1,10 +1,10 @@
 // A midnight-js PublicDataProvider that reads the chain through the NIGHTGATE API, for a builder that never submits itself.
-// SPDX-License-Identifier: Apache-2.0
 
 import { createRequire } from 'node:module';
 import { connect } from '../sdk/client.mjs';
 
 const require = createRequire(import.meta.url);
+const { bareHex } = require('../../srv/utils/hex-patterns.js');
 const { deriveIndexerWsUrl } = require('../../srv/utils/indexer-url.js');
 const { indexerQuery, IndexerHttpError, IndexerQueryError } = require('../../srv/utils/indexer-graphql.js');
 
@@ -25,6 +25,15 @@ export function gatewayIndexerUrls(api) {
     const http = new URL(`${baseUrl.replace(/\/+$/, '')}/indexer/api/v4/graphql`);
     http.searchParams.set('key', token);
     return { indexerHttpUrl: http.toString(), indexerWsUrl: deriveIndexerWsUrl(http.toString()) };
+}
+
+/** The indexer a wallet syncs from: the two URLs given, else the gateway's lane for `api`. `who` names the caller in the error. */
+export function indexerUrlsFor(opts, who) {
+    const { indexerHttpUrl, indexerWsUrl } = opts ?? {};
+    if (indexerHttpUrl && indexerWsUrl) return { indexerHttpUrl, indexerWsUrl };
+    const lane = gatewayIndexerUrls(opts?.api);
+    if (!lane) throw new Error(`${who}: indexerHttpUrl and indexerWsUrl are required, or api as the connect() options with a gateway key (token: oda_…), which syncs through the gateway`);
+    return lane;
 }
 
 /**
@@ -54,14 +63,27 @@ export function buildOnlySubmissionService() {
 // The SDK's status names for the server's result status.
 const TX_STATUS = { SUCCESS: 'SucceedEntirely', PARTIAL_SUCCESS: 'FailFallible', FAILURE: 'FailEntirely' };
 
-const bareHash = (hash) => String(hash).replace(/^0x/i, '').toLowerCase();
-
 const toBytes = (base64) => new Uint8Array(Buffer.from(base64, 'base64'));
 
 function heightOf(config) {
     if (config == null) return null;
     if (config.type === 'blockHeight') return Number(config.blockHeight);
     throw new Error(`the NIGHTGATE API serves contract state by block height, not by ${String(config.type)}`);
+}
+
+// The ledger that wrote a transaction decodes it. Each one is loaded with the first record of its era.
+const LEDGERS = { v8: () => import('@midnightntwrk/ledger-v8'), v9: () => import('@midnightntwrk/ledger-v9') };
+
+/** The identifiers of a sealed transaction, and the one the SDK names a deploy by: the one at the position of the contract's action. */
+async function deployIdentifiers(sealed, address) {
+    const { Transaction } = await LEDGERS[sealed.era]();
+    const tx = sealed.deserialize({ [sealed.era]: Transaction });
+    const identifiers = Array.from(tx.identifiers(), String);
+    if (identifiers.length === 0) throw new Error(`the ledger transaction of the deploy of contract ${address} carries no identifier`);
+    const actions = [...(tx.intents ?? [])].sort(([a], [b]) => a - b).flatMap(([, intent]) => intent.actions);
+    const position = actions.findIndex((action) => action.address === bareHex(address));
+    // A transaction with fewer identifiers than actions has none at that position. Any identifier names the transaction.
+    return { identifiers, txId: identifiers[position] ?? identifiers[0] };
 }
 
 const notInBuildOnly = (method) => () => {
@@ -148,14 +170,14 @@ export function apiPublicDataProvider({ client, mjTypes, mjUtils, mjProtocol, pr
         const block = await readBlock(height);
         if (!block) return null;
         // midnight-js passes the hash on as the circuit's parent block hash: 64 hex characters, no prefix.
-        const info = { hash: bareHash(block.hash), height: Number(block.height), protocolVersion: Number(block.protocolVersion ?? protocolVersion) };
+        const info = { hash: bareHex(block.hash), height: Number(block.height), protocolVersion: Number(block.protocolVersion ?? protocolVersion) };
         blockHeights.set(info.hash, info);
         if (height == null) latestPin = info.hash;
         return info;
     }
     const heightAt = (config) => {
         if (config?.type !== 'blockHash') return heightOf(config);
-        const hash = bareHash(config.blockHash);
+        const hash = bareHex(config.blockHash);
         if (hash === latestPin) return null;
         const known = blockHeights.get(hash);
         if (known === undefined) throw new Error(`the NIGHTGATE API reads by height; block ${config.blockHash} was not handed out by queryBlock`);
@@ -163,7 +185,7 @@ export function apiPublicDataProvider({ client, mjTypes, mjUtils, mjProtocol, pr
     };
 
     // A read is dated by the block it was pinned to, when one was handed out. The bytes carry the era that wrote them.
-    const datedBy = (config) => (config?.type === 'blockHash' ? blockHeights.get(bareHash(config.blockHash))?.protocolVersion : undefined) ?? protocolVersion;
+    const datedBy = (config) => (config?.type === 'blockHash' ? blockHeights.get(bareHex(config.blockHash))?.protocolVersion : undefined) ?? protocolVersion;
 
     const contractState = async (address, config, retryMs) => {
         const snapshot = await snapshotAt(address, heightAt(config), retryMs);
@@ -189,7 +211,7 @@ export function apiPublicDataProvider({ client, mjTypes, mjUtils, mjProtocol, pr
         async queryBlock(config) {
             if (config?.type === 'blockHash') {
                 heightAt(config);
-                const hash = bareHash(config.blockHash);
+                const hash = bareHex(config.blockHash);
                 return { hash, ...blockHeights.get(hash) };
             }
             const height = heightOf(config);
@@ -224,12 +246,13 @@ export function apiPublicDataProvider({ client, mjTypes, mjUtils, mjProtocol, pr
             if (!tx) throw new Error(`the NIGHTGATE server holds no ledger transaction for the deploy of contract ${address}`);
             const deployVersion = Number.isInteger(deploy.protocolVersion) ? deploy.protocolVersion : protocolVersion;
             const era = mjProtocol.versionOfRecord({ protocolVersion: deployVersion });
+            const sealed = mjTypes.LedgerTransaction.fromBytes(era, 'Finalized', toBytes(tx));
             return {
                 era,
-                tx: mjTypes.LedgerTransaction.fromBytes(era, 'Finalized', toBytes(tx)),
+                tx: sealed,
                 status: TX_STATUS[deploy.status] ?? deploy.status ?? undefined,
-                txId: deploy.txId,
-                identifiers: deploy.identifiers,
+                // The server hands out no identifiers, so they are read from the transaction itself.
+                ...(await deployIdentifiers(sealed, address)),
                 txHash: deploy.txHash ?? deploy.extrinsicHash,
                 blockHeight: deploy.blockHeight,
                 blockHash: deploy.blockHash,

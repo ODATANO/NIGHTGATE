@@ -1,27 +1,17 @@
 // Stores a contract's private state in the CAP database instead of the SDK's LevelDB store.
-// Exports have the shape midnight-js writes, so they move between this store and a midnight-js app.
 // One instance serves one account, its contracts are reached through `forContract`.
 
-import crypto from 'crypto';
 import type { SuperJSON } from 'superjson';
-import { NightgateError } from '../utils/errors';
 import cds from '@sap/cds';
-const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
-import { StorageEncryption, extractEncryptedComponents } from '../utils/storage-encryption';
-import {
-    PRIVATE_STATE_EXPORT, MAX_EXPORT_SIGNING_KEYS, InvalidExportFormatError, buildSigningKeyExport, openExport, openSigningKeyExport,
-    readStoredSigningKey, sealExport, validateExportPassword, type SigningKey
-} from '../utils/export-file';
+import { StorageEncryption, extractEncryptedComponents, stableSalt } from '../utils/storage-encryption';
+import { readStoredSigningKey, type SigningKey } from '../utils/export-file';
 import { DEK_SCHEME } from '../submission/account-keys';
 import { PrivateStates, ContractSigningKeys, type PrivateState, type ContractSigningKey } from '#cds-models/midnight';
 import type { DbRunner } from '../utils/db-types';
 import { bareHex } from '../utils/hex-patterns';
-import type {
-    ContractPrivateStates, ExportPrivateStatesOptions, ExportSigningKeysOptions, ImportPrivateStatesOptions, ImportPrivateStatesResult,
-    ImportSigningKeysOptions, ImportSigningKeysResult, PrivateStateExport, PrivateStateId, PrivateStateProvider, SigningKeyExport
-} from '@midnightntwrk/midnight-js-types';
+import type { ContractPrivateStates, PrivateStateId, PrivateStateProvider } from '@midnightntwrk/midnight-js-types';
 
-const MAX_EXPORT_STATES = 10_000;
+const { SELECT, INSERT, UPDATE, DELETE } = cds.ql;
 
 type ContractAddress = string;
 
@@ -52,10 +42,9 @@ async function decodeState(stored: string): Promise<unknown> {
     return stored.startsWith(STATE_PREFIX) ? (await stateCodec()).parse(stored.slice(STATE_PREFIX.length)) : JSON.parse(stored);
 }
 
-export class ImportConflictError extends NightgateError {
-    constructor(conflictCount: number) {
-        super('PRIVATE_STATE_IMPORT_CONFLICT', `Import aborted: ${conflictCount} conflict(s) detected and conflictStrategy is 'error'`);
-    }
+/** The interface of midnight-js asks for export and import. This store moves no state and no key in or out. */
+function noExchange(method: string): never {
+    throw new Error(`private-state '${method}' is not available: this store has no export and no import`);
 }
 
 export interface CapDbPrivateStateProviderConfig {
@@ -67,23 +56,19 @@ export interface CapDbPrivateStateProviderConfig {
 
 const PRIVATE_STATE_SALT_LABEL = 'nightgate-private-state-salt-v1';
 
-/** Same account and password give the same salt, so a row's salt shows which password wrote it. */
 export function privateStateStableSalt(accountId: string, password: string): Buffer {
-    return crypto
-        .createHash('sha256')
-        .update(`${password}|${accountId}|${PRIVATE_STATE_SALT_LABEL}`)
-        .digest();
+    return stableSalt(accountId, password, PRIVATE_STATE_SALT_LABEL);
 }
 
 /** The account whose rows move, and its password. Without a password nothing can be read, and every row stays. */
-export interface StoredRowPasswords { accountId: string; password?: string }
+export interface PrivateRowsSource { accountId: string; password?: string }
 
 /** Moves an account's private states and signing keys to another account and encrypts them with its password.
  *  A row the target already has stays, and so does a row that cannot be read. Returns how many rows moved and stayed. */
 export async function movePrivateRows(
-    db: DbRunner, from: StoredRowPasswords, to: { accountId: string; password: string }
+    db: DbRunner, from: PrivateRowsSource, to: { accountId: string; password: string }
 ): Promise<{ moved: number; left: number }> {
-    const readers = new Map<string, Promise<StorageEncryption>>();
+    let reader: Promise<StorageEncryption> | undefined;
     let writer: Promise<StorageEncryption> | undefined;
     const rewritten = async (ciphertext: string | null | undefined): Promise<string | null> => {
         if (!ciphertext) return null;
@@ -91,8 +76,7 @@ export async function movePrivateRows(
         try { salt = extractEncryptedComponents(Buffer.from(ciphertext, 'base64')).salt; } catch { return null; }
         const password = from.password;
         if (!password || !privateStateStableSalt(from.accountId, password).equals(salt)) return null;
-        let reader = readers.get(password);
-        if (!reader) readers.set(password, reader = StorageEncryption.createAsync(password, salt));
+        reader ??= StorageEncryption.createAsync(password, salt);
         let plain: string;
         try { plain = (await reader).decrypt(ciphertext); } catch { return null; }
         writer ??= StorageEncryption.createAsync(to.password, privateStateStableSalt(to.accountId, to.password));
@@ -127,7 +111,7 @@ export async function movePrivateRows(
                 () => db.run(DELETE.from(ContractSigningKeys).where({ accountId: from.accountId, ...key })));
         }
     } finally {
-        for (const key of [...readers.values(), writer]) void key?.then(k => k.clear(), () => undefined);
+        for (const key of [reader, writer]) void key?.then(k => k.clear(), () => undefined);
     }
     return { moved, left };
 }
@@ -152,8 +136,8 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
             get: (privateStateId) => this.get(contractAddress, privateStateId),
             remove: (privateStateId) => this.remove(contractAddress, privateStateId),
             clear: () => this.clear(contractAddress),
-            exportPrivateStates: (options) => this.exportPrivateStates(contractAddress, options),
-            importPrivateStates: (exportData, options) => this.importPrivateStates(contractAddress, exportData, options)
+            exportPrivateStates: () => noExchange('exportPrivateStates'),
+            importPrivateStates: () => noExchange('importPrivateStates')
         };
     }
 
@@ -165,7 +149,7 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
     private async set(contractAddress: ContractAddress, privateStateId: PSI, state: PS): Promise<void> {
         const enc = await this.getEncryption();
         const ciphertext = enc.encrypt(await encodeState(state));
-        await this.upsertPrivateState(contractAddress, privateStateId, ciphertext);
+        await this.upsert(PrivateStates, { contractAddress, privateStateId }, ciphertext);
     }
 
     private async get(contractAddress: ContractAddress, privateStateId: PSI): Promise<PS | null> {
@@ -203,7 +187,7 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
     async setSigningKey(address: ContractAddress, signingKey: SigningKey): Promise<void> {
         const enc = await this.getEncryption();
         const ciphertext = enc.encrypt(JSON.stringify(signingKey));
-        await this.upsertSigningKey(address, ciphertext);
+        await this.upsert(ContractSigningKeys, { contractAddress: bareHex(address) }, ciphertext);
     }
 
     async getSigningKey(address: ContractAddress): Promise<SigningKey | null> {
@@ -235,120 +219,12 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
         );
     }
 
-    private async exportPrivateStates(contractAddress: ContractAddress, options?: ExportPrivateStatesOptions): Promise<PrivateStateExport> {
-        const maxStates = options?.maxStates ?? MAX_EXPORT_STATES;
-
-        const db = await this.getDb();
-        const rows: Array<{ privateStateId: string; ciphertext: string }> = await db.run(
-            SELECT.from(PrivateStates)
-                .columns('privateStateId', 'ciphertext')
-                .where({ accountId: this.config.accountId, contractAddress })
-        ) || [];
-
-        if (rows.length > maxStates) {
-            throw new InvalidExportFormatError(`Too many states to export (${rows.length}). Maximum allowed: ${maxStates}`);
-        }
-
-        // midnight-js exports each state as the serializer's text.
-        const states: Record<string, string> = {};
-        const serializer = await stateCodec();
-        for (const r of rows) {
-            const stored = await this.decryptStored(r.ciphertext);
-            states[r.privateStateId] = serializer.stringify(await decodeState(stored));
-        }
-
-        return sealExport(PRIVATE_STATE_EXPORT, states, options?.password ?? await this.getStoragePassword());
+    exportSigningKeys(): never {
+        return noExchange('exportSigningKeys');
     }
 
-    private async importPrivateStates(contractAddress: ContractAddress, exportData: PrivateStateExport, options?: ImportPrivateStatesOptions): Promise<ImportPrivateStatesResult> {
-        const conflictStrategy = options?.conflictStrategy ?? 'error';
-        const maxStates = options?.maxStates ?? MAX_EXPORT_STATES;
-
-        if (options?.password !== undefined) validateExportPassword(options.password);
-        const { payload, entries: states } = await openExport(PRIVATE_STATE_EXPORT, exportData, options?.password ?? await this.getStoragePassword(), maxStates);
-        const stateIds = Object.keys(states);
-
-        if (conflictStrategy === 'error') {
-            let conflictCount = 0;
-            for (const id of stateIds) {
-                const existing = await this.get(contractAddress, id as PSI);
-                if (existing !== null) conflictCount++;
-            }
-            if (conflictCount > 0) throw new ImportConflictError(conflictCount);
-        }
-
-        // An export that names its time holds each state as the serializer's text. An older one has no time and holds the state itself.
-        const serializer = await stateCodec();
-        const serialized = typeof payload.exportedAt === 'string';
-        const incoming = new Map<string, unknown>();
-        for (const id of stateIds) {
-            const value = states[id];
-            try {
-                incoming.set(id, serialized ? serializer.parse(String(value)) : value);
-            } catch {
-                throw new InvalidExportFormatError('Invalid private state value');
-            }
-        }
-
-        let imported = 0, skipped = 0, overwritten = 0;
-        const enc = await this.getEncryption();
-        for (const id of stateIds) {
-            const existing = await this.get(contractAddress, id as PSI);
-            const isConflict = existing !== null;
-            if (isConflict && conflictStrategy === 'skip') { skipped++; continue; }
-            const ciphertext = enc.encrypt(await encodeState(incoming.get(id)));
-            await this.upsertPrivateState(contractAddress, id, ciphertext);
-            if (isConflict) overwritten++; else imported++;
-        }
-        return { imported, skipped, overwritten };
-    }
-
-    async exportSigningKeys(options?: ExportSigningKeysOptions): Promise<SigningKeyExport> {
-        const maxKeys = options?.maxKeys ?? MAX_EXPORT_SIGNING_KEYS;
-        const db = await this.getDb();
-        const rows: Array<{ contractAddress: string; ciphertext: string }> = await db.run(
-            SELECT.from(ContractSigningKeys)
-                .columns('contractAddress', 'ciphertext')
-                .where({ accountId: this.config.accountId })
-        ) || [];
-        if (rows.length > maxKeys) {
-            throw new InvalidExportFormatError(`Too many signing keys to export (${rows.length}). Maximum allowed: ${maxKeys}`);
-        }
-
-        const keys: Record<string, SigningKey> = {};
-        for (const r of rows) {
-            keys[r.contractAddress] = readStoredSigningKey(await this.decryptStored(r.ciphertext), r.contractAddress);
-        }
-        return buildSigningKeyExport(keys, options?.password ?? await this.getStoragePassword());
-    }
-
-    async importSigningKeys(exportData: SigningKeyExport, options?: ImportSigningKeysOptions): Promise<ImportSigningKeysResult> {
-        const conflictStrategy = options?.conflictStrategy ?? 'error';
-        const maxKeys = options?.maxKeys ?? MAX_EXPORT_SIGNING_KEYS;
-
-        if (options?.password !== undefined) validateExportPassword(options.password);
-        const incoming = await openSigningKeyExport(exportData, options?.password ?? await this.getStoragePassword(), maxKeys);
-        const addresses = Object.keys(incoming);
-
-        if (conflictStrategy === 'error') {
-            let conflictCount = 0;
-            for (const a of addresses) {
-                if (await this.getSigningKey(a) !== null) conflictCount++;
-            }
-            if (conflictCount > 0) throw new ImportConflictError(conflictCount);
-        }
-
-        let imported = 0, skipped = 0, overwritten = 0;
-        const enc = await this.getEncryption();
-        for (const a of addresses) {
-            const existing = await this.getSigningKey(a);
-            const isConflict = existing !== null;
-            if (isConflict && conflictStrategy === 'skip') { skipped++; continue; }
-            const ciphertext = enc.encrypt(JSON.stringify(incoming[a]));
-            await this.upsertSigningKey(a, ciphertext);
-            if (isConflict) overwritten++; else imported++;
-        }
-        return { imported, skipped, overwritten };
+    importSigningKeys(): never {
+        return noExchange('importSigningKeys');
     }
 
     private async getDb(): Promise<DbRunner> {
@@ -365,7 +241,7 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
         return pw;
     }
 
-    /** Fixed salt, because each submission has its own provider and must read what another wrote. Exports get a random salt.
+    /** Fixed salt, because each submission has its own provider and must read what another wrote.
      *  The key is derived off the event loop: this runs on the server thread for every submission. */
     private getEncryption(): Promise<StorageEncryption> {
         if (!this.encryptionPromise) {
@@ -383,48 +259,17 @@ export class CapDbPrivateStateProvider<PSI extends PrivateStateId = PrivateState
         return (await this.getEncryption()).decrypt(ciphertext);
     }
 
-    private async upsertPrivateState(contractAddress: string, privateStateId: string, ciphertext: string): Promise<void> {
+    private upsert(entity: typeof PrivateStates, key: { contractAddress: string; privateStateId: string }, ciphertext: string): Promise<void>;
+    private upsert(entity: typeof ContractSigningKeys, key: { contractAddress: string }, ciphertext: string): Promise<void>;
+    private async upsert(entity: typeof PrivateStates | typeof ContractSigningKeys, key: { contractAddress: string; privateStateId?: string }, ciphertext: string): Promise<void> {
         const db = await this.getDb();
         const now = new Date().toISOString();
-        const existing = await db.run(
-            SELECT.one.from(PrivateStates).where({
-                accountId: this.config.accountId, contractAddress, privateStateId
-            })
-        );
-        if (existing) {
-            await db.run(
-                UPDATE.entity(PrivateStates)
-                    .set({ ciphertext, keyScheme: DEK_SCHEME, updatedAt: now })
-                    .where({ accountId: this.config.accountId, contractAddress, privateStateId })
-            );
+        const row = { accountId: this.config.accountId, ...key };
+        const written = { ciphertext, keyScheme: DEK_SCHEME, updatedAt: now };
+        if (await db.run(SELECT.one.from(entity).where(row))) {
+            await db.run(UPDATE.entity(entity).set(written).where(row));
         } else {
-            await db.run(INSERT.into(PrivateStates).entries({
-                accountId: this.config.accountId, contractAddress, privateStateId,
-                ciphertext, keyScheme: DEK_SCHEME, createdAt: now, updatedAt: now
-            }));
-        }
-    }
-
-    private async upsertSigningKey(given: string, ciphertext: string): Promise<void> {
-        const contractAddress = bareHex(given);
-        const db = await this.getDb();
-        const now = new Date().toISOString();
-        const existing = await db.run(
-            SELECT.one.from(ContractSigningKeys).where({
-                accountId: this.config.accountId, contractAddress
-            })
-        );
-        if (existing) {
-            await db.run(
-                UPDATE.entity(ContractSigningKeys)
-                    .set({ ciphertext, keyScheme: DEK_SCHEME, updatedAt: now })
-                    .where({ accountId: this.config.accountId, contractAddress })
-            );
-        } else {
-            await db.run(INSERT.into(ContractSigningKeys).entries({
-                accountId: this.config.accountId, contractAddress,
-                ciphertext, keyScheme: DEK_SCHEME, createdAt: now, updatedAt: now
-            }));
+            await db.run(INSERT.into(entity).entries({ ...row, ...written, createdAt: now }));
         }
     }
 }

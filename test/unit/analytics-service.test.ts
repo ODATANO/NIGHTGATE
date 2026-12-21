@@ -1,22 +1,14 @@
-/**
- * NightgateAnalyticsService Tests
- *
- * Verify aggregation functions return correct counts and averages.
- */
+/** The handlers of NightgateAnalyticsService against a mocked database. */
 
 const mockDbRun = vi.hoisted(() => (vi.fn()));
 const mockDbConnect = vi.hoisted(() => (vi.fn().mockResolvedValue({ run: mockDbRun })));
 
 const registeredHandlers: Record<string, Function> = vi.hoisted(() => ({}));
 
-vi.mock('@sap/cds', () => {
+vi.mock('@sap/cds', async () => {
+    const { mockedCdsLog, mockedApplicationService } = await vi.importActual<typeof import('../fixtures/cds-mock')>('../fixtures/cds-mock');
     const cds: any = {
-        log: (() => {
-            const _c: Record<string, any> = {};
-            return (name: string) => (_c[name] ??= {
-                info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn()
-            });
-        })(),
+        log: mockedCdsLog(),
         connect: { to: mockDbConnect },
         ql: {
             SELECT: {
@@ -27,14 +19,7 @@ vi.mock('@sap/cds', () => {
                 }
             }
         },
-        ApplicationService: class {
-            before() { /* the hex input hook; its own tests boot the services */ }
-            after() { /* the 64-bit result form; its own tests boot the services */ }
-            on(event: string, handler: Function) {
-                registeredHandlers[event] = handler;
-            }
-            async init() {}
-        }
+        ApplicationService: mockedApplicationService(registeredHandlers)
     };
     cds.default = cds;
     return cds;

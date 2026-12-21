@@ -1,5 +1,4 @@
 // The integrity manifest compactc writes next to keys/ and zkir/. midnight-js verifies every key and zkir against it before proving.
-// SPDX-License-Identifier: Apache-2.0
 
 import fs from 'node:fs';
 import path from 'node:path';

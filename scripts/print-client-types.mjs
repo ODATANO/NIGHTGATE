@@ -15,21 +15,21 @@ export const END = '// answer-types:end';
 /** The server operations whose answer a client method hands out unchanged, by service. `Entity/name` is a bound function. */
 export const ANSWERS = {
     NightgateService: [
-        'Blocks/ledgerParametersAt', 'getGrantUsage',
+        'Blocks/ledgerParametersAt', 'ContractStates/stateAt', 'Transactions/byTxId', 'getJobStatus', 'getGrantUsage',
         'verifyAttestation', 'verifyPredicate', 'verifyDisclosure', 'verifyPredicateAttestation', 'verifyDocument', 'deriveTokenType',
         'prepareDocumentProof', 'prepareMembershipSet',
         'connectWallet', 'connectWalletForSigning', 'disconnectWallet', 'deriveWalletInfo', 'getWalletBalance', 'getWalletSyncProgress'
     ],
-    NightgateIndexerService: ['getHealth']
+    NightgateIndexerService: ['getHealth', 'getBoardStatus', 'getReceiptKey']
 };
 
-// A 64-bit integer and a decimal arrive as a JSON number, or as text where a number would lose digits.
+// The server answers a 64-bit integer and a decimal as text, as `IEEE754Compatible=true` on every answer says.
 const SCALARS = {
     'cds.Boolean': 'boolean',
     'cds.String': 'string', 'cds.LargeString': 'string', 'cds.UUID': 'string',
     'cds.Timestamp': 'string', 'cds.DateTime': 'string', 'cds.Date': 'string',
     'cds.Integer': 'number', 'cds.Int16': 'number', 'cds.Int32': 'number', 'cds.UInt8': 'number', 'cds.Double': 'number',
-    'cds.Integer64': 'number | string', 'cds.Decimal': 'number | string',
+    'cds.Integer64': 'string', 'cds.Decimal': 'string',
     'cds.Map': 'Record<string, unknown>'
 };
 

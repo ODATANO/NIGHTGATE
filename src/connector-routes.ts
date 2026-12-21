@@ -6,6 +6,7 @@ import type { Request, Response } from 'express';
 import { getNightgateConfig, getConfiguredNightgateNetwork, DEFAULT_NETWORK } from '../srv/utils/nightgate-config';
 import { getContractRegistration, listRegisteredContracts } from '../srv/submission/contract-registry';
 import { configString } from '../srv/utils/config';
+import { verifierCircuits } from '../srv/submission/prover-keys';
 import { ZK_ARTIFACT_MANIFEST_DIR, ZK_ARTIFACT_MANIFEST_FILE, hasZkArtifactManifest } from '../srv/submission/zk-artifact-manifest';
 
 // HTTP routes that browser apps use to load proving files and the contract list.
@@ -16,7 +17,7 @@ const ZK_FILE_RE = /^([A-Za-z0-9_]+\.(prover|verifier|zkir|bzkir)|manifest\.json
 // Prover keys are large, so a file is hashed again only when its mtime or size changes.
 const zkEtagCache = new Map<string, { mtimeMs: number; size: number; etag: string }>();
 
-export function zkFileEtag(absPath: string): string | null {
+function zkFileEtag(absPath: string): string | null {
     let stat: fs.Stats;
     try { stat = fs.statSync(absPath); } catch { return null; }
     const cached = zkEtagCache.get(absPath);
@@ -47,7 +48,7 @@ export function mountZkConfigRoute(app: RouteApp): void {
         res.setHeader('Cache-Control', 'public, no-cache');
         res.json({
             contract,
-            circuits: listContractCircuits(reg.zkConfigPath),
+            circuits: verifierCircuits(reg.zkConfigPath),
             files: {
                 keys: listZkFiles(reg.zkConfigPath, 'keys'),
                 zkir: listZkFiles(reg.zkConfigPath, 'zkir'),
@@ -86,15 +87,6 @@ export function mountZkConfigRoute(app: RouteApp): void {
     });
 }
 
-function listContractCircuits(zkConfigPath: string): string[] {
-    try {
-        return fs.readdirSync(path.join(zkConfigPath, 'keys'))
-            .filter(f => f.endsWith('.verifier'))
-            .map(f => f.slice(0, -'.verifier'.length))
-            .sort();
-    } catch { return []; }
-}
-
 // Lists registered contracts. Addresses are included only when set in the config.
 export function mountContractManifestRoute(app: RouteApp): void {
     app.get('/contract-manifest', (_req: Request, res: Response) => {
@@ -111,7 +103,7 @@ export function mountContractManifestRoute(app: RouteApp): void {
             const entry: Record<string, unknown> = {
                 name,
                 zkConfigBaseUrl: `${base}/zk-config/${name}`,
-                circuits: listContractCircuits(reg.zkConfigPath),
+                circuits: verifierCircuits(reg.zkConfigPath),
                 artifactHash: etag ? etag.replace(/"/g, '') : null
             };
             if (reg.package) entry.artifactRef = reg.package.name;

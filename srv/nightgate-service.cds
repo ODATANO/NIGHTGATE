@@ -1,4 +1,5 @@
 using {midnight} from '../db/schema';
+using { AttestationVerification, DisclosureVerification, PredicateVerification } from './verify-answers';
 using {
     BackgroundJobChainStatus, BackgroundJobKind, BackgroundJobStatus, BigInt, ClaimPredicate, ContentHashKind, DustAddr, GranteeBinding,
     Hex64, Hex64List, HexEncoded, HexList, HolderGrantStatus, Network, NumericPredicate, ReceiverAddr, SeedHex, ShieldedAddr,
@@ -75,15 +76,15 @@ service NightgateService {
         ledgerTransaction : String; // base64
     }
 
-    /** Where a transaction landed. `status` is null until the indexer supplement has the result. */
+    /** Where a transaction landed. `status` is null when the block's events name no outcome. `failedSegments` is empty until the indexer supplement ran. */
     type TransactionInclusion {
-        txId           : HexEncoded;
-        extrinsicHash  : Hex64;
+        txId           : HexEncoded not null;
+        extrinsicHash  : Hex64 not null;
         txHash         : Hex64;
-        blockHeight    : Integer64;
-        blockHash      : Hex64;
+        blockHeight    : Integer64 not null;
+        blockHash      : Hex64 not null;
         status         : TransactionResultStatus;
-        failedSegments : array of Integer;
+        failedSegments : array of Integer not null;
     }
 
     /** One counted budget of a grant. `max` null = no limit. */
@@ -104,23 +105,23 @@ service NightgateService {
     /** Most atoms of one token type a grant may move per UTC day through sponsored swaps, transfers and mints. */
     type ValueBudget {
         tokenType : Hex64;
-        amount    : BigInt; // decimal; atoms
+        amount    : BigInt; // atoms
     }
 
     /** One value budget of a grant as it stands today. */
     type ValueBudgetState {
         tokenType : Hex64;
-        max       : BigInt; // decimal; atoms
-        used      : BigInt; // decimal; atoms
+        max       : BigInt; // atoms
+        used      : BigInt; // atoms
         resetsAt  : Timestamp; // when `used` returns to 0
     }
 
     /** A statement of the instance about a landed job, signed with its receipt key (`getReceiptKey` on the indexer service). */
     type Receipt {
-        payload   : LargeString; // JSON; the signed bytes, keys sorted
-        signature : String; // hex; Ed25519 over the UTF-8 payload
-        publicKey : String; // hex; the instance's receipt key
-        algorithm : String; // ed25519
+        payload   : LargeString not null; // JSON; the signed bytes, keys sorted
+        signature : HexEncoded not null; // Ed25519 over the UTF-8 payload
+        publicKey : HexEncoded not null; // the instance's receipt key
+        algorithm : String not null; // ed25519
     }
 
     @readonly
@@ -146,13 +147,13 @@ service NightgateService {
 
     /** The state of a contract at a block. `state` and `zswapState` are base64. */
     type ContractStateSnapshot {
-        contractAddress  : HexEncoded;
+        contractAddress  : HexEncoded not null;
         height           : Integer64; // null if not known locally
         state            : LargeString;
         zswapState       : LargeString;
         stateHash        : Hex64;
         zswapStateHash   : Hex64;
-        source           : StateSource;
+        source           : StateSource not null;
         verified         : Boolean; // only for source indexer: the state matches the hash stored on chain
         blockHash        : Hex64; // the block the state comes from
         ledgerParameters : LargeString; // base64; in effect at the requested height, default the chain tip; null = not known to this server
@@ -192,7 +193,10 @@ service NightgateService {
     entity NightBalances         as projection on midnight.NightBalances
         excluding {
             dustAddress,
-            isDustRegistered
+            isDustRegistered,
+            firstSeenAt,
+            lastActivityAt,
+            lastUpdatedAt
         };
 
     // ---- Documents ----
@@ -228,10 +232,10 @@ service NightgateService {
     )                                                                         returns {
         verified       : Boolean not null;
         included       : Boolean not null;
-        stateChecked   : Boolean not null; // false means the answer comes from the local index, not from the contract state
-        anchoredTxHash : Hex64 not null;
+        stateChecked   : Boolean not null; // true = checked against the live contract state
+        anchoredTxHash : Hex64; // null = not anchored yet
         anchoredAt     : Timestamp;
-        payloadHash    : Hex64 not null; // the recorded hash; empty unless the given one matches
+        payloadHash    : Hex64; // null = the given hash does not match; the recorded hash
     };
 
     // ---- Zero-knowledge proofs about document fields ----
@@ -244,14 +248,17 @@ service NightgateService {
 
     // ---- Proof input types ----
 
+    /** How a document field enters the content root: as a scaled unsigned integer or as the digest of its exact string. */
+    type FieldKind : String enum {
+        uint;
+        bytes;
+    }
+
     /** A field of a document to make provable. Its position in the list is its slot. */
     type ProofField {
         field : String; // path into the document, dots descend; a top-level key containing dots wins
         @assert.range
-        kind  : String enum {
-            uint;
-            bytes;
-        }; // default uint
+        kind  : FieldKind; // default uint
         @assert.range: [1, 1000000000]
         scale : Integer; // uint only; default 1000
     }
@@ -260,11 +267,8 @@ service NightgateService {
     type PreparedField {
         field       : String;
         fieldKey    : Hex64;
-        kind        : String enum {
-            uint;
-            bytes;
-        };
-        value       : String; // decimal integer, scaled; uint only
+        kind        : FieldKind;
+        value       : BigInt; // scaled; uint only
         valueDigest : Hex64; // blake2b-256 of the exact string; bytes only
         salt        : Hex64;
         siblings    : Hex64List;
@@ -276,13 +280,13 @@ service NightgateService {
         fieldKey : Hex64;
         @assert.range: [0, 2]
         kind     : Integer; // 0 = uint, 1 = bytes, 2 = padding
-        scale    : String; // decimal integer; 0 for bytes and padding
+        scale    : BigInt; // 0 for bytes and padding
     }
 
     /** A document's private value of one slot. */
     type SlotOpening {
         present     : Boolean;
-        value       : String; // decimal integer, scaled; uint only
+        value       : BigInt; // scaled; uint only
         valueDigest : Hex64; // blake2b-256 of the exact string; bytes only
     }
 
@@ -324,7 +328,7 @@ service NightgateService {
         predicate              : ClaimPredicate;
         fieldKey               : Hex64;
         threshold              : BigInt;
-        unit                   : String;
+        unit                   : String(50); // null = none
         expectedDigest         : Hex64;
         setRoot                : Hex64;
         payloadHashB           : Hex64;
@@ -484,7 +488,7 @@ service NightgateService {
     function verifyPredicateAttestation(predicateAttestationId: UUID)         returns {
         verified       : Boolean not null;
         included       : Boolean not null;
-        stateChecked   : Boolean not null; // false means the answer comes from the local index, not from the contract state
+        stateChecked   : Boolean not null; // true = checked against the live contract state
         // What verifyPredicate needs to check the claim on chain.
         contractAddress : HexEncoded;
         attesterId      : Hex64;
@@ -493,7 +497,7 @@ service NightgateService {
         predicate       : ClaimPredicate;
         // Of the following, a field the predicate does not use is null.
         threshold       : BigInt; // lessOrEqual, greaterOrEqual
-        unit            : String; // lessOrEqual, greaterOrEqual; optional
+        unit            : String(50); // null = none; lessOrEqual, greaterOrEqual
         expectedDigest  : Hex64; // bytesEquality
         setRoot         : Hex64; // setMembership
         attesterIdB     : Hex64; // documentIntegrity, documentDiff
@@ -515,18 +519,7 @@ service NightgateService {
                                     schemaId: Hex64, // optional; must match the stored schema id
                                     contractName: String, // optional, default 'attestation-vault'
                                     network: Network // optional, default the server's network
-    )                                                                         returns {
-        verified          : Boolean not null;
-        attested          : Boolean not null; // the payload hash is attested
-        contentRootOk     : Boolean not null; // contentRoot matches
-        schemaOk          : Boolean not null; // schemaId matches
-        bindingRegistered : Boolean not null; // documentId belongs to this attester
-        attesterId        : Hex64 not null;
-        payloadHash       : Hex64 not null;
-        recordKey         : Hex64 not null; // the key the attestation is stored under on chain
-        documentId        : Hex64 not null;
-        blockHeight       : Integer64; // null = no indexer to read from; the answer holds at this block
-    };
+    )                                                                         returns AttestationVerification;
 
     /** Checks on chain whether a proof about a document field was recorded as true.
      * The inputs must be exactly those of the proof, otherwise the result is `verified: false`.
@@ -545,11 +538,7 @@ service NightgateService {
                                   k: Integer, // required for 'documentDiff'; minimum number of differing fields
                                   contractName: String, // optional, default 'attestation-vault'
                                   network: Network // optional, default the server's network
-    )                                                                         returns {
-        verified    : Boolean not null;
-        proven      : Boolean not null; // the proof is recorded on chain as true
-        blockHeight : Integer64; // null = no indexer to read from; the answer holds at this block
-    };
+    )                                                                         returns PredicateVerification;
 
     /** Checks on chain which disclosure level an attester has granted to `grantee` on a payload hash.
      * A revoked grant and a retracted attestation leave no grant.
@@ -562,12 +551,7 @@ service NightgateService {
                                    minLevel: Integer, // optional, default 0; the lowest level that counts as verified
                                    contractName: String, // optional, default 'attestation-vault'
                                    network: Network // optional, default the server's network
-    )                                                                         returns {
-        verified    : Boolean not null;
-        granted     : Boolean not null; // a grant for the grantee is recorded on chain
-        level       : Integer; // 0 public, 1 legitimate interest, 2 authority; null = no grant
-        blockHeight : Integer64; // null = no indexer to read from; the answer holds at this block
-    };
+    )                                                                         returns DisclosureVerification;
 
     // ---- Disclosure ----
 
@@ -711,7 +695,8 @@ service NightgateService {
                               circuit: String,
                               contractName: String,
                               sessionId: UUID,
-                              args: LargeString)                              returns {
+                              args: LargeString // JSON array
+    )                                                                         returns {
         jobId  : UUID;
         status : BackgroundJobStatus;
     };
@@ -719,7 +704,8 @@ service NightgateService {
     /** Pays the fee for a signed transaction built by someone else and submits it.
      * The sponsor only pays for contracts and circuits its policy allows. */
     action   sponsorFinalized(finalizedTxB64: LargeString,
-                                         idempotencyKey: String)              returns { // optional
+                                         idempotencyKey: String // optional
+    )                                                                         returns {
         jobId     : UUID;
         status    : BackgroundJobStatus;
         sessionId : UUID; // the session the job runs under
@@ -728,7 +714,8 @@ service NightgateService {
     /** Pays the fee for a signed transaction that is not yet sealed and submits it.
      * Such a transaction comes from the transaction builder with `bind: false`. One sponsor can pay several at once. */
     action   sponsorUnbound(unboundTxB64: LargeString,
-                                       idempotencyKey: String)                returns { // optional
+                                       idempotencyKey: String // optional
+    )                                                                         returns {
         jobId     : UUID;
         status    : BackgroundJobStatus;
         sessionId : UUID; // the session the job runs under
@@ -740,7 +727,8 @@ service NightgateService {
     action   sponsorSwap(makerHalfB64: LargeString, // required unless offerId is given
                          takerHalfB64: LargeString,
                          idempotencyKey: String, // optional
-                         offerId: UUID)                                       returns { // optional; a posted offer to use as the maker half
+                         offerId: UUID // optional; a posted offer to use as the maker half
+    )                                                                         returns {
         jobId     : UUID;
         status    : BackgroundJobStatus;
         sessionId : UUID; // the session the job runs under
@@ -750,8 +738,9 @@ service NightgateService {
      * An unshielded transfer shows them, so both must match the transaction. */
     action   sponsorTransfer(transferTxB64: LargeString, // base64; bound or unbound
                              tokenType: Hex64, // the type moved; must be allowed for the caller
-                             amount: BigInt, // decimal; atoms the recipient receives
-                             idempotencyKey: String)                          returns { // optional
+                             amount: BigInt, // atoms the recipient receives
+                             idempotencyKey: String // optional
+    )                                                                         returns {
         jobId     : UUID;
         status    : BackgroundJobStatus;
         sessionId : UUID; // the session the job runs under
@@ -763,7 +752,8 @@ service NightgateService {
      * The offer closes when a sponsored swap uses it, when it expires or when the poster retires it. */
     action   postSwapOffer(offer: LargeString, // offer file or base64
                            expiresAt: Timestamp, // optional
-                           tags: array of String)                             returns { // up to 8; optional
+                           tags: array of String // up to 8; optional
+    )                                                                         returns {
         offerId     : UUID;
         status      : SwapOfferStatus;
         bound       : Boolean; // the half is already sealed
@@ -784,7 +774,7 @@ service NightgateService {
                             status: SwapOfferFilter, // optional, default 'open'
                             since: Timestamp, // optional
                             mine: Boolean, // optional; only the caller's own offers
-                            waitMs: Integer // ms; optional, at most 25000; hold the call until there is something to return
+                            @assert.range: [0, 25000] waitMs: Integer // ms; optional; hold the call until there is something to return
     )                                                                         returns array of {
         offerId      : UUID;
         bound        : Boolean; // the half is already sealed
@@ -792,7 +782,7 @@ service NightgateService {
         givesAmount  : BigInt;
         wantsType    : Hex64;
         wantsAmount  : BigInt;
-        tags         : many String;
+        tags         : array of String;
         expiresAt    : Timestamp;
         postedAt     : Timestamp;
         status       : SwapOfferStatus;
@@ -810,7 +800,7 @@ service NightgateService {
         givesAmount  : BigInt;
         wantsType    : Hex64;
         wantsAmount  : BigInt;
-        tags         : many String;
+        tags         : array of String;
         expiresAt    : Timestamp;
         postedAt     : Timestamp;
         status       : SwapOfferStatus;
@@ -834,7 +824,8 @@ service NightgateService {
                                       registryAddress: HexEncoded,
                                       content: LargeString, // optional
                                       contentType: String, // optional, default 'text/plain'
-                                      expiresAt: Timestamp)                   returns { // optional
+                                      expiresAt: Timestamp // optional
+    )                                                                         returns {
         holderGrantId   : UUID;
         payloadHash     : Hex64;
         tokenType       : Hex64;
@@ -865,8 +856,7 @@ service NightgateService {
         contentHashKind : ContentHashKind;
         content         : LargeString;
         expiresAt       : Timestamp;
-        /** The registries that were checked, for a negative answer. */
-        registries      : array of String;
+        registries      : array of String; // the registries that were checked, for a negative answer
     };
 
     // ---- Batches and tokens ----
@@ -889,13 +879,14 @@ service NightgateService {
 
     /** Mints a token on a token factory contract and sends it to a shielded address.
      * The session is the issuer, so the same `name` from another session is a different token. */
-    action   mintFactoryToken(contractAddress: HexEncoded, // optional; default NIGHTGATE_TOKEN_FACTORY_CONTRACT
+    action   mintFactoryToken(contractAddress: HexEncoded, // optional, default NIGHTGATE_TOKEN_FACTORY_CONTRACT
                               name: String, // UTF-8, at most 32 bytes
                               amount: BigInt,
                               receiverCoinPublicKey: Hex64,
                               sessionId: UUID, // optional for a token caller; default the session of its grant
                               idempotencyKey: String, // optional
-                              sponsorSessionId: UUID)                         returns { // optional
+                              sponsorSessionId: UUID // optional
+    )                                                                         returns {
         jobId     : UUID;
         status    : BackgroundJobStatus;
         name      : String;
@@ -906,13 +897,14 @@ service NightgateService {
     };
 
     /** Burns `amount` of a factory token the session holds; `issuerKey` names the issuer, default the session's own. */
-    action   burnFactoryToken(contractAddress: HexEncoded, // optional; default NIGHTGATE_TOKEN_FACTORY_CONTRACT
+    action   burnFactoryToken(contractAddress: HexEncoded, // optional, default NIGHTGATE_TOKEN_FACTORY_CONTRACT
                               name: String, // UTF-8, at most 32 bytes
                               amount: BigInt,
-                              issuerKey: Hex64, // optional; default the session's own issuer key
+                              issuerKey: Hex64, // optional, default the session's own issuer key
                               sessionId: UUID,
                               idempotencyKey: String, // optional
-                              sponsorSessionId: UUID)                         returns { // optional
+                              sponsorSessionId: UUID // optional
+    )                                                                         returns {
         jobId     : UUID;
         status    : BackgroundJobStatus;
         name      : String;
@@ -942,9 +934,9 @@ service NightgateService {
             encryptedSeedKey
         };
 
-    /** Creates a read-only wallet session. The viewing key is stored encrypted. */
+    /** Creates a wallet session without a signing key. The viewing key is stored encrypted. Wallet reads and sends need connectWalletForSigning. */
     action   connectWallet(viewingKey: Hex64, // required; the wallet's account is derived from it
-                           label: String // at most 100 characters; optional
+                           label: String(100) // optional
     )                                                                         returns {
         sessionId   : UUID not null;
         label       : String;
@@ -1032,6 +1024,7 @@ service NightgateService {
         registeredNightUtxoCount : Integer not null;
         totalNightUtxoCount      : Integer not null;
         dustUtxoCount            : Integer not null;
+        dustAvailableCount       : Integer not null; // dust notes free now; each pays one transaction at a time
         dustPendingCount         : Integer not null;
         dustPendingValue         : BigInt not null;
         dustRestoreCount         : Integer not null;
@@ -1041,9 +1034,9 @@ service NightgateService {
     function getWalletSyncProgress(sessionId: UUID)                           returns {
         known                : Boolean not null;
         caughtUp             : Boolean not null;
-        appliedIndex         : String;
-        streamTip            : String;
-        behindEvents         : String;
+        appliedIndex         : Integer64; // -1 = unknown
+        streamTip            : Integer64; // -1 = unknown
+        behindEvents         : Integer64;
         eventsPerSecond      : Decimal;
         etaSeconds           : Integer;
         blockHeight          : Integer64;
@@ -1056,9 +1049,9 @@ service NightgateService {
         updatedAt            : Timestamp;
         lastProgressAt       : Timestamp;
         staleSeconds         : Integer;
-        stale                : Boolean; // no report for longer than NIGHTGATE_SYNC_PROGRESS_STALE_S, default 60 s
+        stale                : Boolean; // no report for the longer of NIGHTGATE_SYNC_PROGRESS_STALE_S and two NIGHTGATE_PROGRESS_WATCH_MS, 120 s by default
         jobId                : UUID; // the latest prewarm job
-        jobStatus            : String;
+        jobStatus            : BackgroundJobStatus;
         restoredFromSnapshot : Boolean; // false means the wallet syncs from the start
         snapshotSavedAt      : Timestamp;
         facadeBuildStartedAt : Timestamp;
@@ -1072,11 +1065,11 @@ service NightgateService {
         usable               : Boolean;
         dustBalance          : BigInt;
         unshieldedNight      : BigInt;
-        totalNightUtxoCount  : Integer;
-        registeredNightUtxos : Integer;
-        dustNotes            : Integer; // how many transactions the sponsor can pay at the same time
-        pendingDustNotes     : Integer;
-        dustRestoreCount     : Integer;
+        totalNightUtxoCount      : Integer;
+        registeredNightUtxoCount : Integer;
+        dustAvailableCount       : Integer; // dust notes free now; each pays one transaction at a time
+        dustPendingCount         : Integer;
+        dustRestoreCount         : Integer;
         caughtUp             : Boolean;
         stale                : Boolean; // the wallet did not answer, the figures are the last known ones
         asOf                 : Timestamp;
@@ -1090,8 +1083,11 @@ service NightgateService {
                                   expiresAt: Timestamp, // optional, default 10 minutes from now; the transaction is refused after it
                                   tokenType: Hex64 // optional, default NIGHT
     )                                                                         returns {
-        fee      : String;
-        toLedger : String;
+        fee      : BigInt; // DUST atoms
+        toLedger : String enum {
+            shielded;
+            unshielded;
+        };
     };
 
     // ---- Proof preparation, agent output, agent grants, jobs ----
@@ -1175,15 +1171,15 @@ service NightgateService {
         };
 
     /** Creates a token that lets an agent act as the caller on one wallet session. The agent sends it in the `x-agent-token` header.
-     * The agent may only call `allowedActions`, the verify functions and getJobStatus.
+     * The agent may call `allowedActions` and what every token may: the reads, the verify and compute-only functions and getJobStatus.
      * The allowed lists can only narrow what the platform's sponsor policy allows. */
     action   createAgentGrant(sessionId: UUID,
                               allowedActions: array of String,
-                              maxJobsPerDay: Integer, // optional; default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_DAY, else unlimited
-                              maxJobsPerHour: Integer, // optional; default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_HOUR, else unlimited
+                              maxJobsPerDay: Integer, // optional, default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_DAY, else unlimited
+                              maxJobsPerHour: Integer, // optional, default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_HOUR, else unlimited
                               sponsorSessionId: UUID, // optional
                               validUntil: Timestamp, // optional, default no expiry
-                              label: String, // optional
+                              label: String(100), // optional
                               allowedContracts: HexList, // optional, default all the platform allows
                               allowedCircuits: array of String, // optional, default all the platform allows
                               allowDeploy: Boolean, // optional; the sponsor pays for deploys built by the agent
@@ -1216,12 +1212,12 @@ service NightgateService {
     action   createAgentGrants(count: Integer,
                                sessionId: UUID,
                                allowedActions: array of String,
-                               labels: array of String, // optional; exactly count entries
-                               maxJobsPerDay: Integer, // optional; default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_DAY, else unlimited
-                               maxJobsPerHour: Integer, // optional; default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_HOUR, else unlimited
+                               labels: array of String(100), // optional; exactly count entries
+                               maxJobsPerDay: Integer, // optional, default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_DAY, else unlimited
+                               maxJobsPerHour: Integer, // optional, default NIGHTGATE_GRANT_DEFAULT_JOBS_PER_HOUR, else unlimited
                                sponsorSessionId: UUID, // optional
                                validUntil: Timestamp, // optional, default no expiry
-                               label: String, // optional
+                               label: String(97), // optional, default agent
                                allowedContracts: HexList, // optional, default all the platform allows
                                allowedCircuits: array of String, // optional, default all the platform allows
                                allowDeploy: Boolean, // optional; the sponsor pays for deploys built by the agent
@@ -1257,9 +1253,9 @@ service NightgateService {
         revoked : Boolean;
     };
 
-    /** Changes the given settings of a grant. */
+    /** Changes the given settings of a grant. A field left out keeps its value, null clears it. `allowedActions` cannot be cleared. */
     action   updateAgentGrant(grantId: UUID,
-                              label: String,
+                              label: String(100),
                               allowedActions: array of String,
                               maxJobsPerDay: Integer,
                               maxJobsPerHour: Integer,
@@ -1300,9 +1296,7 @@ service NightgateService {
         maxDeploys    : Integer;
         maintenanceUpdatesUsed : Integer;
         maxMaintenanceUpdates  : Integer;
-        jobsUsedToday : Integer;
-        maxJobsPerDay : Integer;
-        dustPaid      : BigInt;
+        dustPaid      : BigInt; // null = the block indexer is off
         limits        : {
             jobsPerHour : Budget;
             jobsPerDay  : Budget;
@@ -1313,34 +1307,35 @@ service NightgateService {
 
     /** One part of a batch transaction: its calls and whether they applied on chain. */
     type ChainSegment {
-        segment : Integer;
-        calls   : array of String;
-        applied : Boolean;
+        segment : Integer not null;
+        calls   : array of String not null;
+        applied : Boolean not null;
     }
 
     /** Returns the status of a background job. Poll until `status` is `succeeded` or `failed`.
-     * With `waitMs` the call holds until the job settles or the time is up, so one call replaces many polls. */
+     * With `waitMs` the call holds until the job settles or the time is up, so one call replaces many polls.
+     * `reconciliation_required` ends the hold at once and can still become `succeeded` or `failed`, so pause before the next poll. */
     function getJobStatus(jobId: UUID,
                           sessionId: UUID, // optional; the job's session. A token reads only the jobs of its own grant
-                          waitMs: Integer, // ms; optional, at most 25000; hold the call until there is something to return
+                          @assert.range: [0, 25000] waitMs: Integer, // ms; optional; hold the call until there is something to return
                           untilChain: Boolean // default false; with waitMs, a succeeded job also waits for the chain's verdict
     )                                                                         returns {
-        jobId               : UUID;
-        kind                : BackgroundJobKind;
-        status              : BackgroundJobStatus;
+        jobId               : UUID not null;
+        kind                : BackgroundJobKind not null;
+        status              : BackgroundJobStatus not null;
         result              : Map; // null = no result yet; what the action returns
         errorCode           : String;
         errorMessage        : LargeString;
-        attempt             : Integer;
-        maxAttempts         : Integer;
+        attempt             : Integer not null; // 1 on the first run; each restart that interrupts the job adds 1
+        maxAttempts         : Integer not null; // an interrupted job is not started again once `attempt` reached it
         submissionId        : UUID;
-        txId                : HexEncoded; // hex; null before the build; a ledger identifier, stable when the sponsor adds its fee
-        txHash              : Hex64; // hex; null before the send; the ledger hash, as explorers show it
+        txId                : HexEncoded; // null before the build; a ledger identifier, stable when the sponsor adds its fee
+        txHash              : Hex64; // null before the send; the ledger hash, as explorers show it
         chainStatus         : BackgroundJobChainStatus;
         chainFinalizedAt    : Timestamp;
         blockHeight         : Integer64;
         blockHash           : Hex64;
-        chainSegments       : array of ChainSegment; // empty = not a batch, or not on chain yet
+        chainSegments       : array of ChainSegment not null; // empty = not a batch, or not on chain yet
         queuedAt            : Timestamp;
         externalExecutionAt : Timestamp;
         submittedAt         : Timestamp;

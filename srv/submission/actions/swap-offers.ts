@@ -1,20 +1,18 @@
 // Actions of the swap offer board: post, read and withdraw offers.
 // An offer is the maker's half of a shielded swap. A taker adds the other half.
-// SPDX-License-Identifier: Apache-2.0
-import cds from '@sap/cds';
+import cds, { type Request } from '@sap/cds';
 import { SwapOffers, type SwapOffer } from '#cds-models/midnight';
-import { NightgateError, isNightgateError } from '../../utils/errors';
+import { NightgateError, isNightgateError, errorMessage } from '../../utils/errors';
 import { transactionBytesOf } from '../../utils/offer-file';
 import { walletDescribeSwapHalf } from '../../midnight/wallet-worker-client';
 import { isSwapOfferOpen, loadSwapOffer, closeSwapOffer, effectiveSwapOfferStatus, type SwapOfferStatus } from '../swap-offers';
 import { parseJsonStringList } from '../../utils/json-list';
-import { LONG_POLL_MAX_MS, holdUntil, waiterPool } from '../../utils/long-poll';
+import { holdUntil, waiterPool } from '../../utils/long-poll';
 import { runWithoutAmbientTx } from '../background-jobs';
 import { runSubmission } from './common';
 import type { SubmissionContext } from './context';
 import { HEX64_RE } from '../../utils/hex';
 import { getSwapOffer, listSwapOffers, postSwapOffer, retireSwapOffer } from '#cds-models/NightgateService';
-import type { Request } from '@sap/cds';
 import { futureTimeProblem } from '../../utils/validation';
 import { checkRateClass } from '../../utils/rate-classes';
 
@@ -65,11 +63,14 @@ function changedAtExpr(nowIso: string) {
 }
 
 function listView(row: Omit<SwapOffer, 'offer'>, now: Date) {
+    const status = effectiveSwapOfferStatus(row, now);
+    // An offer whose expiry is not saved yet closed at its expiry, like a saved one.
+    const closedAt = row.closedAt ?? (status === 'expired' ? row.expiresAt : null) ?? null;
     return {
         offerId: row.ID, bound: row.bound === true,
         givesType: row.givesType, givesAmount: row.givesAmount, wantsType: row.wantsType, wantsAmount: row.wantsAmount,
         tags: parseJsonStringList(row.tags), expiresAt: row.expiresAt ?? null, postedAt: row.createdAt ?? null,
-        status: effectiveSwapOfferStatus(row, now), filledTxHash: row.filledTxHash ?? null, closedAt: row.closedAt ?? null,
+        status, filledTxHash: row.filledTxHash ?? null, closedAt,
         changedAt: changedAtOf(row, now)
     };
 }
@@ -83,7 +84,7 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
         if (offer.length > MAX_OFFER_CHARS) return req.reject(400, `offer: at most ${MAX_OFFER_CHARS} characters`);
         let halfB64: string;
         try { halfB64 = Buffer.from(await transactionBytesOf(offer)).toString('base64'); }
-        catch (e) { return req.reject(400, `offer: ${(e as Error).message}`); }
+        catch (e) { return req.reject(400, `offer: ${errorMessage(e)}`); }
         let expiry: string | null = null;
         if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
             const problem = futureTimeProblem(expiresAt, 'expiresAt', MAX_EXPIRY_MS, '90 days');
@@ -99,7 +100,7 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
             try {
                 half = await walletDescribeSwapHalf({ halfB64 });
             } catch (e) {
-                const msg = (e as Error)?.message ?? String(e);
+                const msg = errorMessage(e);
                 if (isNightgateError(e) && e.code === 'SPONSOR_REFUSED') throw new NightgateError('SWAP_OFFER_INVALID', msg);
                 if (/not a swap half|is not a proven transaction/.test(msg)) throw new NightgateError('SWAP_OFFER_INVALID', msg);
                 throw e;
@@ -137,9 +138,6 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
             const ms = Date.parse(String(since));
             if (!Number.isFinite(ms)) return req.reject(400, 'since must be an ISO timestamp');
             sinceIso = new Date(ms).toISOString();
-        }
-        if (waitMs != null && !(Number.isInteger(waitMs) && waitMs >= 0 && waitMs <= LONG_POLL_MAX_MS)) {
-            return req.reject(400, `waitMs must be an integer from 0 to ${LONG_POLL_MAX_MS}`);
         }
         if (mine === true) Object.assign(where, posterOf(req));
         const wantTag = tag ? String(tag).trim() : '';
@@ -191,7 +189,9 @@ export function registerSwapOfferActions(ctx: Pick<SubmissionContext, 'srv' | 'd
             if (!last) return rows;
             const nowIso = now.toISOString();
             const tie = offers(nowIso);
-            tie.SELECT.where = [...(tie.SELECT.where ?? []), 'and', changedAtExpr(nowIso), '=', { val: last }];
+            const sameInstant = [changedAtExpr(nowIso), '=', { val: last }];
+            // The filters so far become one group, so an `or` among them cannot take in the added condition.
+            tie.SELECT.where = tie.SELECT.where?.length ? [{ xpr: tie.SELECT.where }, 'and', ...sameInstant] : sameInstant;
             const seen = new Set(rows.map(r => r.ID));
             const more = ((await db.run(tie)) ?? [])
                 .filter(r => !seen.has(r.ID) && (!wantTag || parseJsonStringList(r.tags).includes(wantTag)));

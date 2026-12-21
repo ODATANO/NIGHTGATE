@@ -1,5 +1,159 @@
 # Changelog
 
+## 0.50.0 - 2026-12-21
+
+`@odatano/nightgate-tx` 0.29.0 ships with it. BREAKING for readers of
+`getSponsorPoolStatus`, `getGrantUsage`, `getSyncStatus`, `NightBalances`,
+four metrics and four error codes. The schema changes, see Upgrade.
+
+### Breaking
+
+- `getSponsorPoolStatus` names its fields as `getWalletBalance` does:
+  `registeredNightUtxoCount`, `dustAvailableCount` and `dustPendingCount`
+  were `registeredNightUtxos`, `dustNotes` and `pendingDustNotes`.
+- `getGrantUsage` no longer answers `jobsUsedToday` and `maxJobsPerDay`.
+  `limits.jobsPerDay` carries both.
+- The anonymous `getSyncStatus()` answers without `lastError`, and the
+  indexer service's `SyncState` shows no `nodeUrl`. The admin service's
+  `SyncState` keeps both.
+- `NightBalances` no longer shows `firstSeenAt`, `lastActivityAt` and
+  `lastUpdatedAt`. They held the time of indexing, not of the block. The
+  time of a height is in `Blocks`.
+- `getMetrics()`: `absorbed_transport_faults`, `wallet_worker_exits`,
+  `wallet_worker_rotations` and `decode_worker_exits` end in `_total`.
+- The error codes `WALLET_SIGNING_NOT_AVAILABLE`,
+  `WALLET_MATERIAL_UNAVAILABLE`, `PRIVATE_STATE_IMPORT_CONFLICT` and
+  `PROCESS_RESTART_BEFORE_EXECUTION` are gone. A session without a signing
+  key answers 412 `PRECONDITION_FAILED` in every action that signs or
+  sends, and a waiting job on it ends with that code.
+- Decimal values in the answers of actions and functions are text, as in
+  entity reads: `getHealth.blocksPerSecond` is `"1.50"`, likewise
+  `getWalletSyncProgress.eventsPerSecond` and
+  `getAverageTransactionsPerBlock`.
+- `verifyAttestation` answers `null` for a value it did not find
+  (`attesterId`, `payloadHash`, `recordKey`, `documentId`), where it
+  answered an empty text. `verifyDocument` answers `payloadHash` and
+  `anchoredTxHash` as `null` when the hash does not match or nothing is
+  anchored.
+- `waitMs` of `getJobStatus` and `listSwapOffers` outside 0 to 25000
+  answers 400 `ASSERT_RANGE` with target `waitMs`.
+- `label` of `connectWallet`, `createAgentGrant`, `updateAgentGrant` and
+  each entry of `createAgentGrants.labels` take at most 100 characters,
+  `createAgentGrants.label` at most 97. CAP answers 400 before the handler.
+- `@odatano/nightgate-tx`: Int64 and Decimal fields in answer types are
+  `string`, as the server sends them. `contractDeploy()` of the API
+  provider no longer returns `identifiers` and `txId`.
+
+### Changes
+
+- The answers of `verifyAttestation`, `verifyPredicate` and
+  `verifyDisclosure` are the named types `AttestationVerification`,
+  `PredicateVerification` and `DisclosureVerification`, the same in both
+  services. `@odatano/nightgate-tx` exports them.
+- `verifyDocument` and `verifyPredicateAttestation` answer a failed read
+  of the contract state with its error, 502 or 503 with `Retry-After: 10`,
+  instead of `verified: false`. `stateChecked` is true only after a read.
+  A state read no longer fetches prover keys.
+- `$metadata`: fields the server always sets are `Nullable="false"` in
+  `TransactionInclusion`, `ContractStateSnapshot`, `Receipt`,
+  `ChainSegment`, `getJobStatus`, `getBoardStatus` and `getReceiptKey`.
+  Status fields are enums, hex fields hex types, `estimateSendTokenFee.fee`
+  is `BigInt`. JSON values are unchanged.
+- `getWalletBalance` declares `dustAvailableCount`. `getJobStatus` answers
+  the real `maxAttempts`.
+- New job code `ARTIFACT_GENERATION_MISMATCH` (409): the contract name now
+  points to another build than the job's. `CONTRACT_REGISTRATION_REJECTED`
+  answers 409 when the name belongs to the configuration.
+- A job settled from the chain after a lost answer gets the result of its
+  action, built by the same code as a normal run, plus `reconciled: true`,
+  and writes the same table rows, also when its contract name points to
+  another build by then. A landed job whose kind has no finalizer stays
+  `reconciliation_required`.
+- Job messages say whether a call may be sent again under the same
+  `idempotencyKey`. A failed job frees its key.
+- `revokeAgentGrant` on an own grant that is already revoked answers
+  `{ revoked: true }`. `rotateAgentGrantToken` and `updateAgentGrant` on a
+  revoked grant answer 409 `GRANT_REVOKED`. `invalidateSession` answers 409
+  when another call closed the session first.
+- A wallet job on an expired or closed session ends with
+  `SESSION_NOT_FOUND`. `deriveTokenType` counts in rate class `read`.
+- `claimDisclosure` without a live indexer answers 501 `NOT_IMPLEMENTED`
+  with a message. `grantDisclosureToHolders` without `expiresAt` keeps the
+  stored expiry and answers 400 `INVALID_ARGUMENT` once that has passed.
+  `reindexDisclosures.deactivated` counts changed rows only.
+- A setting in milliseconds ends at 2147483647, the longest Node timer.
+  `NIGHTGATE_SESSION_TTL_MS` is no timer and ends at 365 days.
+- `proveClaims` answers the proof circuits of the batch in
+  `proof.circuits` and stores `unit` only for numeric claims. The `prove*`
+  actions and `proveClaims` check each claim kind with the same code and
+  messages.
+- `scripts/apply-schema-delta.mjs` takes the lease a running server holds.
+  It waits out a lease a stopped server left and exits with 1 while a
+  server still renews it.
+- `npm run check:release` runs `integration:offline`, the lanes that need
+  no network. The release workflow starts the image and waits for
+  `healthy` before it pushes.
+- `@odatano/nightgate-tx`: `isRetryable` is true for a failed job whose
+  code the server table calls retryable. `readSwapTerms`,
+  `readTransferShape` and `readUnshieldedTransfer` check by the sponsor's
+  rule. `SwapWallet.pending()` lists the reserved coins. `buildSponsorable`
+  frees its booked coins after a failed signature or proof. `probeLanded`
+  and `waitLanded` honour `timeoutMs` with `api`. `createSwapWallet` and
+  `createUnshieldedWallet` read no undeclared `forks` and `sdk`. Enum
+  settings are read in any letter case, and an unknown value counts as
+  unset.
+
+### Fixes
+
+- A lost connection with WebSocket close code 1010, 1014 or 1016 counted
+  as a refusal of the node: the job freed its booked coins and could build
+  again although the transaction might be sent. URLs and close codes are
+  removed before a text is read as a node code.
+- A timeout before the job announced its transaction is
+  `NETWORK_OR_TIMEOUT`; after it, `SUBMIT_AMBIGUOUS`, and the job waits
+  for the indexer. An error with its own code keeps it.
+- A transaction in a block without a known outcome counts as landed and
+  neither applied nor failed. The worker waits for the outcome up to
+  `NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS`.
+- The crawler reads an upgrade block that ran on the old runtime with the
+  version of `LastRuntimeUpgrade` and its parent's metadata, also with a
+  cold cache. A block without a header is refused as a missing body.
+- When the crawler's error breaker stops catch-up, `SyncState.syncStatus`
+  is `error`. The live subscription no longer sets `synced` over it.
+- The instance lease and the job leases use one instance id per process.
+- Account keys: a call during a running read of the same account gets an
+  answer for its own arguments. The attester id and issuer key of a
+  session are checked against owner, activity and expiry before the cache,
+  and dropped when the session closes.
+- Wallet worker: a final save leaves out a part that misses the deadline
+  and saves the others. With `NIGHTGATE_DUST_SNAPSHOT_COLLAPSE` the final
+  save leaves the dust part out when the check refuses it. A save tick no
+  longer saves a wallet that was unloaded or got a new dust wallet during
+  the tick. Unloading wipes the seeds also when stopping fails.
+- `deregisterFromDustGeneration` with a sponsor frees the caller's NIGHT
+  at once when the send is proven not included. `sponsorUnbound` raises
+  the amount asked when the notes fall short of the fee with their own
+  spends.
+- A node refusal after connection failures alone is final. A text with
+  `1014:` and "invalid transaction" is a 1010.
+- `grantDisclosure` keeps the pending level of a running request when a
+  job start fails.
+
+### Upgrade
+
+- `BackgroundJobs.sessionId`, `command`, `commandVersion`,
+  `commandEncoding` and `requestedBy` are not null, `sessionId` is a UUID.
+  The start and `scripts/apply-schema-delta.mjs --postgres` refuse a
+  database with jobs that lack them (`job-without-command`).
+- On PostgreSQL the image runs `scripts/apply-schema-delta.mjs --postgres`
+  before the deploy. It shortens `BackgroundJobs.sessionId` and
+  `LearnedTokenTypes.sponsorSessionId` to 36 characters and stops with the
+  table and count when a value is longer. Stop the old server first.
+- `Transactions.circuit` and `PendingSubmissions.circuit` hold 256
+  characters, the network columns use the type `Network`.
+- A sponsor call repeated under an `idempotencyKey` used before the upgrade
+  answers 409 `IDEMPOTENCY_KEY_CONFLICT` and names the job.
+
 ## 0.49.1 - 2026-12-17
 
 `@odatano/nightgate-tx` unchanged. No schema change.
@@ -324,7 +478,8 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
 - The start no longer rewrites stored hashes with a `0x` prefix, no longer
   fills `TransactionIdentifiers` and block validators for older rows, and
   no longer deletes `TransactionResults` without an outcome source.
-  `nightgate-schema-delta` no longer repairs databases from before 0.25.
+  `scripts/apply-schema-delta.mjs` no longer repairs databases from before
+  0.25.
 - The server reads only the stored formats of 0.46: values in the bound
   `v3` envelope and rows under the account data key.
   `scripts/rewrap-encryption-keys.mjs` only rotates the key ring;
@@ -389,15 +544,16 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   `txIdentifiers` is `txIds`. The browser's `call`, `batch` and `deploy`
   answer `{ txId, txHash, blockHeight }`.
 - The upgrade renames the columns in place, without rewriting a table.
-  `nightgate-schema-delta` does it on SQLite. On PostgreSQL the image runs
-  `nightgate-schema-delta --postgres` before `cds deploy`; an installation
-  that deploys by other means runs it first, else the deploy stops at a
-  dropped element. The step needs the model CAP stored in `cds_model` and
-  works on the schema of `credentials.schema` when one is set. The first start then moves a ledger hash that a job stored
-  as its identifier to `txHash`. The identifier of such a job is read from
+  `scripts/apply-schema-delta.mjs` does it on SQLite. On PostgreSQL the
+  image runs `scripts/apply-schema-delta.mjs --postgres` before
+  `cds deploy`; an installation that deploys by other means runs it
+  first, else the deploy stops at a dropped element. The step needs the
+  model CAP stored in `cds_model` and works on the schema of
+  `credentials.schema` when one is set. The first start then moves a
+  ledger hash that a job stored as its identifier to `txHash`. The identifier of such a job is read from
   the index, and is null without it.
 - The hash of a document is `payloadHash` on the document path too:
-  `anchorDocument(payloadHash, ...)`, `verifyDocument(documentId,
+  `anchorDocument(payloadHash, ...)`, `verifyDocument(anchorId,
   payloadHash, ...)` with `payloadHash` in its answer, and
   `Documents.payloadHash`. It was `sha256`, `providedSha256` and
   `originalSha256`. The value is whatever hash the caller anchors, not
@@ -596,7 +752,7 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   `crawlerIndexerUrl`, `crawlerContractStateHistory`,
   `crawlerContractStateWatch`, `crawlerSupplementMaxBps`, `zkConfigBase`
   and `feeSponsorSession`. They are no longer read. The keys are
-  `crawler.<name>`, `zkConfigBasePath` and `feeSponsorSessions`, and a
+  `crawler.<name>` and `feeSponsorSessions`, and a
   start warns for each former key it finds. Environment variables are
   not affected.
 - A wallet session that does not exist, is inactive or belongs to another
@@ -653,7 +809,7 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   table `PredicateAttestations`.
 - `PredicateAttestations` has a column `k` for a document diff, whose
   `threshold` is null. Before, the diff kept its `k` in `threshold`. The
-  column `threshold` is text. `nightgate-schema-delta` changes its type
+  column `threshold` is text. `scripts/apply-schema-delta.mjs` changes its type
   in an older database, on PostgreSQL in the step before the deploy, on
   SQLite by building the table again, and the server moves the `k` of
   stored diffs at start.
@@ -814,8 +970,9 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   `WalletSessions`, so one session is read as `WalletSessions(<sessionId>)`.
   The row id `ID` is gone from the entity and from the answer of
   `connectWallet`. The upgrade moves the key and drops the column:
-  `nightgate-schema-delta` on SQLite, `nightgate-schema-delta --postgres`
-  before `cds deploy` on PostgreSQL. A start on a database that still has
+  `scripts/apply-schema-delta.mjs` on SQLite,
+  `scripts/apply-schema-delta.mjs --postgres` before `cds deploy` on
+  PostgreSQL. A start on a database that still has
   the column is refused and names the tool.
 - The request of a sponsor job stores the hash of the submitted bytes as
   `contentHash`, not `txHash`. A request repeated under an idempotency
@@ -836,7 +993,7 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   with attempts that never landed. A third party checks a claim or a grant
   with `verifyPredicate`, `verifyPredicateAttestation` and
   `verifyDisclosure`, which read the chain.
-- Both tables gain `userId` and `sessionId` (`nightgate-schema-delta` on
+- Both tables gain `userId` and `sessionId` (`scripts/apply-schema-delta.mjs` on
   SQLite, `cds deploy` on PostgreSQL). The first start gives each
   existing row the user and session of the job that wrote it. A grant row
   that only came from the chain keeps no owner and is listed for admins only,
@@ -946,9 +1103,9 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   same for every row of a block, so two actions of a contract in one block
   came back in any order. `byHash()`, `ledgerTransaction()` and
   `stateAt()` sort by the position too.
-- `nightgate-schema-delta` adds the position columns to an older database
-  and fills them, on PostgreSQL in the step before the deploy. It writes
-  every row of the three tables once and builds their indexes again, which
+- `scripts/apply-schema-delta.mjs` adds the position columns to an older
+  database and fills them, on PostgreSQL in the step before the deploy. It
+  writes every row of the three tables once and builds their indexes again, which
   takes minutes on a large database: 5 minutes for 2 million transactions,
   2 million actions and 1 million UTXOs on a developer machine. A row
   without its transaction or block stops the step.
@@ -983,7 +1140,7 @@ The last 0.x release. `@odatano/nightgate-tx` 0.25.0 ships with it; the bullets 
   The key is used as given.
 - `sponsorTransfer` refuses an `amount` above `2^128 - 1` with 400. The
   amount stands in the signed receipt, and no token can hold more.
-- New tool `nightgate-adopt-chain` for a network that was started again
+- New tool `scripts/adopt-chain.mjs` for a network that was started again
   under its name. It finds the last block the index and the node share,
   reports what is above it, and with `--apply` rolls the index back to that
   block and drops the saved wallet states. It runs with the server stopped
@@ -3769,7 +3926,7 @@ change.
   return `heapBefore`/`heapAfter` (used/total/limit/external heap, malloced,
   RSS, ArrayBuffers in MB of that isolate) and `gc` (collections in the
   window, total ms, JSON `byKind`). Shared implementation
-  `srv/midnight/cpu-profile.ts`. Live finding that asked for it: five
+  `srv/midnight/cpu-profile.ts`. Measured live: five
   minutes after a sponsored call the hosted worker sampled at GC 77 % /
   idle 14 % with the heap far below its 8 GB limit, and the main thread
   carried a steady 35 % of a core.

@@ -1,5 +1,4 @@
 // The bech32m codec of `@scure/base`, loaded once since the package is ESM-only.
-// SPDX-License-Identifier: Apache-2.0
 export interface Bech32m {
     encode(prefix: string, words: number[], limit: number | false): string;
     decode(text: string, limit: number | false): { prefix: string; words: number[] };

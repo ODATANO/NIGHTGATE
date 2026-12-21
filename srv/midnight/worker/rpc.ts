@@ -5,9 +5,8 @@
 import { type MessagePort } from 'node:worker_threads';
 import { runInRpcScope, intentAnnounced } from './cancellation';
 import { SUBMIT_METHODS, isSubmittingMethod, WORKER_ROTATING, RpcErrorPayload } from '../wallet-worker-protocol';
-import { classifySubmitFailure, causeMessages } from '../submit-error-classification';
-import { errorName, formatErrWithCauses } from '../../utils/format-error';
-import { findNightgateError } from '../../utils/errors';
+import { classifySubmitFailure } from '../submit-error-classification';
+import { errorReplyOf } from '../worker-rpc/dispatch';
 import { facades, log, type RpcRequest, type RpcOk, type RpcErr } from './context';
 import { facadeHandlers, withSessionLocks, submitLockKeys, resolveSaveAckWaiter, applySaveAck } from './facades';
 import { tokenHandlers } from './tokens';
@@ -16,14 +15,11 @@ import { sponsorHandlers } from './sponsor';
 import { rotationHandlers, rotationState, rotateIfDue } from './rotation';
 import { retainGeneration } from './artifacts';
 
+const handlerTable = { ...facadeHandlers, ...rotationHandlers, ...tokenHandlers, ...contractHandlers, ...sponsorHandlers };
+/** The worker's methods by name. The main thread types its calls from this table. */
+export type WalletWorkerHandlers = typeof handlerTable;
 // Each handler names its own argument type. The arguments arrive untyped from the main thread.
-export const handlers: Record<string, (args: never) => Promise<unknown>> = {
-    ...facadeHandlers,
-    ...rotationHandlers,
-    ...tokenHandlers,
-    ...contractHandlers,
-    ...sponsorHandlers
-};
+export const handlers: Record<string, (args: never) => Promise<unknown>> = handlerTable;
 
 export async function handleMessage(msg: unknown): Promise<void> {
     const m = msg as { kind?: unknown; seq?: number; sessionId?: unknown; port?: unknown } | null | undefined;
@@ -43,7 +39,7 @@ export async function handleMessage(msg: unknown): Promise<void> {
 
 async function dispatch(method: string, args: unknown, port: MessagePort): Promise<void> {
     if (rotationState.draining) {
-        port.postMessage({ ok: false, error: { name: WORKER_ROTATING, message: 'wallet worker is rotating (artifact generation budget); retry on the respawned worker' } } as RpcErr);
+        port.postMessage({ ok: false, error: { name: WORKER_ROTATING, message: 'wallet worker takes no new calls before its planned restart or shutdown; retry', causes: [] } } satisfies RpcErr);
         port.close();
         return;
     }
@@ -78,25 +74,17 @@ async function dispatch(method: string, args: unknown, port: MessagePort): Promi
             if (submitting) rotationState.inflight--;
             releaseGeneration();
         }
-        port.postMessage({ ok: true, result } as RpcOk);
+        port.postMessage({ ok: true, result } satisfies RpcOk);
     } catch (err: unknown) {
-        const payload: RpcErrorPayload = {
-            name: errorName(err),
-            message: formatErrWithCauses(err),
-            causes: causeMessages(err)
-        };
-        const coded = findNightgateError(err);
-        if (coded) payload.nightgate = coded.toPayload();
+        const payload: RpcErrorPayload = errorReplyOf(err);
         // Classify here, where the original SDK error objects are still available.
         if (submitting) {
             const info = classifySubmitFailure(err, { announced });
             payload.code = info.code;
-            payload.retryable = info.retryable;
             if (info.ledgerCode) payload.ledgerCode = info.ledgerCode;
-            if (info.calls?.length) payload.calls = info.calls;
             if (Number.isInteger(info.blockHeight)) payload.blockHeight = info.blockHeight;
         }
-        port.postMessage({ ok: false, error: payload } as RpcErr);
+        port.postMessage({ ok: false, error: payload } satisfies RpcErr);
     } finally {
         port.close();
         rotateIfDue();

@@ -1,5 +1,6 @@
 import cds from '@sap/cds';
 import { NightgateError, errorMessage } from '../srv/utils/errors';
+import { checkReceiptSigningKey } from '../srv/submission/receipts';
 
 import { startCrawler, stopCrawler } from '../srv/crawler/index';
 import { pendingReindexHeight, startReindex } from '../srv/crawler/reindex';
@@ -11,7 +12,6 @@ import {
     warnIfRetiredSettingsSet,
     warnIfFormerConfigKeys,
     resolveEffectiveProvingMode,
-    resolveProofTimeoutMs,
     VALID_NIGHTGATE_NETWORKS,
     getNightgateConfig,
     isCloseSessionsOnRestartEnabled,
@@ -26,15 +26,15 @@ import { redactUrlCredentials } from '../srv/utils/redact-url';
 import { publishRuntimeState } from '../srv/utils/runtime-state';
 import { ensureSyncStateSingleton } from '../srv/utils/sync-state';
 import { closeSessionsFromPreviousProcess, adoptStoredSpellings } from '../srv/sessions/wallet-sessions';
-import { getConfiguredFeeSponsorSessions, prewarmFeeSponsorPool, rewarmSponsorsAfterWorkerExit } from '../srv/submission/fee-sponsor';
+import { prewarmFeeSponsorPool, rewarmSponsorsAfterWorkerExit } from '../srv/submission/fee-sponsor';
+import { getConfiguredFeeSponsorSessions } from '../srv/utils/session-expiry';
 import { isNodeTransportError } from '../srv/utils/retry';
-const log = cds.log('nightgate');
 import { startWalletWorker, stopWalletWorker } from '../srv/midnight/wallet-worker-client';
 import { stopDecodeWorker } from '../srv/midnight/decode-worker-client';
 import { wireWorkerStateSaveSink } from '../srv/submission/wallet-facade-builder';
 import { clearAllEncryptionKeys } from '../srv/submission/wallet-sync-state-store';
 import { ensureIndexes, modelTables, tableColumns, KEY_CHANGES } from '../srv/utils/db-indexes';
-import { findOldStoredFormats } from '../srv/utils/old-stored-formats';
+import { describeOldStoredFormats, findOldStoredFormats } from '../srv/utils/old-stored-formats';
 import { installPostgresOrderNulls } from '../srv/utils/pg-order-nulls';
 import { assertStoredKeyIdsKnown } from '../srv/utils/encryption-rewrap';
 import { recoverInterruptedJobs, dropPendingJobsForClosedSessions, startBackgroundJobProcessor, stopBackgroundJobProcessor, registerChainOutcomeConfirmer } from '../srv/submission/background-jobs';
@@ -46,18 +46,18 @@ import {
 import {
     BACKGROUND_LEASE_ROLE,
     acquireInstanceLease,
+    newLeaseHolder,
     releaseInstanceLease,
     setActiveLease,
     clearActiveLease,
     fenceBackgroundWork,
     startInstanceLeaseHeartbeat
 } from '../srv/utils/instance-lease';
-import { configMs } from '../srv/utils/config';
+import { configMs, configNumber } from '../srv/utils/config';
 import { startEventLoopWatch, stopEventLoopWatch } from '../srv/monitoring/event-loop';
 import { dbPoolGauges } from '../srv/monitoring/status';
 
-export type { NightgateConfig } from '../srv/types';
-export { DEFAULT_NETWORK, DEFAULT_NODE_URLS, DEFAULT_INDEXER_URLS } from '../srv/utils/nightgate-config';
+const log = cds.log('nightgate');
 
 export interface NightgateIndexerStatus {
     initialized: boolean;
@@ -85,16 +85,25 @@ let lastStatus: NightgateIndexerStatus = {
     mode: 'idle'
 };
 
-// Always set the status here. It is also copied to srv/, which cannot import this module.
+// Always set the status here. It is also published to srv/utils/runtime-state, where code in srv/ reads it.
 function setLastStatus(next: NightgateIndexerStatus): void {
     lastStatus = next;
     publishRuntimeState({ initialized: next.initialized, mode: next.mode, lastError: next.lastError, crawlerOnly: next.crawlerOnly });
 }
 
-
 function logStartupState(state: 'stopped' | 'syncing' | 'offline', detail?: string): void {
     const suffix = detail ? ` (${detail})` : '';
     log.info(`Startup state: ${state}${suffix}`);
+}
+
+/** How an operator brings the schema of the configured database kind up to date. */
+function schemaFix(): string {
+    const kind = String(cds.env.requires?.db?.kind ?? '');
+    if (/postgres/i.test(kind)) {
+        return '`node scripts/apply-schema-delta.mjs --postgres`, then `node scripts/deploy-schema.mjs` (the image runs both at every start unless NIGHTGATE_DB_DEPLOY=never)';
+    }
+    if (kind && !/sqlite/i.test(kind)) return 'deploy the current model to this database';
+    return 'fresh install `npm run deploy`; EXISTING database `node scripts/apply-schema-delta.mjs` (additive, keeps data; pass the db path or set NIGHTGATE_DB_PATH)';
 }
 
 /** A required table or column is missing from the connected database. */
@@ -109,9 +118,7 @@ export class SchemaNotDeployedError extends NightgateError {
             `Nightgate schema is not deployed (or out of date): ` +
             `missing table or column for '${missingTable}' in ${dbPath}. ` +
             `Underlying error: ${causeMsg}. ` +
-            `Fix: fresh install \`npm run deploy\`; EXISTING database ` +
-            `\`node scripts/apply-schema-delta.mjs\` (additive, keeps data; pass the db ` +
-            `path or set NIGHTGATE_DB_PATH).`
+            `Fix: ${schemaFix()}.`
         );
     }
 }
@@ -147,7 +154,7 @@ async function ensureSchemaDeployed(): Promise<void> {
     }
     const old = await findOldStoredFormats(db, kind);
     if (old.length > 0) {
-        throw new NightgateError('SCHEMA_NOT_DEPLOYED', `The database holds rows in a format this version does not read: ${old.map(o => `${o.name} (${o.rows} rows). ${o.fix}`).join(' ')}`);
+        throw new NightgateError('SCHEMA_NOT_DEPLOYED', describeOldStoredFormats(old));
     }
 
     // Lets PostgreSQL use the secondary indexes for sorted queries. See srv/utils/pg-order-nulls.ts.
@@ -224,6 +231,15 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         setLastStatus({ initialized: false, crawlerEnabled, network, nodeUrl, mode: 'offline', lastError: missingEndpoints });
         logStartupState('offline', 'node or indexer not configured');
         throw new Error(missingEndpoints);
+    }
+
+    try {
+        checkReceiptSigningKey();
+    } catch (err) {
+        initialized = false;
+        setLastStatus({ initialized: false, crawlerEnabled, network, nodeUrl, mode: 'offline', lastError: errorMessage(err) });
+        logStartupState('offline', 'invalid receipt signing key');
+        throw err;
     }
 
     let runtimeTopology;
@@ -304,7 +320,7 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
     try {
         const db = await cds.connect.to('db');
         const ttlMs = configMs('NIGHTGATE_INSTANCE_LEASE_TTL_MS');
-        const holder = `${runtimeTopology.instanceId}/${process.pid}`;
+        const holder = newLeaseHolder(runtimeTopology.instanceId);
         await acquireInstanceLease(db, BACKGROUND_LEASE_ROLE, holder, ttlMs, {
             onWait: (other, waitMs) => log.warn(`Instance lease held by ${other}; waiting up to ${Math.round(waitMs / 1000)} s for it to expire`)
         });
@@ -367,17 +383,17 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         log.warn(`Background-job recovery skipped: ${msg}`);
     }
 
-    // After a crash, wallet sessions of the old process would stay open until they expire.
-    // Close them so no wallet seed outlives the process it was given to.
+    // After a crash, view-only sessions of the old process would stay open until they expire, so close them.
+    // Sessions that hold a signing key and fee sponsors stay open.
     if (isCloseSessionsOnRestartEnabled(nightgateConfig)) {
         try {
             const db = await cds.connect.to('db');
             const closed = await closeSessionsFromPreviousProcess(db, nightgateConfig);
             if (closed.length > 0) {
-                log.info(`Closed ${closed.length} wallet session(s) left by the previous process; callers reconnect with connectWallet`);
+                log.info(`Closed ${closed.length} view-only wallet session(s) left by the previous process; callers reconnect with connectWallet`);
                 const dropped = await dropPendingJobsForClosedSessions(closed);
                 if (dropped > 0) {
-                    log.info(`Dropped ${dropped} queued job(s) whose signing session was closed on restart (PROCESS_RESTART_SESSION_CLOSED)`);
+                    log.info(`Dropped ${dropped} queued job(s) whose view-only session was closed on restart (PROCESS_RESTART_SESSION_CLOSED)`);
                 }
             }
         } catch (err) {
@@ -402,11 +418,10 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         log.warn(`Contract registry load warning: ${msg}`);
     }
 
-    // Set in the environment so the worker thread reads the same values.
+    // Set in the environment so the worker thread reads the same proving mode.
     const provingMode = resolveEffectiveProvingMode(nightgateConfig);
     process.env.NIGHTGATE_PROVING_MODE = provingMode;
-    const proofTimeoutMs = resolveProofTimeoutMs(nightgateConfig);
-    process.env.NIGHTGATE_PROOF_TIMEOUT_MS = String(proofTimeoutMs);
+    const proofTimeoutMs = configNumber('NIGHTGATE_PROOF_TIMEOUT_MS', nightgateConfig);
     log.info(`Proving mode: ${provingMode}` + (provingMode === 'wasm'
         ? ' (in-process; set NIGHTGATE_PROOF_SERVER_URL or NIGHTGATE_PROVING_MODE=server for a proof server)'
         : ` (proof server at ${submissionEndpoints.proofServerUrl}, proof request timeout ${proofTimeoutMs} ms)`));
@@ -517,8 +532,6 @@ function onInstanceLeaseLost(holder: string): void {
 export async function shutdown(): Promise<void> {
     stopEventLoopWatch();
     stopBackgroundJobProcessor();
-    stopLeaseHeartbeat?.();
-    stopLeaseHeartbeat = undefined;
     stopSponsorRewarm?.();
     stopSponsorRewarm = undefined;
     registerChainOutcomeConfirmer(null);
@@ -542,6 +555,9 @@ export async function shutdown(): Promise<void> {
     } catch (err) {
         log.warn(`Decode worker stop error: ${errorMessage(err)}`);
     }
+    // The lease is refreshed until here, so no other process takes it while this one still saves wallet state.
+    stopLeaseHeartbeat?.();
+    stopLeaseHeartbeat = undefined;
     if (leaseHolder) {
         try {
             await releaseInstanceLease(await cds.connect.to('db'), BACKGROUND_LEASE_ROLE, leaseHolder);

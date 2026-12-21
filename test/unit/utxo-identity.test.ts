@@ -1,7 +1,5 @@
-/**
- * The owner address and DUST nonce of an unshielded UTXO (`srv/crawler/utxo-identity.ts`), with the SDK packages
- * replaced at their import seam. The real derivations are pinned by scripts/integration-test-utxo-identity.mjs.
- */
+/** Owner address and DUST nonce of an unshielded UTXO in srv/crawler/utxo-identity.ts, with the SDK packages replaced at the import
+ *  seam. scripts/integration-test-utxo-identity.mjs checks the real values. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const encodeCalls = vi.hoisted(() => [] as Array<{ network: string; bytes: string }>);
@@ -16,14 +14,14 @@ vi.mock('@midnightntwrk/wallet-sdk-address-format', () => ({
         }
     }
 }));
-vi.mock('../../srv/midnight/sdk-loader', () => ({ loadLedger: async () => ({ dustInitialNonce }) }));
+vi.mock('../../srv/midnight/sdk-loader', async (actual) => ({ ...(await actual<typeof import('../../srv/midnight/sdk-loader')>()), loadLedger: async () => ({ dustInitialNonce }) }));
 
-import { encodeUnshieldedOwner, computeInitialNonce, resetUtxoIdentityCache } from '../../srv/crawler/utxo-identity';
+import { encodeUnshieldedOwner, computeInitialNonce, __resetUtxoIdentityCacheForTests } from '../../srv/crawler/utxo-identity';
 
 const OWNER = 'ab'.repeat(32);
 
 beforeEach(() => {
-    resetUtxoIdentityCache();
+    __resetUtxoIdentityCacheForTests();
     encodeCalls.length = 0;
     dustInitialNonce.mockReset();
 });

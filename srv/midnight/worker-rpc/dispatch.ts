@@ -2,6 +2,7 @@
 // Does not import `@sap/cds`, because the worker threads load it.
 
 import type { MessagePort } from 'node:worker_threads';
+import { inspect } from 'node:util';
 import { errorName, formatErrWithCauses } from '../../utils/format-error';
 import { findNightgateError, type NightgateErrorPayload } from '../../utils/errors';
 import { causeMessages } from '../submit-error-classification';
@@ -33,13 +34,21 @@ export function isWorkerRpcRequest(msg: unknown): msg is WorkerRpcRequest {
     return !!m && m.kind === 'rpc' && typeof m.method === 'string' && !!m.port;
 }
 
-export function createDispatcher(handlers: WorkerRpcHandlers, log: (level: 'warn', message: string) => void): (msg: unknown) => Promise<void> {
-    return async (msg: unknown): Promise<void> => {
-        if (!isWorkerRpcRequest(msg)) {
-            log('warn', `unexpected message: ${JSON.stringify(msg).slice(0, 80)}`);
-            return;
-        }
-        const { method, args, port } = msg;
+/** The error reply for a thrown value. */
+export function errorReplyOf(err: unknown): WorkerRpcErrorPayload {
+    const error: WorkerRpcErrorPayload = { name: errorName(err), message: formatErrWithCauses(err), causes: causeMessages(err) };
+    const coded = findNightgateError(err);
+    if (coded) error.nightgate = coded.toPayload();
+    return error;
+}
+
+export interface DispatcherOptions {
+    /** Runs the calls one after another in arrival order. `started` then says that the worker works on this call and on no other. */
+    oneAtATime?: boolean;
+}
+
+export function createDispatcher(handlers: WorkerRpcHandlers, log: (level: 'warn', message: string) => void, options: DispatcherOptions = {}): (msg: unknown) => Promise<void> {
+    const run = async ({ method, args, port }: WorkerRpcRequest): Promise<void> => {
         let reply: WorkerRpcReply;
         try {
             port.postMessage({ kind: 'started' } satisfies WorkerRpcStarted);
@@ -47,14 +56,7 @@ export function createDispatcher(handlers: WorkerRpcHandlers, log: (level: 'warn
             if (!fn) throw new Error(`Unknown method: ${method}`);
             reply = { ok: true, result: await fn(args) };
         } catch (err: unknown) {
-            const error: WorkerRpcErrorPayload = {
-                name: errorName(err),
-                message: formatErrWithCauses(err),
-                causes: causeMessages(err)
-            };
-            const coded = findNightgateError(err);
-            if (coded) error.nightgate = coded.toPayload();
-            reply = { ok: false, error };
+            reply = { ok: false, error: errorReplyOf(err) };
         }
         try {
             port.postMessage(reply);
@@ -65,5 +67,17 @@ export function createDispatcher(handlers: WorkerRpcHandlers, log: (level: 'warn
         } finally {
             port.close();
         }
+    };
+    let last: Promise<void> = Promise.resolve();
+    return (msg: unknown): Promise<void> => {
+        if (!isWorkerRpcRequest(msg)) {
+            log('warn', `unexpected message: ${inspect(msg, { depth: 1, breakLength: Infinity }).slice(0, 80)}`);
+            return Promise.resolve();
+        }
+        if (!options.oneAtATime) return run(msg);
+        const mine = last.then(() => run(msg));
+        // A call that failed to reply must not stop the calls behind it.
+        last = mine.catch(() => undefined);
+        return mine;
     };
 }

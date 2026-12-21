@@ -1,18 +1,15 @@
 // Shared helpers, command types and rate limits for the submission handlers.
-// SPDX-License-Identifier: Apache-2.0
-import cds from '@sap/cds';
+import cds, { type ActionRequest, type Request } from '@sap/cds';
 import { Documents, PredicateAttestations, Transactions, TransactionIdentifiers, TransactionResults, type Transaction, type TransactionResult } from '#cds-models/midnight';
 import { getArtifactGenerationDigest } from '../contract-registry';
-import { resolveNightgateRuntimeConfig, getNightgateConfig, mainnetSubmissionBlockReason } from '../../utils/nightgate-config';
+import { resolveNightgateRuntimeConfig, getNightgateConfig, mainnetSubmissionBlockReason, type NightgateNetwork } from '../../utils/nightgate-config';
 import { WorkflowReconciliationRequiredError, type StartJobResult } from '../background-jobs';
-import { UINT64_MAX, integerFormProblem, type ClaimPredicate } from '../verify-state';
+import { UINT64_MAX } from '../verify-state';
 import { effectiveSponsorPolicy, getGlobalSponsorPolicy, type SponsorPolicy } from '../sponsor-policy';
 import { currentGrantPolicy, consumeValueBudget, refundValueBudget } from '../../sessions/agent-grants';
-
 import { configInt } from '../../utils/config';
-import type { DbRunner, TxCapableDb } from '../../utils/db-types';
-import type { ActionRequest, Request } from '@sap/cds';
-import { isNightgateError, NightgateError, errorMessage } from '../../utils/errors';
+import type { DbRunner } from '../../utils/db-types';
+import { isNightgateError, JOB_ADMISSION_RETRY_AFTER_S, NightgateError, errorMessage } from '../../utils/errors';
 import { bareHex, HEX64_RE } from '../../utils/hex-patterns';
 import { withLockContentionRetry } from '../db-write-retry';
 const { DELETE, SELECT } = cds.ql;
@@ -86,30 +83,26 @@ export type DocPairBundle = {
     schema?: SchemaSlotWire[]; openingA?: OpeningWire; openingB?: OpeningWire;
 };
 
-export type BatchClaimCommand = {
-    predicateAttestationId: string; predicate: ClaimPredicate; unit?: string;
-    validUntil?: number;
-    /** Missing only for the claims that compare two documents. */
-    fieldKey?: string;
-    /** Salt of the field. Required for single-field claims. */
-    salt?: string;
-    // numeric ('lessOrEqual' | 'greaterOrEqual')
-    threshold?: string; opCode?: number; value?: string;
-    // 'bytesEquality'
-    expectedDigest?: string;
-    // 'setMembership'
-    setRoot?: string; valueDigest?: string; setSiblings?: string[]; setDirs?: boolean[];
-    // 'documentIntegrity' and 'documentDiff'. Document A is the batch payloadHash.
-    payloadHashB?: string; attesterIdB?: string; allowedMask?: number; k?: number;
-    schema?: SchemaSlotWire[]; openingA?: OpeningWire; openingB?: OpeningWire;
-    siblings?: string[]; dirs?: boolean[];
-};
+/** A claim on one field of the content root, with the path to its leaf. */
+export type FieldClaim = { fieldKey: string; salt: string; siblings: string[]; dirs: boolean[] };
+/** A claim that compares two documents. Document A is the batch payload. */
+export type DocumentPairClaim = { payloadHashB: string; attesterIdB?: string; schema: SchemaSlotWire[]; openingA: OpeningWire; openingB: OpeningWire };
+
+/** One claim of a batch with the fields its predicate needs. */
+export type BatchClaimTerms =
+    | (FieldClaim & { predicate: 'lessOrEqual' | 'greaterOrEqual'; value: string; threshold: string; opCode: 0 | 1; unit?: string })
+    | (FieldClaim & { predicate: 'bytesEquality'; expectedDigest: string })
+    | (FieldClaim & { predicate: 'setMembership'; valueDigest: string; setRoot: string; setSiblings: string[]; setDirs: boolean[] })
+    | (DocumentPairClaim & { predicate: 'documentIntegrity'; allowedMask: number })
+    | (DocumentPairClaim & { predicate: 'documentDiff'; k: number });
+
+export type BatchClaimCommand = BatchClaimTerms & { predicateAttestationId: string };
 
 export type ContractCommandV1 =
     | { op: 'deploy'; contractName: string; initialPrivateState: unknown; sponsorSessionId?: string; recoveryId?: string }
     | { op: 'call'; contractAddress: string; circuit: string; contractName: string; args: unknown[]; initialPrivateState?: unknown; sponsorSessionId?: string; merkleProof?: MerkleProofBundle; mintedTokenType?: string }
     | { op: 'callBatch'; contractAddress: string; calls: Array<{ circuit: string; args: unknown[]; merkleProof?: MerkleProofBundle }>; contractName: string; initialPrivateState?: unknown; sponsorSessionId?: string; merkleProof?: MerkleProofBundle; independentCalls?: boolean; orderedPrefix?: number }
-    | { op: 'fieldPredicateWorkflow'; predicateAttestationId: string; validUntil?: number; payloadHash: string; attesterId: string; fieldKey: string; contractAddress: string; contractName: string; predicate: string; threshold: string; opCode: number; unit?: string; value: string; salt: string; siblings: string[]; dirs: boolean[]; contentRoot?: string; schemaId?: string; sponsorSessionId?: string }
+    | { op: 'fieldPredicateWorkflow'; predicateAttestationId: string; validUntil?: number; payloadHash: string; attesterId: string; fieldKey: string; contractAddress: string; contractName: string; predicate: string; threshold: string; opCode: number; unit?: string | null; value: string; salt: string; siblings: string[]; dirs: boolean[]; contentRoot?: string; schemaId?: string; sponsorSessionId?: string }
     | { op: 'fieldEqualityWorkflow'; predicateAttestationId: string; validUntil?: number; payloadHash: string; attesterId: string; fieldKey: string; contractAddress: string; contractName: string; expectedDigest: string; salt: string; siblings: string[]; dirs: boolean[]; contentRoot?: string; schemaId?: string; sponsorSessionId?: string }
     | { op: 'fieldMembershipWorkflow'; predicateAttestationId: string; validUntil?: number; payloadHash: string; attesterId: string; fieldKey: string; contractAddress: string; contractName: string; setRoot: string; valueDigest: string; salt: string; siblings: string[]; dirs: boolean[]; setSiblings: string[]; setDirs: boolean[]; contentRoot?: string; schemaId?: string; sponsorSessionId?: string }
     | { op: 'fieldPredicateBatchWorkflow'; payloadHash: string; attesterId: string; validUntil?: number; contractAddress: string; contractName: string; contentRoot?: string; schemaId?: string; claims: BatchClaimCommand[]; sponsorSessionId?: string }
@@ -130,7 +123,7 @@ export type ContractCommandV1 =
 export type ContractCommandV1WithProvenance = ContractCommandV1 & { artifactDigest?: string };
 
 /** The command a sponsor job stores. The executor reads the policy again when it runs. */
-export type SponsorJobCommand = Partial<Pick<SponsorPolicy, 'allowedContracts' | 'allowedCircuits' | 'allowDeploy' | 'ownContracts' | 'allowedTokenTypes' | 'allowUnshieldedOffers' | 'allowedUnshieldedTokenTypes'>> & {
+export type SponsorJobCommand = {
     sponsorSessionId: string;
     grantId?: string;
 } & (
@@ -138,16 +131,8 @@ export type SponsorJobCommand = Partial<Pick<SponsorPolicy, 'allowedContracts' |
     | { op: 'sponsorUnbound'; unboundTxB64?: string; swap?: { makerHalfB64: string; takerHalfB64: string; offerId?: string }; transfer?: { txB64: string; tokenType: string; amount: string } }
 );
 
-/** A non-negative integer argument up to `max`: the value, or what is wrong with it. */
-export function readUnsignedArg(raw: unknown, name: string, max: bigint, exceeds: string): bigint | string {
-    if (raw === undefined || raw === null || raw === '') return `${name} is required`;
-    const form = integerFormProblem(raw, name);
-    if (form) return form;
-    let n: bigint;
-    try { n = BigInt(raw as string | number | bigint); } catch { return `${name} must be an integer (decimal string)`; }
-    if (n < 0n) return `${name} must be a non-negative integer`;
-    if (n > max) return `${name} ${exceeds}`;
-    return n;
+export function isSponsorJobCommand(raw: unknown): raw is SponsorJobCommand {
+    return typeof raw === 'object' && raw !== null && 'op' in raw && (raw.op === 'sponsorFinalized' || raw.op === 'sponsorUnbound');
 }
 
 /** The `args` JSON of a contract call: the array, or what is wrong with it. An absent value is no arguments. */
@@ -161,9 +146,28 @@ export function readArgsJson(args: string | null | undefined): unknown[] | strin
     }
 }
 
-export const VALUE_EXCEEDS = 'exceeds Uint<64>';
-
 export interface InclusionPath { siblings: string[]; dirs: boolean[] }
+
+/** A refused request parameter, thrown by a check that runs before the handler acts. */
+export function invalidArgument(message: string): NightgateError {
+    return new NightgateError('INVALID_ARGUMENT', message);
+}
+
+export function isInvalidArgument(err: unknown): err is NightgateError {
+    return isNightgateError(err) && err.code === 'INVALID_ARGUMENT';
+}
+
+/** Runs checks that throw. A refused parameter answers 400, another NightgateError its own status, and both give undefined. */
+export async function readRequestInput<T>(req: ActionRequest<unknown, unknown>, read: () => T | Promise<T>): Promise<T | undefined> {
+    try {
+        return await read();
+    } catch (err) {
+        if (isInvalidArgument(err)) req.reject(400, err.message);
+        else if (isNightgateError(err)) req.reject(err);
+        else throw err;
+        return undefined;
+    }
+}
 
 /** A 32-byte hash as bare lowercase hex, or undefined when `value` is none. A caller may write it with `0x` and in either case. */
 export function readHash32(value: unknown): string | undefined {
@@ -172,9 +176,7 @@ export function readHash32(value: unknown): string | undefined {
     return HEX64_RE.test(bare) ? bare : undefined;
 }
 
-/**
- * Checks a fixed-depth Merkle path and returns it with lowercase hashes, or what is wrong. CAP does not check the hex format of `array of Hex64`.
- */
+/** Checks a fixed-depth Merkle path and returns it with lowercase hashes, or what is wrong. A path inside the `calls` JSON text reaches no check of CAP. */
 export function readInclusionPath(siblings: unknown, dirs: unknown, depth: number, names: { siblings: string; dirs: string }): InclusionPath | string {
     const sibs = siblings ?? [];
     const ds = dirs ?? [];
@@ -187,66 +189,58 @@ export function readInclusionPath(siblings: unknown, dirs: unknown, depth: numbe
     return { siblings: hashes as string[], dirs: ds as boolean[] };
 }
 
-/** `readInclusionPath` for a request: on bad input it rejects with 400 and returns null. */
-export function parseInclusionPath(
-    req: ActionRequest<unknown, unknown>, siblings: unknown, dirs: unknown, depth: number, names: { siblings: string; dirs: string }
-): InclusionPath | null {
-    const path = readInclusionPath(siblings, dirs, depth, names);
-    if (typeof path === 'string') { req.reject(400, path); return null; }
-    return path;
-}
-
-/** `readInclusionPath` that throws the problem, for checks inside a parse loop. */
+/** `readInclusionPath` that throws the problem as a refused parameter. */
 export function inclusionPathOrThrow(siblings: unknown, dirs: unknown, depth: number, names: { siblings: string; dirs: string }): InclusionPath {
     const path = readInclusionPath(siblings, dirs, depth, names);
-    if (typeof path === 'string') throw new Error(path);
+    if (typeof path === 'string') throw invalidArgument(path);
     return path;
 }
 
 export function validateSchemaSlots(schema: unknown, name: string, width = 16): SchemaSlotWire[] {
     if (!Array.isArray(schema) || schema.length !== width) {
-        throw new Error(`${name} must be an array of exactly ${width} slot descriptors`);
+        throw invalidArgument(`${name} must be an array of exactly ${width} slot descriptors`);
     }
     return schema.map((entry: unknown, i: number) => {
-        if (!entry || typeof entry !== 'object') throw new Error(`${name}[${i}] must be an object`);
+        if (!entry || typeof entry !== 'object') throw invalidArgument(`${name}[${i}] must be an object`);
         const d = entry as Record<string, unknown>;
         const fieldKey = readHash32(d.fieldKey);
-        if (!fieldKey) throw new Error(`${name}[${i}].fieldKey must be 64 hex chars (32 bytes)`);
+        if (!fieldKey) throw invalidArgument(`${name}[${i}].fieldKey must be 64 hex chars (32 bytes)`);
         if (d.kind !== 0 && d.kind !== 1 && d.kind !== 2) {
-            throw new Error(`${name}[${i}].kind must be 0 (uint), 1 (bytes) or 2 (padding)`);
+            throw invalidArgument(`${name}[${i}].kind must be 0 (uint), 1 (bytes) or 2 (padding)`);
         }
         let scaleBig: bigint;
-        try { scaleBig = BigInt((d.scale ?? '0') as string | number | bigint); } catch { throw new Error(`${name}[${i}].scale must be an integer (decimal string)`); }
-        if (scaleBig < 0n || scaleBig > UINT64_MAX) throw new Error(`${name}[${i}].scale must fit Uint<64>`);
+        try { scaleBig = BigInt((d.scale ?? '0') as string | number | bigint); } catch { throw invalidArgument(`${name}[${i}].scale must be an integer (decimal string)`); }
+        if (scaleBig < 0n || scaleBig > UINT64_MAX) throw invalidArgument(`${name}[${i}].scale must fit Uint<64>`);
         return { fieldKey, kind: d.kind, scale: scaleBig.toString() };
     });
 }
 
 export function validateOpening(opening: unknown, name: string, width = 16): OpeningWire {
-    if (!opening || typeof opening !== 'object') throw new Error(`${name} must be an object`);
+    if (!opening || typeof opening !== 'object') throw invalidArgument(`${name} must be an object`);
     const o = opening as Record<string, unknown>;
     const saltSeed = readHash32(o.saltSeed);
-    if (!saltSeed) throw new Error(`${name}.saltSeed must be 64 hex chars (32 bytes)`);
+    if (!saltSeed) throw invalidArgument(`${name}.saltSeed must be 64 hex chars (32 bytes)`);
     if (!Array.isArray(o.slots) || o.slots.length !== width) {
-        throw new Error(`${name}.slots must be an array of exactly ${width} slot openings`);
+        throw invalidArgument(`${name}.slots must be an array of exactly ${width} slot openings`);
     }
     const slots = o.slots.map((entry: unknown, i: number) => {
-        if (!entry || typeof entry !== 'object') throw new Error(`${name}.slots[${i}] must be an object`);
+        if (!entry || typeof entry !== 'object') throw invalidArgument(`${name}.slots[${i}] must be an object`);
         const s = entry as Record<string, unknown>;
-        if (typeof s.present !== 'boolean') throw new Error(`${name}.slots[${i}].present must be a boolean`);
+        if (typeof s.present !== 'boolean') throw invalidArgument(`${name}.slots[${i}].present must be a boolean`);
         const out: { present: boolean; value?: string; valueDigest?: string } = { present: s.present };
-        if (s.value !== undefined) {
+        // prepareDocumentProof answers the value a slot does not have as null.
+        if (s.value != null) {
             let v: bigint;
-            try { v = BigInt(s.value as string | number | bigint); } catch { throw new Error(`${name}.slots[${i}].value must be an integer (decimal string)`); }
-            if (v < 0n || v > UINT64_MAX) throw new Error(`${name}.slots[${i}].value must fit Uint<64>`);
+            try { v = BigInt(s.value as string | number | bigint); } catch { throw invalidArgument(`${name}.slots[${i}].value must be an integer (decimal string)`); }
+            if (v < 0n || v > UINT64_MAX) throw invalidArgument(`${name}.slots[${i}].value must fit Uint<64>`);
             out.value = v.toString();
         }
-        if (s.valueDigest !== undefined) {
+        if (s.valueDigest != null) {
             out.valueDigest = readHash32(s.valueDigest);
-            if (!out.valueDigest) throw new Error(`${name}.slots[${i}].valueDigest must be 64 hex chars (32 bytes)`);
+            if (!out.valueDigest) throw invalidArgument(`${name}.slots[${i}].valueDigest must be 64 hex chars (32 bytes)`);
         }
         if (s.present && out.value === undefined && out.valueDigest === undefined) {
-            throw new Error(`${name}.slots[${i}]: a present slot needs value or valueDigest`);
+            throw invalidArgument(`${name}.slots[${i}]: a present slot needs value or valueDigest`);
         }
         return out;
     });
@@ -256,27 +250,6 @@ export function validateOpening(opening: unknown, name: string, width = 16): Ope
 /** True when the mask lets every real field change, so the claim is empty. The circuit rejects that, so callers answer 400 before proving. */
 export function isVacuousMask(allowedMask: number, schema: SchemaSlotWire[]): boolean {
     return schema.every((s, i) => s.kind === 2 || (allowedMask & (1 << i)) !== 0);
-}
-
-
-/** Checks the schema and both document openings. On bad input it rejects with 400 and returns null. */
-export function parseDocPairInputs(
-    req: ActionRequest<unknown, unknown>,
-    schema: unknown,
-    openingA: unknown,
-    openingB: unknown,
-    width = 16
-): { schema: SchemaSlotWire[]; openingA: OpeningWire; openingB: OpeningWire } | null {
-    try {
-        return {
-            schema: validateSchemaSlots(schema, 'schema', width),
-            openingA: validateOpening(openingA, 'openingA', width),
-            openingB: validateOpening(openingB, 'openingB', width)
-        };
-    } catch (e: unknown) {
-        req.reject(400, errorMessage(e));
-        return null;
-    }
 }
 
 /**
@@ -299,7 +272,7 @@ export function facadeConfigFromEnv() {
     };
 }
 
-export function recordedNetworkId(): string | null {
+export function recordedNetworkId(): NightgateNetwork | null {
     try { return facadeConfigFromEnv().networkId ?? null; } catch { return null; }
 }
 
@@ -369,12 +342,6 @@ async function returnValueBudgetOfRepeat(req: object, result: unknown): Promise<
     }
 }
 
-/** Runs `fn` in one transaction of `db`, commit on return and rollback on throw. A test double without `tx` runs it directly. */
-export async function runInOneTransaction<T>(db: TxCapableDb, fn: (tx: DbRunner) => Promise<T>): Promise<T> {
-    if (typeof db?.tx === 'function') return db.tx(fn);
-    return fn(db);
-}
-
 export function setRetryAfter(req: ActionRequest<unknown, unknown>, seconds: number): void {
     try { req.http?.res?.set?.('Retry-After', String(seconds)); } catch { /* header is a courtesy */ }
 }
@@ -386,7 +353,7 @@ export async function runSubmission<T>(req: ActionRequest<unknown, unknown>, op:
         return result;
     } catch (err) {
         if (isNightgateError(err)) {
-            if (err.code === 'JOB_ADMISSION_BUSY') setRetryAfter(req, (err as { retryAfterSeconds?: number }).retryAfterSeconds ?? 2);
+            if (err.code === 'JOB_ADMISSION_BUSY') setRetryAfter(req, JOB_ADMISSION_RETRY_AFTER_S);
             return req.reject(err);
         }
         const msg = errorMessage(err);

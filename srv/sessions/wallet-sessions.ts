@@ -1,4 +1,4 @@
-import cds from '@sap/cds';
+import cds, { type Request } from '@sap/cds';
 import { WalletSessions, type WalletSession } from '#cds-models/midnight';
 import { getEncryptionKey, encrypt, decrypt, hashViewingKey } from '../utils/crypto';
 import { walletSessionViewingKeyBinding, walletSessionSeedBinding } from '../utils/envelope-bindings';
@@ -6,36 +6,33 @@ import { validateViewingKey, futureTimeProblem } from '../utils/validation';
 import { deriveAccountId, deriveStoragePassword, adoptFormerSpellings, forgetAccountKeys } from '../submission/wallet-material-factory';
 import { hexParamAsSent } from '../utils/hex-input';
 import { resolveAccountDek } from '../submission/account-keys';
-import { getWalletBalance, estimateSendTokenFee } from '../submission/token-ops';
 import { hasWalletFacade, getFacadeOrigin } from '../submission/wallet-facade-builder';
-import { walletGetSyncProgress } from '../midnight/wallet-worker-client';
-import { getNightgateConfig, mainnetSubmissionBlockReason, getConfiguredNightgateNetwork, normalizeNightgateNetwork } from '../utils/nightgate-config';
-import { startJob, registerBackgroundJobProcessor, runWithoutAmbientTx, supersedeQueuedJobs, findLatestJob, JobAdmissionBusyError } from '../submission/background-jobs';
-import { declaredJobKindTraits } from '../submission/job-kinds';
-import { mnemonicToBip39SeedHex } from '../utils/wallet-hd';
+import { walletGetSyncProgress, walletGetBalance, walletEstimateTransferFee } from '../midnight/wallet-worker-client';
+import { getNightgateConfig, getConfiguredNightgateNetwork, normalizeNightgateNetwork } from '../utils/nightgate-config';
+import { startJob, registerBackgroundJobProcessor, registerBackgroundJobReconciliationFinalizer, runWithoutAmbientTx, supersedeQueuedJobs, findLatestJob, JobAdmissionBusyError } from '../submission/background-jobs';
+import { JOB_KINDS, declaredJobKindTraits } from '../submission/job-kinds';
 import { deriveWalletInfo, resolveBip39SeedHex, deriveViewingKeyForAccount } from '../utils/wallet-info';
-import { resolveFeeSponsor, FeeSponsorError, getConfiguredFeeSponsorSessions } from '../submission/fee-sponsor';
-import { isSessionExpired, isConfiguredPlatformSponsor, SPONSOR_ONLY_PAYS } from '../utils/session-expiry';
+import { resolveFeeSponsor, FeeSponsorError } from '../submission/fee-sponsor';
+import { getConfiguredFeeSponsorSessions, isSessionExpired, isConfiguredPlatformSponsor, SPONSOR_ONLY_PAYS } from '../utils/session-expiry';
 import { checkRateClass } from '../utils/rate-classes';
 import { configMs } from '../utils/config';
 import { syncGateReading, syncReadingMaxAgeMs } from '../submission/sponsor-sync-gate';
 
 import { affectedRows, type DbRunner, type Row } from '../utils/db-types';
-import { WALLET_COMMAND_KINDS, executeWalletCommand, checkSigningSession, loadSigningSessionAccountId, evictFacadeUnlessShared, rejectSession } from './wallet-session-lifecycle';
+import { WALLET_COMMAND_KINDS, type WalletCommand, executeWalletCommand, finalizeWalletJob, checkSigningSession, loadSigningSessionAccountId, evictFacadeUnlessShared, rejectSession, closedSession, forgetClosedSessions } from './wallet-session-lifecycle';
 import { SessionNotFoundError, errorMessage } from '../utils/errors';
-import { connectWallet, connectWalletForSigning, deregisterFromDustGeneration, disconnectWallet, getSponsorPoolStatus, getWalletSyncProgress, registerForDustGeneration, sendToken, deriveWalletInfo as deriveWalletInfoAction, getWalletBalance as getWalletBalanceAction, estimateSendTokenFee as estimateSendTokenFeeAction } from '#cds-models/NightgateService';
-import type { Request } from '@sap/cds';
+import { connectWallet, connectWalletForSigning, deregisterFromDustGeneration, disconnectWallet, getSponsorPoolStatus, getWalletSyncProgress, registerForDustGeneration, sendToken, deriveWalletInfo as deriveWalletInfoAction, getWalletBalance, estimateSendTokenFee } from '#cds-models/NightgateService';
 import { requireUserId } from '../utils/request-types';
-import { SEED_HEX_RE } from '../utils/hex-patterns';
 import { UINT128_MAX, int64Value } from '../utils/numbers';
 import { receiverKind, RECEIVER_PREFIXES } from '../utils/midnight-address';
+import { withTimeout } from '../utils/timeout';
+import { rejectIfMainnetBlocked } from '../submission/actions/common';
 
 export { closeSessionsFromPreviousProcess, startSessionCleanup, adoptStoredSpellings } from './wallet-session-sweep';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
 
 const log = cds.log('nightgate:sessions');
-
 
 // Wallet reads answer 503 WALLET_SYNCING after this time instead of waiting for the
 // wallet to finish syncing. A value <= 0 waits forever.
@@ -73,15 +70,6 @@ const MAX_NIGHT_AMOUNT_ATOMS = 10n ** 18n;
 // The NIGHT supply limit does not apply to other tokens.
 const MAX_CUSTOM_TOKEN_ATOMS = UINT128_MAX;
 
-function rejectIfMainnetBlocked(req: Request): boolean {
-    const reason = mainnetSubmissionBlockReason(getNightgateConfig());
-    if (reason) {
-        req.reject?.(403, reason);
-        return true;
-    }
-    return false;
-}
-
 function parseNightAmount(raw: string | null | undefined, customToken = false): { ok: true; value: bigint } | { ok: false; msg: string } {
     if (!raw) return { ok: false, msg: 'amount is required' };
     let value: bigint;
@@ -98,6 +86,7 @@ function parseNightAmount(raw: string | null | undefined, customToken = false): 
 export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: DbRunner): void {
     for (const kind of WALLET_COMMAND_KINDS) {
         registerBackgroundJobProcessor(kind, 1, declaredJobKindTraits(kind), (command, row) => executeWalletCommand(command, row, db));
+        if (JOB_KINDS[kind].finalizer === 'wallet') registerBackgroundJobReconciliationFinalizer(kind, 1, finalizeWalletJob);
     }
     srv.on(connectWallet, async (req) => {
         if (!checkRateClass('wallet', 'wallet', req)) return;
@@ -110,10 +99,6 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         const validationError = validateViewingKey(viewingKey);
         if (validationError || !viewingKey) {
             return req.reject(400, validationError ?? 'viewingKey is required');
-        }
-        // Length limit, so the label cannot be misused to store data.
-        if (label !== undefined && label !== null && String(label).length > 100) {
-            return req.reject(400, 'label must be at most 100 characters');
         }
 
         const encKey = getEncryptionKey();
@@ -181,8 +166,8 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         try {
             return await deriveWalletInfo({ mnemonic, seedHex, accountIndex: account, network });
         } catch (e: unknown) {
-            // Generic message, so no secret ends up in the response or the logs.
-            cds.log('nightgate').error('deriveWalletInfo failed:', e instanceof Error ? e.message : 'unknown');
+            // Only the error's name: its message may quote the secret.
+            log.error('deriveWalletInfo failed:', e instanceof Error ? e.name : 'unknown');
             return req.reject(500, 'wallet derivation failed');
         }
     });
@@ -201,17 +186,10 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         }
 
         let bip39SeedHex: string;
-        if (mnemonic) {
-            try {
-                bip39SeedHex = mnemonicToBip39SeedHex(mnemonic);
-            } catch {
-                return req.reject(400, 'mnemonic is not a valid BIP39 phrase');
-            }
-        } else if (seedHex) {
-            if (!SEED_HEX_RE.test(seedHex)) return req.reject(400, 'seedHex must be 128 hex chars (64-byte BIP39 seed)');
-            bip39SeedHex = seedHex.toLowerCase();
-        } else {
-            return req.reject(400, 'either mnemonic or seedHex (64-byte BIP39 seed, 128 hex chars) is required');
+        try {
+            bip39SeedHex = resolveBip39SeedHex({ mnemonic, seedHex });
+        } catch (e: unknown) {
+            return req.reject(400, (e instanceof Error && e.message) || 'invalid wallet secret');
         }
 
         // Read outside the request transaction, because the key derivation below is slow
@@ -238,7 +216,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         try {
             derivedViewingKey = await deriveViewingKeyForAccount(bip39SeedHex, account);
         } catch (e: unknown) {
-            log.error('viewing-key derivation failed:', e instanceof Error ? e.message : 'unknown');
+            log.error('viewing-key derivation failed:', e instanceof Error ? e.name : 'unknown');
             return req.reject(500, 'wallet derivation failed');
         }
         if (derivedViewingKey.toLowerCase() !== sessionViewingKey.toLowerCase()) {
@@ -261,42 +239,38 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
             return { sessionId, signingEnabled: true, jobId: null, status: null };
         }
 
+        const accountId = deriveAccountId(sessionViewingKey);
+
+        // A job that does not start fails the request, and the seed above rolls back with it.
+        const job = await startJobOrRetryAfter(req, {
+            kind: 'connectWalletForSigning',
+            sessionId,
+            idempotencyKey,
+            // The stored request copy must never contain secrets.
+            request: { sessionId, accountIdPrefix: accountId.slice(0, 16) },
+            requestedBy: userId,
+            commandVersion: 1,
+            // Encrypted so that someone with database write access cannot change a replayed job.
+            encryptCommand: true,
+            command: { op: 'prewarm' } satisfies WalletCommand
+        });
+        log.info('facade pre-warm job', job.jobId.slice(0, 8), 'started for', accountId.slice(0, 16));
+
+        // Cancel older queued prewarms of this session. This runs in the request transaction,
+        // because a separate write would deadlock with a pool of one connection.
+        // A failure is harmless, because the UPDATE runs inside its own savepoint.
         try {
-            const accountId = deriveAccountId(sessionViewingKey);
-
-            const job = await startJob({
-                kind: 'connectWalletForSigning',
-                sessionId,
-                idempotencyKey,
-                // The stored request copy must never contain secrets.
-                request: { sessionId, accountIdPrefix: accountId.slice(0, 16) },
-                requestedBy: userId,
-                commandVersion: 1,
-                // Encrypted so that someone with database write access cannot change a replayed job.
-                encryptCommand: true,
-                command: { op: 'prewarm' }
-            });
-            log.info('facade pre-warm job', job.jobId.slice(0, 8), 'started for', accountId.slice(0, 16));
-
-            // Cancel older queued prewarms of this session. This runs in the request transaction,
-            // because a separate write would deadlock with a pool of one connection.
-            // A failure is harmless, because the UPDATE runs inside its own savepoint.
-            try {
-                await supersedeQueuedJobs('connectWalletForSigning', sessionId, job.jobId);
-            } catch (err: unknown) {
-                log.warn('prewarm supersede sweep failed:', errorMessage(err));
-            }
-
-            return {
-                sessionId,
-                signingEnabled: true,
-                jobId: job.jobId,
-                status: job.status
-            };
+            await supersedeQueuedJobs('connectWalletForSigning', sessionId, job.jobId);
         } catch (err: unknown) {
-            log.warn('pre-warm scheduling failed:', errorMessage(err));
-            return { sessionId, signingEnabled: true, jobId: null, status: null };
+            log.warn('prewarm supersede sweep failed:', errorMessage(err));
         }
+
+        return {
+            sessionId,
+            signingEnabled: true,
+            jobId: job.jobId,
+            status: job.status
+        };
     });
 
     srv.on(disconnectWallet, async (req) => {
@@ -314,28 +288,23 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
 
         if (!session) return req.reject(new SessionNotFoundError(sessionId));
 
-        if (isSessionExpired(sessionId, session.expiresAt)) {
+        // Only an active row is closed, so a repeated call keeps the first closing time.
+        const close = async () => {
             await runWithoutAmbientTx(() => db.run(
-                UPDATE.entity(WalletSessions)
-                    .set({ isActive: false, encryptedViewingKey: null, encryptedSeedKey: null })
-                    .where({ sessionId, userId })
+                UPDATE.entity(WalletSessions).set(closedSession()).where({ sessionId, userId, isActive: true })
             ));
+            forgetClosedSessions([sessionId]);
+        };
+
+        if (isSessionExpired(sessionId, session.expiresAt)) {
+            await close();
             // The cleanup timer only looks at active rows. Evict here, or the keys stay in memory.
             await evictFacadeUnlessShared(db, session, 'disconnectWallet(expired)');
             return req.reject(410, 'Session expired');
         }
 
         // Deactivate first, as evictFacadeUnlessShared requires.
-        await runWithoutAmbientTx(() => db.run(
-            UPDATE.entity(WalletSessions)
-                .set({
-                    disconnectedAt: new Date().toISOString(),
-                    isActive: false,
-                    encryptedViewingKey: null,
-                    encryptedSeedKey: null
-                })
-                .where({ sessionId, userId })
-        ));
+        await close();
 
         await evictFacadeUnlessShared(db, session, 'disconnectWallet');
         return { sessionId, isActive: false };
@@ -363,7 +332,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
             requestedBy: userId,
             commandVersion: 1,
             encryptCommand: true,
-            command: { op: 'registerDust', dustReceiverAddress: dustReceiverAddress || undefined }
+            command: { op: 'registerDust', dustReceiverAddress: dustReceiverAddress || undefined } satisfies WalletCommand
         });
     });
 
@@ -403,7 +372,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
             requestedBy: userId,
             commandVersion: 1,
             encryptCommand: true,
-            command: { op: 'deregisterDust', sponsorSessionId: sponsor?.sponsorSessionId }
+            command: { op: 'deregisterDust', sponsorSessionId: sponsor?.sponsorSessionId } satisfies WalletCommand
         });
     });
 
@@ -446,11 +415,11 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
             requestedBy: userId,
             commandVersion: 1,
             encryptCommand: true,
-            command: { op: 'sendToken', receiverAddress, amount, ttlIso, tokenType }
+            command: { op: 'sendToken', receiverAddress, amount, ttlIso, tokenType } satisfies WalletCommand
         });
     });
 
-    srv.on(getWalletBalanceAction, async (req) => {
+    srv.on(getWalletBalance, async (req) => {
         const userId = requireUserId(req);
         if (!userId) return;
         if (!checkRateClass('read', 'read', req)) return;
@@ -462,7 +431,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         if (!sess.ok) return rejectSession(req, sess);
 
         try {
-            return await getWalletBalance({ cacheKey: sess.accountId, syncTimeoutMs: readSyncTimeoutMs() });
+            return await walletGetBalance({ sessionId: sess.accountId, syncTimeoutMs: readSyncTimeoutMs() });
         } catch (err) {
             return rejectWorkerReadError(req, 'getWalletBalance', err);
         }
@@ -481,29 +450,14 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         // Loading a wallet that is not in memory yet can take long and has no other limit.
         // So each sponsor read gets its own timeout.
         const perSponsorTimeoutMs = configMs('NIGHTGATE_SPONSOR_STATUS_TIMEOUT_MS');
-        const withCap = async <T>(work: Promise<T>, what: string): Promise<T> => {
-            let timer: NodeJS.Timeout | undefined;
-            try {
-                return await Promise.race([
-                    work,
-                    new Promise<never>((_, reject) => {
-                        timer = setTimeout(
-                            () => reject(new Error(`${what} did not answer within ${perSponsorTimeoutMs}ms (facade still warming up?)`)),
-                            perSponsorTimeoutMs
-                        );
-                    })
-                ]);
-            } finally {
-                if (timer) clearTimeout(timer);
-            }
-        };
+        const noAnswer = () => new Error(`sponsor status read did not answer within ${perSponsorTimeoutMs}ms (facade still warming up?)`);
 
         // A busy worker must not make the pool look empty. In that case the last known dust
         // figures are returned instead, marked stale and not usable.
         const resolved = new Map<string, { accountId: string; maySeeAmounts: boolean }>();
         const unusable = (sessionId: string, lastError: string) => ({
             sessionId, configured: true, usable: false, dustBalance: null, unshieldedNight: null,
-            totalNightUtxoCount: 0, registeredNightUtxos: 0, dustNotes: 0, pendingDustNotes: 0, dustRestoreCount: 0,
+            totalNightUtxoCount: 0, registeredNightUtxoCount: 0, dustAvailableCount: 0, dustPendingCount: 0, dustRestoreCount: 0,
             caughtUp: false, stale: false, asOf: null, lastError
         });
         const lastKnown = (sessionId: string, lastError: string) => {
@@ -518,9 +472,9 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
                 dustBalance: r.maySeeAmounts ? d.balance : null,
                 unshieldedNight: null,
                 totalNightUtxoCount: d.totalNightUtxos,
-                registeredNightUtxos: d.registeredNightUtxos,
-                dustNotes: d.availableNotes,
-                pendingDustNotes: d.pendingNotes,
+                registeredNightUtxoCount: d.registeredNightUtxos,
+                dustAvailableCount: d.availableNotes,
+                dustPendingCount: d.pendingNotes,
                 dustRestoreCount: d.restoreCount,
                 caughtUp: syncGateReading(progress).caughtUp,
                 stale: true,
@@ -549,35 +503,28 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
             // A status read must not load the wallet, which getWalletBalance would do.
             // Both checks are needed, because a just-loaded wallet has no progress yet.
             if (!progress && !hasWalletFacade(sess.accountId)) {
-                return {
-                    ...unusable(sessionId, 'sponsor facade is not warm yet; ask again once it has synced'),
-                    caughtUp: false
-                };
+                return unusable(sessionId, 'sponsor facade is not warm yet; ask again once it has synced');
             }
             try {
-                const balance = await getWalletBalance({
-                    cacheKey: sess.accountId,
+                const balance = await walletGetBalance({
+                    sessionId: sess.accountId,
                     syncTimeoutMs: readSyncTimeoutMs(),
                     // Pass the timeout to the worker call too, or abandoned calls pile up.
                     rpcTimeoutMs: perSponsorTimeoutMs
                 });
-                // How many transactions a sponsor can pay at once depends on its free dust notes.
-                // Its own registrations do not matter, because another wallet's NIGHT can generate its dust.
-                const ownRegistered = balance.registeredNightUtxoCount;
-                const pendingNotes = balance.dustPendingCount;
-                const dustNotes = balance.dustAvailableCount;
                 const gate = syncGateReading(walletGetSyncProgress(sess.accountId));
                 return {
                     sessionId,
                     configured: true,
-                    // Own registrations are deliberately not required.
-                    usable: gate.caughtUp && dustNotes > 0 && BigInt(balance.dustBalance) > 0n,
+                    // Free dust notes decide how many transactions a sponsor can pay at once. Its own registrations
+                    // do not matter, because another wallet's NIGHT can generate its dust.
+                    usable: gate.caughtUp && balance.dustAvailableCount > 0 && BigInt(balance.dustBalance) > 0n,
                     dustBalance: maySeeAmounts ? balance.dustBalance : null,
                     unshieldedNight: maySeeAmounts ? balance.unshieldedNight : null,
                     totalNightUtxoCount: balance.totalNightUtxoCount,
-                    registeredNightUtxos: ownRegistered,
-                    dustNotes,
-                    pendingDustNotes: pendingNotes,
+                    registeredNightUtxoCount: balance.registeredNightUtxoCount,
+                    dustAvailableCount: balance.dustAvailableCount,
+                    dustPendingCount: balance.dustPendingCount,
                     dustRestoreCount: balance.dustRestoreCount,
                     caughtUp: gate.caughtUp,
                     stale: false,
@@ -602,7 +549,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
                 const id = sponsorIds[index];
                 if (id === undefined) return;
                 try {
-                    rows[index] = await withCap(readSponsor(id), 'sponsor status read');
+                    rows[index] = await withTimeout(readSponsor(id), perSponsorTimeoutMs, noAnswer);
                 } catch (err) {
                     const msg = errorMessage(err);
                     rows[index] = lastKnown(id, msg) ?? unusable(id, msg);
@@ -650,9 +597,9 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         return {
             known: true,
             caughtUp: p.caughtUp,
-            appliedIndex: p.appliedIndex,
-            streamTip: p.streamTip,
-            behindEvents: p.behindEvents,
+            appliedIndex: int64Value(p.appliedIndex),
+            streamTip: int64Value(p.streamTip),
+            behindEvents: int64Value(p.behindEvents),
             eventsPerSecond: p.eventsPerSecond,
             etaSeconds: p.etaSeconds,
             blockHeight: int64Value(p.blockHeight),
@@ -672,7 +619,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         };
     });
 
-    srv.on(estimateSendTokenFeeAction, async (req) => {
+    srv.on(estimateSendTokenFee, async (req) => {
         const userId = requireUserId(req);
         if (!userId) return;
         if (!checkRateClass('read', 'read', req)) return;
@@ -696,8 +643,8 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         if (!sess.ok) return rejectSession(req, sess);
 
         try {
-            return await estimateSendTokenFee({
-                cacheKey: sess.accountId,
+            return await walletEstimateTransferFee({
+                sessionId: sess.accountId,
                 receiverAddress,
                 amount,
                 ttlIso: ttlIso ?? undefined,

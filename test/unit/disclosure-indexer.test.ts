@@ -1,13 +1,7 @@
-/**
- * Tests for srv/submission/disclosure-indexer.ts.
- *
- * Exercises the decode/enumerate logic and the reindex upsert+sweep against a
- * FAKE `ledger()`-shaped object, crucially one whose outer `disclosures` map
- * is NOT iterable (only member/lookup), mirroring the real compiled artifact.
- * The reindex gets its grants through `readGrants`, as it does from the decode worker.
- * No SDK, no chain.
- */
-import { enumerateGrants, reindexDisclosures, queryIndexerTipHeight } from '../../srv/submission/disclosure-indexer';
+/** srv/submission/disclosure-indexer.ts against a fake `ledger()` object whose outer `disclosures` map cannot be iterated, as in the
+ *  compiled vault. The reindex gets its grants through `readGrants`, as it does from the decode worker. */
+import { reindexDisclosures } from '../../srv/submission/disclosure-indexer';
+import { enumerateGrants } from '../../srv/submission/disclosure-grants';
 
 const grantsOf = (led: unknown) => async () => enumerateGrants(led as Parameters<typeof enumerateGrants>[0]);
 
@@ -16,12 +10,8 @@ const grantsOf = (led: unknown) => async () => enumerateGrants(led as Parameters
 const b = (fill: number) => new Uint8Array(32).fill(fill);
 const hx = (u: Uint8Array) => Buffer.from(u).toString('hex');
 
-/**
- * Build a fake decoded ledger. `records` maps a record-key fill to
- * { owner fill, payload fill, grants: [granteeFill, level][] }. The outer
- * `disclosures` object deliberately has NO [Symbol.iterator]; the
- * `attestations` map iterates [record key, { payload_hash, owner }].
- */
+/** A fake decoded ledger. `records` maps a record key fill to its owner fill, payload fill and grants.
+ *  `disclosures` has no iterator. `attestations` iterates record keys with `{ payload_hash, owner }`. */
 function makeLedger(records: Record<number, { owner: number; payload: number; grants: Array<[number, number]> }>) {
     const keys = Object.keys(records).map(Number);
     const innerFor = (keyFill: number) => {
@@ -83,10 +73,7 @@ describe('enumerateGrants', () => {
     });
 });
 
-// ---- reindexDisclosures (upsert + sweep) ----------------------------------
-// Driven with a SEQUENCED db mock: reindex issues queries in a deterministic
-// order, so we classify each call by its stable top-level CQN key
-// (INSERT/UPDATE/SELECT) and feed return values in sequence.
+// reindexDisclosures sends its queries in a fixed order. The mock sorts each by its kind and answers in sequence.
 
 const classify = (q: any) => q?.INSERT ? 'INSERT' : q?.UPDATE ? 'UPDATE' : q?.SELECT ? 'SELECT' : '?';
 const setOf = (upd: any) => JSON.stringify(upd.UPDATE.data ?? upd.UPDATE.with);
@@ -104,7 +91,7 @@ const noGrants = () => makeLedger({ 0x50: { owner: ATTESTER, payload: 0xaa, gran
 describe('reindexDisclosures', () => {
     const CONTRACT = '0xvault';
 
-    test('returns zero and never decodes when contract state is null', async () => {
+    test('writes nothing and answers zero when the contract has no state', async () => {
         const db = seqDb([]);
         const res = await reindexDisclosures({
             db, contractAddress: CONTRACT, readGrants: async () => null
@@ -131,7 +118,7 @@ describe('reindexDisclosures', () => {
         expect(db.calls.some(c => classify(c) === 'UPDATE')).toBe(false);
     });
 
-    test('updates an existing optimistic row to active=true (no duplicate insert)', async () => {
+    test('updates an existing optimistic row to isActive=true (no duplicate insert)', async () => {
         const existing = { ID: 'row-1', grantedTxHash: '0xabc', isActive: false };
         const db = seqDb([existing, undefined, []]);
         await reindexDisclosures({
@@ -227,15 +214,25 @@ describe('reindexDisclosures', () => {
         expect(upd.UPDATE.where).toEqual(expect.arrayContaining([{ val: null }]));
     });
 
-    test('sweeps a previously-active row no longer on-chain to active=false', async () => {
+    test('sweeps a previously active row no longer on chain to isActive=false', async () => {
         const stale = { ID: 'stale', attesterId: A_HEX, payloadHash: PAYLOAD_AA, grantee: hx(b(0xcc)) };
         // onChain empty → no per-grant calls. order: SELECT active rows → UPDATE
-        const db = seqDb([[stale], undefined]);
+        const db = seqDb([[stale], 1]);
         const res = await reindexDisclosures({
             db, contractAddress: CONTRACT, readGrants: grantsOf(noGrants())
         });
         expect(res).toEqual({ indexed: 0, deactivated: 1, snapshotHeight: null });
         expect(setOf(db.calls.find(c => classify(c) === 'UPDATE'))).toContain('"isActive":false');
+    });
+
+    test('a row that changed after it was read is not counted as deactivated', async () => {
+        const stale = { ID: 'stale', attesterId: A_HEX, payloadHash: PAYLOAD_AA, grantee: hx(b(0xcc)), changedAtHeight: 400 };
+        const db = seqDb([[stale], 0]);
+        const res = await reindexDisclosures({
+            db, contractAddress: CONTRACT, readGrants: grantsOf(noGrants()), atHeight: 500
+        });
+        expect(db.calls.filter(c => classify(c) === 'UPDATE')).toHaveLength(1);
+        expect(res.deactivated).toBe(0);
     });
 
     test('does not sweep a still-present grant (seen on-chain)', async () => {
@@ -253,7 +250,7 @@ describe('reindexDisclosures', () => {
         // the same payload and grantee is gone from the chain and is swept.
         const led = makeLedger({ 0x52: { owner: 0x02, payload: 0xaa, grants: [[0xcc, 1]] } });
         const mine = { ID: 'mine', attesterId: A_HEX, payloadHash: PAYLOAD_AA, grantee: hx(b(0xcc)), modifiedAt: '2020-01-01T00:00:00.000Z' };
-        const db = seqDb([undefined, undefined, [mine], undefined]);
+        const db = seqDb([undefined, undefined, [mine], 1]);
         const res = await reindexDisclosures({
             db, contractAddress: CONTRACT, readGrants: grantsOf(led)
         });
@@ -299,7 +296,7 @@ describe('reindexDisclosures', () => {
             ID: 'old', attesterId: A_HEX, payloadHash: PAYLOAD_AA, grantee: hx(b(0xcc)),
             modifiedAt: new Date(Date.now() - 11 * 60 * 1000).toISOString()
         };
-        const db = seqDb([[old], undefined]);
+        const db = seqDb([[old], 1]);
         const res = await reindexDisclosures({
             db, contractAddress: CONTRACT, readGrants: grantsOf(noGrants())
         });
@@ -315,7 +312,7 @@ describe('reindexDisclosures', () => {
             ID: 'after', attesterId: A_HEX, payloadHash: PAYLOAD_AA, grantee: hx(b(0xcd)),
             modifiedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(), changedAtHeight: 610
         };
-        const db = seqDb([[landedBefore, landedAfter], undefined]);
+        const db = seqDb([[landedBefore, landedAfter], 1]);
         const res = await reindexDisclosures({
             db, contractAddress: CONTRACT, readGrants: grantsOf(noGrants()), atHeight: 600
         });
@@ -331,7 +328,7 @@ describe('reindexDisclosures', () => {
             ID: 'fresh', attesterId: A_HEX, payloadHash: PAYLOAD_AA, grantee: hx(b(0xcc)),
             modifiedAt: new Date().toISOString()
         };
-        const db = seqDb([[fresh], undefined]);
+        const db = seqDb([[fresh], { changes: 1 }]);
         const res = await reindexDisclosures({
             db, contractAddress: CONTRACT, readGrants: grantsOf(noGrants()),
             sweepGraceMs: 0
@@ -353,24 +350,10 @@ describe('reindexDisclosures', () => {
             db: db2, contractAddress: CONTRACT,
             readGrants: async () => { order.push('second-read'); return enumerateGrants(oneGrant()); }
         });
-        await new Promise(r => setTimeout(r, 10));
+        await vi.waitUntil(() => order.length > 0);
         expect(order).toEqual(['first-read']);
         releaseFirst();
         await Promise.all([first, second]);
         expect(order).toEqual(['first-read', 'first-done', 'second-read']);
-    });
-});
-
-describe('queryIndexerTipHeight', () => {
-    test('reads the latest block height from the indexer GraphQL', async () => {
-        const fetchFn = vi.fn(async () => ({ ok: true, json: async () => ({ data: { block: { height: 4321 } } }) })) as any;
-        await expect(queryIndexerTipHeight('http://idx/api/v1/graphql', fetchFn)).resolves.toBe(4321);
-        expect(fetchFn.mock.calls[0][1].body).toContain('block { height }');
-    });
-
-    test('is null on transport or shape failures', async () => {
-        await expect(queryIndexerTipHeight('http://idx', (async () => { throw new Error('down'); }) as any)).resolves.toBeNull();
-        await expect(queryIndexerTipHeight('http://idx', (async () => ({ ok: false })) as any)).resolves.toBeNull();
-        await expect(queryIndexerTipHeight('http://idx', (async () => ({ ok: true, json: async () => ({}) })) as any)).resolves.toBeNull();
     });
 });

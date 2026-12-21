@@ -3,9 +3,8 @@
 // The live path is covered by the swap probes against a running server.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-
-const A = 'a1'.repeat(32);
-const B = 'b2'.repeat(32);
+import { indexerCheck, withSdk, offerTx as half, fakeShieldedSdk, TOKEN_A as A, TOKEN_B as B, type ShieldedSdkOptions } from '../fixtures/txbuilder-fakes';
+import { configSpec } from '../../srv/utils/config-table';
 
 const ledgerFake = vi.hoisted(() => ({ byBytes: new Map<string, { binding: string; tx: any }>() }));
 vi.mock('@midnightntwrk/ledger-v9', () => ({
@@ -19,33 +18,16 @@ vi.mock('@midnightntwrk/ledger-v9', () => ({
     ZswapSecretKeys: { fromSeed: () => ({ coinPublicKey: 'c1'.repeat(32), encryptionPublicKey: 'e1'.repeat(32) }) }
 }));
 
-// The wallet's sealed handles are plain records here: `{ sealed, tx }` going in, `{ stage, tx }` coming out.
-vi.mock('../../src/txbuilder/wallet-tx.mjs', () => ({
-    sealTx: async (stage: string, tx: unknown) => ({ sealed: stage, tx }),
-    openTx: async (handle: { tx: unknown }) => handle.tx,
-    shieldedKeysByEpoch: async () => ({ v8: 'keys-v8', v9: 'keys-v9' })
-}));
-
-// The one question to the indexer before a wallet starts is answered here; its own tests ask a stand-in indexer.
-const indexerCheck = vi.hoisted(() => ({ calls: [] as Array<[string, string]>, fail: null as Error | null }));
-vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) => ({
-    ...(await importOriginal<Record<string, unknown>>()),
-    assertIndexerAnswers: async (url: string, who: string) => { indexerCheck.calls.push([url, who]); if (indexerCheck.fail) throw indexerCheck.fail; }
-}));
+vi.mock('../../src/txbuilder/wallet-tx.mjs', async (importOriginal) =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).walletTxWithPlainHandles(await importOriginal<object>()));
+vi.mock('../../src/txbuilder/api-provider.mjs', async (importOriginal) =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).apiProviderWithIndexerCheck(await importOriginal<object>()));
+vi.mock('../../src/txbuilder/wallet-sdk.mjs', async () =>
+    (await vi.importActual<typeof import('../fixtures/txbuilder-fakes')>('../fixtures/txbuilder-fakes')).walletSdkFromSeam());
 
 const importTxBuilder = () => import('../../src/txbuilder/index.mjs' as string);
 const importInternals = () => import('../../src/txbuilder/internals.mjs' as string);
 const importSwap = () => import('../../src/txbuilder/swap.mjs' as string);
-
-/** A stand-in for a ledger transaction that is one half of a swap. */
-function half(deltas: Array<[string, bigint]>, over: Record<string, unknown> = {}, top: Record<string, unknown> = {}): any {
-    return {
-        intents: new Map(),
-        fallibleOffer: undefined,
-        guaranteedOffer: { inputs: [{}], outputs: [{}, {}], transients: [], deltas: new Map(deltas), ...over },
-        ...top
-    };
-}
 
 /** Registers bytes with the fake ledger, in one binding form. */
 function registered(tx: any, tag: number, binding: 'binding' | 'pre-binding'): Uint8Array {
@@ -54,7 +36,10 @@ function registered(tx: any, tag: number, binding: 'binding' | 'pre-binding'): U
     return bytes;
 }
 
-beforeEach(() => ledgerFake.byBytes.clear());
+beforeEach(() => {
+    ledgerFake.byBytes.clear();
+    indexerCheck.reset();
+});
 
 describe('readSwapTerms', () => {
     it('reads what a half gives and wants from its two deltas, with the coins it carries', async () => {
@@ -77,7 +62,9 @@ describe('readSwapTerms', () => {
         expect(() => readSwapTerms(half([[A, 10n], [B, -3n]], {}, { fallibleOffer: new Map([[1, {}]]) }))).toThrow(/fallible offer/);
         expect(() => readSwapTerms(half([[A, 10n], [B, -3n]], { transients: [{}] }))).toThrow(/transient coin/);
         expect(() => readSwapTerms(half([[A, 10n], [B, -3n]], { inputs: [{ contractAddress: 'aa' }] }))).toThrow(/contract-owned coin/);
-        expect(() => readSwapTerms({ intents: new Map() })).toThrow(/no guaranteed offer/);
+        expect(() => readSwapTerms({ intents: new Map() })).toThrow(/no readable guaranteed offer/);
+        expect(() => readSwapTerms(half([[A, 10n], [B, -3n]], { inputs: [] }))).toThrow(/spends no coin/);
+        expect(() => readSwapTerms(half([[A, 10n], [B, -3n]], { outputs: [{}, {}, {}] }))).toThrow(/carries 3 outputs/);
         expect(() => readSwapTerms(half([[A, 10n], [B, -3n]], { deltas: undefined }))).toThrow(/exposes no deltas/);
     });
 
@@ -153,11 +140,8 @@ describe('createSwapWallet', () => {
     const SEED = 'ab'.repeat(64);
     const URLS = { networkId: 'preprod', indexerHttpUrl: 'https://indexer.example/api/v3/graphql', indexerWsUrl: 'wss://indexer.example/api/v3/graphql/ws' };
 
-    function fakeSdk(over: { balances?: Record<string, bigint>; built?: (inputs: any, outputs: any) => any; coins?: Array<{ type: string; value: bigint }>; pendingCoins?: Array<{ type: string; value: bigint }>; unprovenInputs?: number } = {}) {
-        const calls: any = { initSwap: [], reverted: [], restored: [], started: 0, stopped: 0, proven: [], picked: [], order: [] };
-        const coins = over.coins ?? [{ type: A, value: 5000n }, { type: B, value: 5000n }];
-        let selection: any;
-        const ownAddress = { own: 'address' };
+    /** The swap wallet's SDK. A half proves to the deltas it asked for, unless `built` stands in for the prover. */
+    function fakeSdk(over: Omit<ShieldedSdkOptions, 'prove'> & { built?: (inputs: any, outputs: any) => any } = {}) {
         let tag = 10;
         const proven = (deltas: Array<[string, bigint]>) => {
             const tx: any = half(deltas);
@@ -169,70 +153,15 @@ describe('createSwapWallet', () => {
             bound.serialize = () => boundBytes;
             return tx;
         };
-        const wallet = {
-            state: { subscribe: (o: any) => { o.next({ balances: over.balances ?? { [A]: 5000n }, availableCoins: coins.map(coin => ({ coin })), pendingCoins: (over.pendingCoins ?? []).map(coin => ({ coin, ttl: undefined })) }); return { unsubscribe() { /* nothing to release */ } }; } },
-            start: vi.fn(async () => { calls.started++; }),
-            stop: vi.fn(async () => { calls.stopped++; }),
-            getAddress: vi.fn(async () => ownAddress),
-            waitForSyncedState: vi.fn(async () => ({})),
-            serializeState: vi.fn(async () => '{"saved":true}'),
-            balanceTransaction: vi.fn(async (tx: any) => {
-                calls.order.push('balance');
-                return { balanced: tx, picked: selection([...coins], A, 0n, {})?.value };
-            }),
-            initSwap: vi.fn(async (inputs: any, outputs: any) => {
-                calls.order.push('initSwap');
-                calls.initSwap.push({ inputs, outputs });
-                await new Promise(resolve => setTimeout(resolve, 5));
-                // the wallet asks the configured selection for its coins, one by one
-                const [[type, amount]] = Object.entries(inputs) as Array<[string, bigint]>;
-                let pool = [...coins];
-                let got = 0n;
-                const picked: bigint[] = [];
-                while (got < amount) {
-                    const coin = selection(pool, type, amount - got, {});
-                    if (!coin) throw new Error(`Insufficient Funds: could not balance ${type}`);
-                    picked.push(coin.value);
-                    got += coin.value;
-                    pool = pool.filter(c => c !== coin);
-                }
-                calls.picked.push(picked);
-                return { stage: 'Unproven', tx: { unproven: true, inputs, outputs, guaranteedOffer: { inputs: Array.from({ length: over.unprovenInputs ?? picked.length }) } } };
-            }),
-            revertTransaction: vi.fn(async (tx: any) => { calls.reverted.push(tx); })
-        };
-        const factory = {
-            startWithSeed: vi.fn(async () => wallet),
-            restore: vi.fn((state: string) => { calls.restored.push(state); return wallet; })
-        };
-        const sdk = {
-            ledger: { ZswapSecretKeys: { fromSeed: () => ({ coinPublicKey: 'c1'.repeat(32), encryptionPublicKey: 'e1'.repeat(32) }) } },
-            shielded: { CustomForkingShieldedWallet: vi.fn((_config: unknown, _v1: unknown, _v2: unknown) => factory) },
-            shieldedV1: { V1Builder: class { withDefaults() { return this; } } },
-            shieldedV2: {
-                V2Builder: class {
-                    withDefaults() { return this; }
-                    withCoinSelection(make: () => unknown) { selection = make(); return this; }
-                    withMigration() { return this; }
-                },
-                Migration: { makeCrossLedgerMigration: () => ({}) }
-            },
-            chainVersion: { makeIndexerChainVersionProbe: () => ({}) },
-            shieldedKeysByEpoch: async () => ({ v8: 'keys-v8', v9: 'keys-v9' }),
-            abstractions: { InMemoryTransactionHistoryStorage: class { /* storage stand-in */ } },
-            facade: { WalletEntrySchema: {}, mergeWalletEntries: () => ({}), DefaultForkSchedule: { v9: 2_000_000n } },
-            addressFormat: { MidnightBech32m: { encode: (network: string) => ({ toString: () => `mn_shield-addr_${network}1own` }) } },
-            deriveRoleSeeds: async () => ({ zswap: new Uint8Array(32), dust: new Uint8Array(32), night: new Uint8Array(32) }),
-            provingService: {
-                prove: vi.fn(async (unproven: any) => {
-                    calls.proven.push(unproven);
-                    if (over.built) return over.built(unproven.inputs, unproven.outputs);
-                    const [[giveType, giveAmount]] = Object.entries(unproven.inputs) as Array<[string, bigint]>;
-                    return proven([[giveType, giveAmount], [unproven.outputs[0].type, -(unproven.outputs[0].amount as bigint)]]);
-                })
+        const fake = fakeShieldedSdk({
+            ...over,
+            prove: (unproven) => {
+                if (over.built) return over.built(unproven.inputs, unproven.outputs);
+                const [[giveType, giveAmount]] = Object.entries(unproven.inputs) as Array<[string, bigint]>;
+                return proven([[giveType, giveAmount], [unproven.outputs[0].type, -(unproven.outputs[0].amount as bigint)]]);
             }
-        };
-        return { sdk, wallet, factory, calls, ownAddress, proven };
+        });
+        return { ...fake, proven };
     }
 
     it('validates its input before touching the SDK', async () => {
@@ -244,11 +173,22 @@ describe('createSwapWallet', () => {
         await expect(createSwapWallet({ ...URLS, seedHex: SEED, maxInputs: 0 })).rejects.toThrow(/maxInputs must be a positive integer/);
     });
 
+    it('asks the indexer once before the wallet starts, and does not start against one that does not answer', async () => {
+        const { createSwapWallet } = await importTxBuilder();
+        await createSwapWallet(withSdk(fakeSdk().sdk, { ...URLS, seedHex: SEED }));
+        expect(indexerCheck.calls).toEqual([[URLS.indexerHttpUrl, 'createSwapWallet']]);
+
+        indexerCheck.fail = new Error('createSwapWallet: no indexer answers at indexer.example (HTTP 410: decommissioned)');
+        const dead = fakeSdk();
+        await expect(createSwapWallet(withSdk(dead.sdk, { ...URLS, seedHex: SEED }))).rejects.toBe(indexerCheck.fail);
+        expect(dead.calls.started).toBe(0);
+    });
+
     it('buildHalf spends the smallest coins that still fit the input cap', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const coins = [1n, 1n, 1n, 1n, 100n].map(value => ({ type: A, value }));
         const { sdk, calls } = fakeSdk({ coins });
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         expect(wallet.maxInputs).toBe(4);
         expect(await wallet.spendable(A)).toBe(103n);
         expect(await wallet.coins()).toEqual(coins.map(c => ({ tokenType: A, amount: c.value })));
@@ -262,14 +202,14 @@ describe('createSwapWallet', () => {
     it('buildHalf refuses what the largest coins cannot give, before the wallet or the prover is asked', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const { sdk, calls } = fakeSdk({ coins: [1n, 2n, 3n, 4n, 5n, 6n].map(value => ({ type: A, value })) });
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         await expect(wallet.buildHalf({ give: { tokenType: A, amount: 19n }, want: { tokenType: B, amount: 3n } }))
             .rejects.toThrow(/giving 19 of a1a1a1a1a1a1a1a1 needs more than 4 coins; the 4 largest free coins hold 18/);
         expect(calls.initSwap).toHaveLength(0);
         expect(calls.proven).toHaveLength(0);
 
         const wide = fakeSdk({ coins: [1n, 2n, 3n, 4n, 5n, 6n].map(value => ({ type: A, value })) });
-        const six = await createSwapWallet({ ...URLS, seedHex: SEED, maxInputs: 6, sdk: wide.sdk });
+        const six = await createSwapWallet(withSdk(wide.sdk, { ...URLS, seedHex: SEED, maxInputs: 6 }));
         await six.buildHalf({ give: { tokenType: A, amount: 21n }, want: { tokenType: B, amount: 3n } });
         expect(wide.calls.picked[0]).toEqual([1n, 2n, 3n, 4n, 5n, 6n]);
     });
@@ -277,7 +217,7 @@ describe('createSwapWallet', () => {
     it('buildHalf counts the inputs of the half before proving it', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const { sdk, calls } = fakeSdk({ unprovenInputs: 5 });
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         await expect(wallet.buildHalf({ give: { tokenType: A, amount: 10n }, want: { tokenType: B, amount: 3n } }))
             .rejects.toThrow(/spends 5 coins, more than the 4 a sponsor accepts/);
         expect(calls.proven).toHaveLength(0);
@@ -287,7 +227,7 @@ describe('createSwapWallet', () => {
     it('starts the shielded wallet alone, from genesis or from a saved state', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const fresh = fakeSdk();
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk: fresh.sdk });
+        const wallet = await createSwapWallet(withSdk(fresh.sdk, { ...URLS, seedHex: SEED }));
         expect(fresh.factory.startWithSeed).toHaveBeenCalledTimes(1);
         expect(fresh.calls.started).toBe(1);
         // The wallet starts with the keys of both ledger generations.
@@ -300,7 +240,7 @@ describe('createSwapWallet', () => {
         expect(fresh.calls.stopped).toBe(1);
 
         const resumed = fakeSdk();
-        await createSwapWallet({ ...URLS, seedHex: SEED, walletState: '{"saved":true}', sdk: resumed.sdk });
+        await createSwapWallet(withSdk(resumed.sdk, { ...URLS, seedHex: SEED, walletState: '{"saved":true}' }));
         expect(resumed.calls.restored).toEqual(['{"saved":true}']);
         expect(resumed.factory.startWithSeed).not.toHaveBeenCalled();
     });
@@ -308,7 +248,7 @@ describe('createSwapWallet', () => {
     it('shieldedWallet is the wallet behind the swap wallet; its coin picks wait for a half in flight and use no plan', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const { sdk, wallet: inner, calls } = fakeSdk({ coins: [{ type: A, value: 5000n }, { type: A, value: 100n }] });
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         const shared = wallet.shieldedWallet;
         expect(shared.state).toBe(inner.state);
         expect(await shared.serializeState()).toBe('{"saved":true}');
@@ -323,33 +263,40 @@ describe('createSwapWallet', () => {
     it('pendingBalances sums the coins the built halves bring back, per token type', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const { sdk } = fakeSdk({ coins: [{ type: A, value: 100n }], pendingCoins: [{ type: A.toUpperCase(), value: 1355n }, { type: B, value: 145n }, { type: B, value: 5n }] });
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
         expect(await wallet.balances()).toEqual({ [A]: 5000n });
         expect(await wallet.pendingBalances()).toEqual({ [A]: 1355n, [B]: 150n });
     });
 
     it('pending lists each reserved coin with its ttl, and revert releases a half by its offer text after the process is gone', async () => {
         const { createSwapWallet, encodeOffer } = await importTxBuilder();
-        const { sdk, wallet: inner, calls, proven } = fakeSdk({ pendingCoins: [{ type: A, value: 1000n }] });
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
-        expect(await wallet.pending()).toEqual([{ tokenType: A, amount: 1000n, ttl: null }]);
+        const until = new Date('2026-12-20T12:00:00.000Z');
+        const { sdk, wallet: inner, calls, proven } = fakeSdk({
+            pendingCoins: [{ type: B, value: 145n }],
+            reservedCoins: [{ coin: { type: A.toUpperCase(), value: 1000n } }, { coin: { type: A, value: 50n }, releasableAfter: until }]
+        });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
+        // The coins coming back are not reserved, so they are not listed.
+        expect(await wallet.pending()).toEqual([{ tokenType: A, amount: 1000n, ttl: null }, { tokenType: A, amount: 50n, ttl: until.toISOString() }]);
         // a half built by an earlier process: only its offer file survived (the board keeps it)
         const tx = proven([[A, 1000n], [B, 300n * -1n]]);
         const bound = tx.bind();
         const offer = await encodeOffer(bound.serialize());
         await wallet.revert(offer);
-        expect(calls.reverted).toEqual([{ sealed: 'Finalized', tx: bound }]);
+        // The wallet seals each handle at the fork schedule it was configured with.
+        const forks = sdk.facade.DefaultForkSchedule;
+        expect(calls.reverted).toEqual([{ sealed: 'Finalized', tx: bound, forks }]);
         expect(inner.revertTransaction).toHaveBeenCalledTimes(1);
         // base64 of an unbound half works the same
         await wallet.revert(Buffer.from(tx.serialize()).toString('base64'));
-        expect(calls.reverted).toEqual([{ sealed: 'Finalized', tx: bound }, { sealed: 'Unbound', tx }]);
+        expect(calls.reverted).toEqual([{ sealed: 'Finalized', tx: bound, forks }, { sealed: 'Unbound', tx, forks }]);
         await expect(wallet.revert('swapoffer1garbage')).rejects.toThrow();
     });
 
     it('buildHalf: bound with its offer file by default, unbound as base64 only', async () => {
         const { createSwapWallet, decodeOffer } = await importTxBuilder();
         const { sdk, calls, ownAddress } = fakeSdk();
-        const wallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk });
+        const wallet = await createSwapWallet(withSdk(sdk, { ...URLS, seedHex: SEED }));
 
         const bound = await wallet.buildHalf({ give: { tokenType: A, amount: 1000 }, want: { tokenType: B, amount: '300' } });
         expect(calls.initSwap[0]).toEqual({ inputs: { [A]: 1000n }, outputs: [{ type: B, receiverAddress: ownAddress, amount: 300n }] });
@@ -371,13 +318,13 @@ describe('createSwapWallet', () => {
     it('buildHalf releases the coins when proving fails or the half is not what was asked', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const failing = fakeSdk({ built: () => { throw new Error('prover unavailable'); } });
-        const a = await createSwapWallet({ ...URLS, seedHex: SEED, sdk: failing.sdk });
+        const a = await createSwapWallet(withSdk(failing.sdk, { ...URLS, seedHex: SEED }));
         await expect(a.buildHalf({ give: { tokenType: A, amount: 10n }, want: { tokenType: B, amount: 3n } })).rejects.toThrow('prover unavailable');
         expect(failing.calls.reverted).toEqual([{ stage: 'Unproven', tx: expect.objectContaining({ unproven: true }) }]);
 
         const other = fakeSdk();
         other.sdk.provingService.prove = vi.fn(async () => other.proven([[A, 9n], [B, -3n]]));
-        const b = await createSwapWallet({ ...URLS, seedHex: SEED, sdk: other.sdk });
+        const b = await createSwapWallet(withSdk(other.sdk, { ...URLS, seedHex: SEED }));
         await expect(b.buildHalf({ give: { tokenType: A, amount: 10n }, want: { tokenType: B, amount: 3n } })).rejects.toThrow(/not what was asked/);
         expect(other.calls.reverted).toHaveLength(1);
 
@@ -388,11 +335,11 @@ describe('createSwapWallet', () => {
     it('takeOffer reads the terms from the offer, builds the mirror half in the offer\'s form and returns both', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const maker = fakeSdk();
-        const makerWallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk: maker.sdk });
+        const makerWallet = await createSwapWallet(withSdk(maker.sdk, { ...URLS, seedHex: SEED }));
         const offer = await makerWallet.buildHalf({ give: { tokenType: A, amount: 1000n }, want: { tokenType: B, amount: 300n } });
 
         const taker = fakeSdk();
-        const takerWallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk: taker.sdk });
+        const takerWallet = await createSwapWallet(withSdk(taker.sdk, { ...URLS, seedHex: SEED }));
         const taken = await takerWallet.takeOffer({ offer: offer.offer, expect: { gives: { tokenType: A, amount: 1000n }, wants: { tokenType: B, amount: 300n } } });
         expect(taker.calls.initSwap[0].inputs).toEqual({ [B]: 300n });
         expect(taker.calls.initSwap[0].outputs[0]).toMatchObject({ type: A, amount: 1000n });
@@ -408,10 +355,10 @@ describe('createSwapWallet', () => {
     it('takeOffer refuses an offer that does not say what was expected, before spending anything', async () => {
         const { createSwapWallet } = await importTxBuilder();
         const maker = fakeSdk();
-        const offer = await (await createSwapWallet({ ...URLS, seedHex: SEED, sdk: maker.sdk }))
+        const offer = await (await createSwapWallet(withSdk(maker.sdk, { ...URLS, seedHex: SEED })))
             .buildHalf({ give: { tokenType: A, amount: 999n }, want: { tokenType: B, amount: 300n } });
         const taker = fakeSdk();
-        const takerWallet = await createSwapWallet({ ...URLS, seedHex: SEED, sdk: taker.sdk });
+        const takerWallet = await createSwapWallet(withSdk(taker.sdk, { ...URLS, seedHex: SEED }));
         await expect(takerWallet.takeOffer({ offer: offer.offer, expect: { gives: { tokenType: A, amount: 1000n }, wants: { tokenType: B, amount: 300n } } }))
             .rejects.toThrow(/gives 999 of a1a1a1a1a1a1a1a1 for 300 of b2b2b2b2b2b2b2b2, which is not what was expected/);
         expect(taker.calls.initSwap).toHaveLength(0);
@@ -453,6 +400,7 @@ describe('coin selection within the input cap', () => {
     it('spendableWithin sums the largest coins of one type', async () => {
         const { spendableWithin, SWAP_MAX_INPUTS } = await importSwap();
         expect(SWAP_MAX_INPUTS).toBe(4);
+        expect(SWAP_MAX_INPUTS).toBe(configSpec('NIGHTGATE_SPONSOR_MAX_INPUTS').default);
         expect(spendableWithin([...coinsOf([1, 2, 3, 4, 5, 6]), { type: B, value: 99n }], A)).toBe(18n);
         expect(spendableWithin(coinsOf([1, 2, 3]), A, 2)).toBe(5n);
         expect(spendableWithin(coinsOf([1, 2, 3]), B)).toBe(0n);
@@ -471,12 +419,6 @@ describe('recipients and sync modes', () => {
         expect(() => recipientKeyMap([{ coinPublicKey: 'c1'.repeat(32) }])).toThrow(/encryptionPublicKey must be 64 hex/);
     });
 
-    it('walletSyncMode: true and absent sync everything, false nothing, shielded the coins', async () => {
-        const { walletSyncMode } = await importInternals();
-        expect([undefined, true, false, 'shielded'].map(walletSyncMode)).toEqual(['all', 'all', 'none', 'shielded']);
-        expect(() => walletSyncMode('dust')).toThrow(/walletSync must be true, false, 'shielded' or 'coins'/);
-    });
-
     it('deriveRoleSeeds validates the seed', async () => {
         const { deriveRoleSeeds } = await importTxBuilder();
         await expect(deriveRoleSeeds('abc')).rejects.toThrow(/128 hex chars/);
@@ -484,7 +426,6 @@ describe('recipients and sync modes', () => {
 });
 
 describe('latest: one value of a wallet state', () => {
-    const importSwap = () => import('../../src/txbuilder/swap.mjs' as string);
     const emitting = (value: unknown) => ({ subscribe: (o: any) => { queueMicrotask(() => o.next(value)); return { unsubscribe() { /* done */ } }; } });
 
     it('leaves no timer behind once the value arrived, so a script ends after close()', async () => {

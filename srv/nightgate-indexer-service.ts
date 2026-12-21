@@ -1,15 +1,12 @@
 import cds from '@sap/cds';
 import { errorMessage } from './utils/errors';
 import { noteCrawlerRunning } from './utils/runtime-state';
-const { SELECT, UPDATE } = cds.ql;
-
 import { resolveNightgateRuntimeConfig, getNightgateConfig, crawlerStartConfig } from './utils/nightgate-config';
 import { ensureSyncStateSingleton } from './utils/sync-state';
 import { isCrawlerRunning, startCrawler, stopCrawler } from './crawler';
 import { pendingReindexHeight, reindexInProgress, startReindex, type ReindexCrawlerControl, type ReindexOutcome } from './crawler/reindex';
 import { configMs } from './utils/config';
 import { SyncState, ReorgLog } from '#cds-models/midnight';
-import { SyncState as PublicSyncState } from '#cds-models/NightgateIndexerService';
 import {
     buildHealth,
     buildLiveness,
@@ -18,16 +15,19 @@ import {
     buildRuntimeInfo,
     buildWorkerStatus
 } from './monitoring/status';
-
 import { checkRateClass } from './utils/rate-classes';
 import { normalizeHttpError } from './utils/http-errors';
 import { attachHexInput } from './utils/hex-input';
-import { attachInt64Results } from './utils/numbers';
+import { attachExactNumberAnswers } from './utils/numbers';
 import { attachReadLimits } from './utils/runtime-gate';
 import { buildBoardStatus } from './submission/board-status';
 import { receiptPublicKey } from './submission/receipts';
-import { getBoardStatus, getReadiness, getReceiptKey, getReorgHistory, getRuntimeInfo, getWorkerStatus, reindexFromHeight, resumeCrawler } from '#cds-models/NightgateIndexerService';
-import type { Request } from '@sap/cds';
+import {
+    SyncState as PublicSyncState, type PublicSyncStatus, getBoardStatus, getHealth, getLiveness, getMetrics, getReadiness, getReceiptKey, getReorgHistory, getRuntimeInfo,
+    getSyncStatus, getWorkerStatus, pauseCrawler, reindexFromHeight, resumeCrawler
+} from '#cds-models/NightgateIndexerService';
+
+const { SELECT, UPDATE } = cds.ql;
 
 const log = cds.log('nightgate:indexer');
 
@@ -36,6 +36,20 @@ const CRAWLER_STARTING = 'the crawler is starting, call again once it runs';
 
 let crawlerStarting = false;
 
+type CrawlerReply = NonNullable<Awaited<ReturnType<typeof pauseCrawler>>>;
+type ReindexReply = NonNullable<Awaited<ReturnType<typeof reindexFromHeight>>>;
+
+function crawlerReply(running: boolean, message: string): CrawlerReply {
+    return { status: 'ok', running, message };
+}
+
+/** What getSyncStatus answers while the row is missing: the defaults of its columns. */
+const NO_SYNC_STATE: PublicSyncStatus = {
+    ID: 'SINGLETON', network: null, lastIndexedHeight: 0, lastIndexedHash: null, lastIndexedAt: null, lastDecodedHeight: null,
+    lastSupplementedHeight: null, lastFinalizedHeight: 0, lastFinalizedHash: null, chainHeight: 0, syncStatus: 'stopped',
+    reorgGeneration: 0, syncProgress: 0, blocksPerSecond: 0, lastErrorAt: null, consecutiveErrors: 0, reindexTargetHeight: null
+};
+
 export default class NightgateIndexerService extends cds.ApplicationService {
     private db!: cds.DatabaseService;
 
@@ -43,40 +57,44 @@ export default class NightgateIndexerService extends cds.ApplicationService {
         return crawlerStartConfig(resolveNightgateRuntimeConfig(getNightgateConfig()));
     }
 
+    /** Starts the crawler and ends an offline state that only the crawler caused. */
+    private async startCrawlerNow(): Promise<void> {
+        await startCrawler(this.resolveCrawlerStartConfig());
+        noteCrawlerRunning();
+    }
+
     async init(): Promise<void> {
         this.on('error', normalizeHttpError);
         attachReadLimits(this);
         attachHexInput(this);
-        attachInt64Results(this);
+        attachExactNumberAnswers(this);
         this.db = await cds.connect.to('db');
 
         try {
             await ensureSyncStateSingleton(this.db);
         } catch (err) {
-            log.warn('SyncState init skipped:', (err as Error).message);
+            log.warn('SyncState init skipped:', errorMessage(err));
         }
 
-        this.on('getSyncStatus', async (req: Request) => {
+        this.on(getSyncStatus, async (req) => {
             if (!checkRateClass('read', 'read', req)) return;
             // Read through the service's view, which leaves out the markers of the background passes.
             const syncState = await this.db.run(
                 SELECT.one.from(PublicSyncState).where({ ID: 'SINGLETON' })
             );
-            return syncState || {
-                ID: 'SINGLETON',
-                syncStatus: 'stopped',
-                lastIndexedHeight: 0,
-                chainHeight: 0,
-                consecutiveErrors: 0
-            };
+            if (!syncState) return NO_SYNC_STATE;
+            // The raw error text can name hosts and paths, so an anonymous caller does not get it.
+            const { lastError: _withheld, ...answer } = syncState;
+            return answer;
         });
 
-        this.on('getHealth', async (req: Request) => {
+        this.on(getHealth, async (req) => {
             if (!checkRateClass('read', 'read', req)) return;
             return buildHealth(this.db);
         });
 
         this.on(getReorgHistory, async (req) => {
+            if (!checkRateClass('read', 'read', req)) return;
             const effectiveLimit = req.data.limit ?? 10;
             return this.db.run(
                 SELECT.from(ReorgLog)
@@ -85,7 +103,7 @@ export default class NightgateIndexerService extends cds.ApplicationService {
             );
         });
 
-        this.on('getLiveness', async () => buildLiveness());
+        this.on(getLiveness, async () => buildLiveness());
 
         this.on(getRuntimeInfo, async (req) => {
             if (!checkRateClass('read', 'read', req)) return;
@@ -111,19 +129,13 @@ export default class NightgateIndexerService extends cds.ApplicationService {
             return readiness;
         });
 
-        this.on('getMetrics', async () => buildMetricsText(this.db));
+        this.on(getMetrics, async () => buildMetricsText(this.db));
 
-        this.on('pauseCrawler', async (req: Request) => {
+        this.on(pauseCrawler, async (req) => {
             if (reindexInProgress()) return req.reject(409, REINDEX_RUNNING);
             // A start under way would finish after this answer and leave the crawler running.
             if (crawlerStarting) return req.reject(409, CRAWLER_STARTING);
-            if (!isCrawlerRunning()) {
-                return {
-                    status: 'ok',
-                    running: false,
-                    message: 'Crawler is already paused'
-                };
-            }
+            if (!isCrawlerRunning()) return crawlerReply(false, 'Crawler is already paused');
 
             await stopCrawler();
             await this.db.run(
@@ -132,44 +144,25 @@ export default class NightgateIndexerService extends cds.ApplicationService {
                 }).where({ ID: 'SINGLETON' })
             );
 
-            return {
-                status: 'ok',
-                running: false,
-                message: 'Crawler paused'
-            };
+            return crawlerReply(false, 'Crawler paused');
         });
 
         this.on(resumeCrawler, async (req) => {
             // The crawler must not index again while blocks below it are still being removed.
             if (reindexInProgress()) return req.reject(409, REINDEX_RUNNING);
             if (crawlerStarting) return req.reject(409, CRAWLER_STARTING);
-            if (isCrawlerRunning()) {
-                return {
-                    status: 'ok',
-                    running: true,
-                    message: 'Crawler already running'
-                };
-            }
+            if (isCrawlerRunning()) return crawlerReply(true, 'Crawler already running');
 
             crawlerStarting = true;
             try {
                 const openReindex = await pendingReindexHeight(this.db);
                 if (openReindex !== null) {
-                    startReindex(this.db, openReindex, { stop: async () => true, start: () => startCrawler(this.resolveCrawlerStartConfig()) })
+                    startReindex(this.db, openReindex, { stop: async () => true, start: () => this.startCrawlerNow() })
                         .catch(err => log.error(`reindex from ${openReindex} failed: ${errorMessage(err)}`));
-                    return {
-                        status: 'ok',
-                        running: false,
-                        message: `A reindex from ${openReindex} is not finished. It finishes first, then the crawler starts.`
-                    };
+                    return crawlerReply(false, `A reindex from ${openReindex} is not finished. It finishes first, then the crawler starts.`);
                 }
-                await startCrawler(this.resolveCrawlerStartConfig());
-                noteCrawlerRunning();
-                return {
-                    status: 'ok',
-                    running: true,
-                    message: 'Crawler resumed'
-                };
+                await this.startCrawlerNow();
+                return crawlerReply(true, 'Crawler resumed');
             } catch (err) {
                 const message = errorMessage(err);
                 return req.reject(500, `Failed to resume crawler: ${message}`);
@@ -195,7 +188,7 @@ export default class NightgateIndexerService extends cds.ApplicationService {
                     if (wasRunning) await stopCrawler();
                     return wasRunning;
                 },
-                start: () => startCrawler(this.resolveCrawlerStartConfig())
+                start: () => this.startCrawlerNow()
             };
             const run = startReindex(this.db, requestedHeight, crawler);
             run.catch(() => { /* recorded in SyncState and the log by the reindex */ });
@@ -216,7 +209,7 @@ export default class NightgateIndexerService extends cds.ApplicationService {
             }
             if (finished === null) {
                 const progress = reindexInProgress();
-                return {
+                const running: ReindexReply = {
                     status: 'running',
                     message: 'Reindex continues in the background. A running crawler resumes when it finishes. A failure shows in getSyncStatus.',
                     requestedHeight,
@@ -225,9 +218,10 @@ export default class NightgateIndexerService extends cds.ApplicationService {
                     transactionsRolledBack: progress?.transactionsRolledBack ?? 0,
                     crawlerResumed: false
                 };
+                return running;
             }
 
-            return {
+            const done: ReindexReply = {
                 status: finished.resumeError ? 'partial' : 'ok',
                 message: finished.resumeError
                     ? `Reindex prepared but crawler resume failed: ${finished.resumeError}`
@@ -238,6 +232,7 @@ export default class NightgateIndexerService extends cds.ApplicationService {
                 transactionsRolledBack: finished.progress.transactionsRolledBack,
                 crawlerResumed: finished.crawlerResumed
             };
+            return done;
         });
 
         await super.init();

@@ -1,8 +1,9 @@
-// Checks that the compiled counter contract imports and that resolveContract returns its Contract class.
+// Checks that the compiled counter contract imports and that resolveContract returns its compiled contract wrapper.
 // Run: node scripts/integration-test-contract-registry.mjs
 
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { finish, ok } from './lib/checks.mjs';
 
 import { resolveContractPackage } from '@odatano/contract-kit/node';
 
@@ -11,12 +12,6 @@ const repoRoot = path.resolve(__dirname, '..');
 const counterPkg = resolveContractPackage('@odatano/contract-counter', repoRoot);
 const artifactAbsPath = counterPkg.artifactPath;
 const zkConfigPath    = counterPkg.zkConfigPath;
-
-let failures = 0;
-function ok(name, value) {
-    if (!value) { console.error(`FAIL ${name}: ${value}`); failures++; }
-    else        console.log(`OK   ${name}`);
-}
 
 // ---- Check 1: plain dynamic import ----------------------------------------
 const directMod = await import(pathToFileURL(artifactAbsPath).href);
@@ -58,18 +53,18 @@ ok('registry: compiledContract resolves to a wrapper object',
 
 // ---- Check 3: generation-pinned resolve ------------------------------------
 // The correct digest resolves; a wrong one is refused before any import.
+// A state read skips the prover keys, so the check runs without them and without network.
 const digest = registry.getArtifactGenerationDigest('counter');
 ok('digest: 64-hex generation digest', /^[0-9a-f]{64}$/.test(digest));
-const pinned = await registry.resolveContract('counter', digest);
+const pinned = await registry.resolveContract('counter', digest, { stateRead: true });
 ok('digest: resolve with the CORRECT digest succeeds', pinned && pinned.privateStateId === 'counterPrivateState');
 let wrongDigestError = '';
 try {
-    await registry.resolveContract('counter', 'ff'.repeat(32));
+    await registry.resolveContract('counter', 'ff'.repeat(32), { stateRead: true });
 } catch (err) {
     wrongDigestError = String(err?.message ?? err);
 }
 ok('digest: resolve with a WRONG digest refuses', wrongDigestError.includes('different generation'));
 
 console.log();
-console.log(failures === 0 ? 'Contract artifact resolves through the production registry path.' : `${failures} failure(s).`);
-process.exit(failures === 0 ? 0 : 1);
+finish('Contract artifact resolves through the production registry path.');

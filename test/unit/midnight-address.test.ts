@@ -1,7 +1,5 @@
-/**
- * srv/utils/midnight-address.ts: addresses decode at the length the format's encoder writes,
- * beyond the 90-character default of bech32. The format module is a stand-in that records the parts.
- */
+/** srv/utils/midnight-address.ts decodes addresses at the length the format's encoder writes, longer than the 90 characters of bech32.
+ *  The format module is a stand-in that records the parts. */
 import { bech32m } from '@scure/base';
 import { parseMidnightAddress, receiverKind } from '../../srv/utils/midnight-address';
 

@@ -1,11 +1,5 @@
-/**
- * srv/utils/session-expiry.ts: the ONE expiry decision.
- *
- * The exception it encodes: a configured platform sponsor never expires, and
- * every site that checks expiry must go through this function. A bare
- * `expiresAt < now` elsewhere would let the cleanup sweep wipe the pool's key
- * material and ordinary reads answer 410 for a session that still sponsors.
- */
+/** srv/utils/session-expiry.ts makes the one expiry decision: a configured platform sponsor never expires.
+ *  A plain `expiresAt < now` elsewhere would let the cleanup wipe the pool's keys and reads answer 410 for a sponsor in use. */
 
 vi.mock('@sap/cds', () => {
     const cds: any = { env: { requires: { nightgate: {} } } };
@@ -13,7 +7,7 @@ vi.mock('@sap/cds', () => {
     return cds;
 });
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import {
     getConfiguredFeeSponsorSessions,
     isConfiguredPlatformSponsor,
@@ -25,27 +19,22 @@ const PLAIN = 'plain-session-1';
 const past = new Date(Date.now() - 60_000).toISOString();
 const future = new Date(Date.now() + 60_000).toISOString();
 
-const previous = process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-beforeEach(() => { process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = SPONSOR; });
-afterEach(() => {
-    if (previous === undefined) delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
-    else process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = previous;
-});
+beforeEach(() => { vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', SPONSOR); });
 
 describe('getConfiguredFeeSponsorSessions', () => {
     it('reads a comma separated env list and trims it', () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = ' a , b ,, c ';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', ' a , b ,, c ');
         expect(getConfiguredFeeSponsorSessions()).toEqual(['a', 'b', 'c']);
     });
 
     it('falls back to the cds config, array or string', () => {
-        delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
         expect(getConfiguredFeeSponsorSessions({ feeSponsorSessions: ['x', 'y'] })).toEqual(['x', 'y']);
         expect(getConfiguredFeeSponsorSessions({ feeSponsorSessions: 'x,y' })).toEqual(['x', 'y']);
     });
 
     it('is empty when nothing is configured', () => {
-        delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
         expect(getConfiguredFeeSponsorSessions({})).toEqual([]);
     });
 
@@ -85,7 +74,7 @@ describe('isSessionExpired', () => {
     it('expires a sponsor again once it is removed from the configuration', () => {
         // The exemption follows the CONFIG, not the row: an unconfigured
         // session is an ordinary one and ages out normally.
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'someone-else';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'someone-else');
         expect(isSessionExpired(SPONSOR, past)).toBe(true);
     });
 
@@ -103,7 +92,7 @@ describe('isSessionExpired', () => {
     });
 
     it('honours an explicitly passed config instead of the ambient one', () => {
-        delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
         expect(isSessionExpired(PLAIN, past, { feeSponsorSessions: [PLAIN] })).toBe(false);
     });
 });

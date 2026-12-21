@@ -1,17 +1,11 @@
 import { bareHex } from './hex-patterns';
 
-interface ParsedAddress {
-    address: string;
-    nextOffset: number;
-}
-
-interface ParsedExtrinsicCore {
+export interface ExtrinsicCall {
     buf: Buffer;
-    isSigned: boolean;
     palletIndex: number;
     callIndex: number;
+    /** Where the call's arguments start in `buf`. */
     argsOffset: number;
-    senderAddress?: string;
 }
 
 /** Decodes a SCALE compact integer. Returns [value, bytesRead], or null if the buffer is too short. */
@@ -60,76 +54,34 @@ export function decodeCompact(buf: Buffer, offset: number): [number, number] | n
     return [Number(value), consumed];
 }
 
-function parseAddress(buf: Buffer, offset: number): ParsedAddress | null {
+/** The offset after a signer's MultiAddress, or null if the bytes hold no known variant. */
+function skipAddress(buf: Buffer, offset: number): number | null {
     if (offset >= buf.length) return null;
-
     const type = buf[offset];
-    let cursor = offset + 1;
+    const cursor = offset + 1;
 
     // 32-byte address variants: MultiAddress::Id, Address32 and a runtime-specific 0xff variant.
-    if (type === 0x00 || type === 0xff || type === 0x03) {
-        if (cursor + 32 > buf.length) return null;
-        const bytes = buf.slice(cursor, cursor + 32);
-        return {
-            address: `0x${bytes.toString('hex')}`,
-            nextOffset: cursor + 32
-        };
-    }
-
+    if (type === 0x00 || type === 0xff || type === 0x03) return cursor + 32 > buf.length ? null : cursor + 32;
     // MultiAddress::Address20
-    if (type === 0x04) {
-        if (cursor + 20 > buf.length) return null;
-        const bytes = buf.slice(cursor, cursor + 20);
-        return {
-            address: `0x${bytes.toString('hex')}`,
-            nextOffset: cursor + 20
-        };
-    }
-
+    if (type === 0x04) return cursor + 20 > buf.length ? null : cursor + 20;
     // MultiAddress::Index
     if (type === 0x01) {
         const index = decodeCompactBigInt(buf, cursor);
-        if (!index) return null;
-
-        return {
-            address: `index:${index[0].toString()}`,
-            nextOffset: cursor + index[1]
-        };
+        return index ? cursor + index[1] : null;
     }
-
     // MultiAddress::Raw(Vec<u8>)
     if (type === 0x02) {
         const len = decodeCompactBigInt(buf, cursor);
         if (!len) return null;
-
-        if (len[0] > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-        const byteLength = Number(len[0]);
-        cursor += len[1];
-
-        if (cursor + byteLength > buf.length) return null;
-        const bytes = buf.slice(cursor, cursor + byteLength);
-        return {
-            address: `0x${bytes.toString('hex')}`,
-            nextOffset: cursor + byteLength
-        };
+        const end = BigInt(cursor + len[1]) + len[0];
+        return end > BigInt(buf.length) ? null : Number(end);
     }
-
     return null;
 }
 
-function parseExtrinsicCore(hex: string): ParsedExtrinsicCore | null {
-    if (!hex || hex.length < 8) return null;
-
-    const cleanHex = bareHex(hex);
-    if (cleanHex.length < 8) return null;
-
-    let buf: Buffer;
-    try {
-        buf = Buffer.from(cleanHex, 'hex');
-    } catch {
-        return null;
-    }
-
+/** Pallet and call index of an extrinsic, given as bytes or as hex with or without `0x`. */
+export function parseExtrinsicCall(extrinsic: string | Buffer): ExtrinsicCall | null {
+    const buf = typeof extrinsic === 'string' ? Buffer.from(bareHex(extrinsic), 'hex') : extrinsic;
     if (buf.length < 4) return null;
 
     const lenResult = decodeCompact(buf, 0);
@@ -141,21 +93,17 @@ function parseExtrinsicCore(hex: string): ParsedExtrinsicCore | null {
     const version = buf[offset];
     offset++;
 
-    const isSigned = (version & 0x80) !== 0;
-    let senderAddress: string | undefined;
-
-    if (isSigned) {
-        const signer = parseAddress(buf, offset);
-        if (!signer) return null;
-        senderAddress = signer.address;
-        offset = signer.nextOffset;
+    if ((version & 0x80) !== 0) {
+        const afterSigner = skipAddress(buf, offset);
+        if (afterSigner === null) return null;
+        offset = afterSigner;
 
         if (offset >= buf.length) return null;
         const sigType = buf[offset];
         offset++;
         if (sigType !== 0x00 && sigType !== 0x01 && sigType !== 0x02) return null;
 
-        // Ed25519 / Sr25519 signatures are 64 bytes, ECDSA 65.
+        // Ed25519 and Sr25519 signatures are 64 bytes, ECDSA signatures 65.
         const sigLength = sigType === 0x02 ? 65 : 64;
         if (offset + sigLength > buf.length) return null;
         offset += sigLength;
@@ -178,29 +126,5 @@ function parseExtrinsicCore(hex: string): ParsedExtrinsicCore | null {
     }
 
     if (offset + 1 >= buf.length) return null;
-
-    return {
-        buf,
-        isSigned,
-        palletIndex: buf[offset],
-        callIndex: buf[offset + 1],
-        argsOffset: offset + 2,
-        senderAddress
-    };
-}
-
-/** Pallet and call index of an extrinsic, plus the offset where its call arguments start. */
-export function parseExtrinsicCall(hex: string): { buf: Buffer; palletIndex: number; callIndex: number; argsOffset: number } | null {
-    const core = parseExtrinsicCore(hex);
-    if (!core) return null;
-    return { buf: core.buf, palletIndex: core.palletIndex, callIndex: core.callIndex, argsOffset: core.argsOffset };
-}
-
-export function parseExtrinsicCallIndices(hex: string): { palletIndex: number; callIndex: number } | null {
-    const core = parseExtrinsicCore(hex);
-    if (!core) return null;
-    return {
-        palletIndex: core.palletIndex,
-        callIndex: core.callIndex
-    };
+    return { buf, palletIndex: buf[offset], callIndex: buf[offset + 1], argsOffset: offset + 2 };
 }

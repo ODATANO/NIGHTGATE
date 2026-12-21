@@ -1,28 +1,8 @@
 // Derives the Bech32m address and DUST initial nonce of an unshielded UTXO, which the chain event lacks.
 // Both match the Midnight indexer's values exactly.
 
-import { loadLedger } from '../midnight/sdk-loader';
+import { loadAddressFormat, loadLedger } from '../midnight/sdk-loader';
 import { bareHex } from '../utils/hex-patterns';
-
-type AddressFormatModule = typeof import('@midnightntwrk/wallet-sdk-address-format');
-
-let cachedAddressFormat: AddressFormatModule | undefined;
-let inflightAddressFormat: Promise<AddressFormatModule> | undefined;
-
-async function loadAddressFormat(): Promise<AddressFormatModule> {
-    if (cachedAddressFormat) return cachedAddressFormat;
-    if (inflightAddressFormat) return inflightAddressFormat;
-    inflightAddressFormat = (async () => {
-        const mod = await import('@midnightntwrk/wallet-sdk-address-format');
-        cachedAddressFormat = mod;
-        return mod;
-    })();
-    try {
-        return await inflightAddressFormat;
-    } finally {
-        inflightAddressFormat = undefined;
-    }
-}
 
 const MAX_CACHED_ADDRESSES = 20000;
 const addressCache = new Map<string, string>();
@@ -51,9 +31,7 @@ export async function computeInitialNonce(outputNo: number, intentHash: string):
         : Buffer.from(nonce).toString('hex');
 }
 
-/** For tests: forgets the loaded module and clears the address cache. */
-export function resetUtxoIdentityCache(): void {
-    cachedAddressFormat = undefined;
-    inflightAddressFormat = undefined;
+/** Test hook: clears the address cache. */
+export function __resetUtxoIdentityCacheForTests(): void {
     addressCache.clear();
 }

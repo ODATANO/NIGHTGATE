@@ -6,25 +6,25 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { arg } from './lib/operator-tool.mjs';
 
 const require = createRequire(import.meta.url);
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { deriveRoleSeeds, mnemonicToBip39SeedHex } = require(path.join(packageRoot, 'srv/utils/wallet-hd.js'));
 const { seedFingerprintOf } = require(path.join(packageRoot, 'srv/submission/wallet-facade-builder.js'));
-const { getWalletSdkVersion } = require(path.join(packageRoot, 'srv/submission/wallet-sync-state-store.js'));
+const { getWalletSdkVersion } = require(path.join(packageRoot, 'srv/utils/package-version.js'));
 const { appliedIndexOf, describeSyncState } = require(path.join(packageRoot, 'srv/midnight/worker/sync-replay.js'));
+const { initWalletFacade, walletConfiguration } = require(path.join(packageRoot, 'srv/midnight/worker/wallet-configuration.js'));
+const { readLedgerEventStreamTip } = require(path.join(packageRoot, 'srv/midnight/worker/indexer-subscription.js'));
+const { firstEmission } = require(path.join(packageRoot, 'srv/midnight/worker/first-emission.js'));
 const { deriveIndexerWsUrl } = require(path.join(packageRoot, 'srv/utils/indexer-url.js'));
-const { DEFAULT_INDEXER_URLS, DEFAULT_NODE_URLS } = require(path.join(packageRoot, 'srv/utils/nightgate-config.js'));
+const { configNumber } = require(path.join(packageRoot, 'srv/utils/config.js'));
+const { DEFAULT_INDEXER_URLS, DEFAULT_NODE_URLS, DEFAULT_PROOF_SERVER_URL } = require(path.join(packageRoot, 'srv/utils/nightgate-config.js'));
 
 const EXPORT_VERSION = 1;
 const POLL_MS = 3000;
 const LOG_MS = 15_000;
 
-function arg(name, fallback) {
-    const i = process.argv.indexOf(name);
-    if (i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) return process.argv[i + 1];
-    return fallback;
-}
 const positional = process.argv.slice(2).filter((a, i, all) => !a.startsWith('--') && !all[i - 1]?.startsWith('--'));
 const configPath = positional[0];
 if (!configPath) {
@@ -35,7 +35,7 @@ const OUT_DIR = path.resolve(arg('--out', 'presync'));
 const MAX_MINUTES = Number(arg('--max-minutes', '0')) || 0;
 const SAVE_EVERY_MS = Math.max(10, Number(arg('--save-every-seconds', '120')) || 120) * 1000;
 const ONLY = arg('--only', null);
-const TIP_GAP = BigInt(Number(process.env.NIGHTGATE_SYNC_TIP_GAP ?? '8') || 0);
+const TIP_GAP = BigInt(configNumber('NIGHTGATE_SYNC_TIP_GAP'));
 
 const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const network = cfg.network ?? 'mainnet';
@@ -49,48 +49,14 @@ if (!Array.isArray(cfg.wallets) || cfg.wallets.length === 0) { console.error('wa
 const sdkVersion = getWalletSdkVersion();
 const log = (m) => console.log(`${new Date().toISOString()} ${m}`);
 
-const [ledger, facadeSdk, shieldedSdk, unshieldedSdk, dustSdk, abstractions, WebSocketModule] = await Promise.all([
+const [ledger, facadeSdk, shieldedSdk, unshieldedSdk, dustSdk, abstractions] = await Promise.all([
     import('@midnightntwrk/ledger-v9'),
     import('@midnightntwrk/wallet-sdk-facade'),
     import('@midnightntwrk/wallet-sdk-shielded'),
     import('@midnightntwrk/wallet-sdk-unshielded-wallet'),
     import('@midnightntwrk/wallet-sdk-dust-wallet'),
-    import('@midnightntwrk/wallet-sdk-abstractions'),
-    import('ws')
+    import('@midnightntwrk/wallet-sdk-abstractions')
 ]);
-const WebSocket = WebSocketModule.default;
-
-/** The newest dust ledger event id on the indexer, read through a one-shot subscription. Null when it does not answer in 10 s. */
-function readDustStreamTip() {
-    return new Promise((resolve) => {
-        const sock = new WebSocket(indexerWsUrl, 'graphql-transport-ws');
-        let settled = false;
-        const done = (v) => { if (settled) return; settled = true; clearTimeout(timer); try { sock.close(); } catch { /* closed */ } resolve(v); };
-        const timer = setTimeout(() => done(null), 10_000);
-        sock.on('open', () => sock.send(JSON.stringify({ type: 'connection_init' })));
-        sock.on('message', (buf) => {
-            try {
-                const m = JSON.parse(buf.toString());
-                if (m.type === 'connection_ack') sock.send(JSON.stringify({ id: '1', type: 'subscribe', payload: { query: 'subscription { dustLedgerEvents(id: 0) { id maxId } }' } }));
-                else if (m.type === 'next') { const id = m.payload?.data?.dustLedgerEvents?.maxId; done(id == null ? null : BigInt(id)); }
-                else if (m.type === 'error' || m.type === 'complete') done(null);
-            } catch { done(null); }
-        });
-        sock.on('error', () => done(null));
-        sock.on('close', () => done(null));
-    });
-}
-
-function firstEmission(observable, timeoutMs) {
-    return new Promise((resolve, reject) => {
-        let sub;
-        const timer = setTimeout(() => { sub?.unsubscribe?.(); reject(new Error(`no wallet state within ${timeoutMs}ms`)); }, timeoutMs);
-        sub = observable.subscribe({
-            next: (v) => { clearTimeout(timer); resolve(v); queueMicrotask(() => sub?.unsubscribe?.()); },
-            error: (e) => { clearTimeout(timer); reject(e); }
-        });
-    });
-}
 
 function exportPath(w) { return path.join(OUT_DIR, `${w.label}.json`); }
 
@@ -147,28 +113,11 @@ async function syncWallet(w) {
     const walletSeeds = { shielded: roleSeeds.zswap, unshielded: roleSeeds.night, dust: roleSeeds.dust };
     const keystore = unshieldedSdk.createKeystore({ kind: 'schnorr', secret: roleSeeds.night }, network);
 
-    // Same configuration as the server's wallet worker, so the serialized states fit its restore.
-    const configuration = facadeSdk.WalletFacade.resolveConfiguration({
-        networkId: network,
-        provingServerUrl: new URL('http://127.0.0.1:6300'),
-        relayURL: new URL(nodeUrl),
-        indexerClientConnection: { indexerHttpUrl, indexerWsUrl },
-        txHistoryStorage: new abstractions.InMemoryTransactionHistoryStorage(facadeSdk.WalletEntrySchema, facadeSdk.mergeWalletEntries),
-        costParameters: { additionalFeeOverhead: 1n, feeBlocksMargin: 5 }
-    });
-    const dustParameters = ledger.LedgerParameters.initialParameters().dust;
-    const facade = await facadeSdk.WalletFacade.init({
-        configuration,
-        shielded: () => restore?.shielded
-            ? shieldedSdk.ShieldedWallet(configuration).restore(restore.shielded)
-            : shieldedSdk.ShieldedWallet(configuration).startWithSeed(walletSeeds.shielded),
-        unshielded: () => restore?.unshielded
-            ? unshieldedSdk.UnshieldedWallet(configuration).restore(restore.unshielded)
-            : unshieldedSdk.UnshieldedWallet(configuration).startWithPublicKey(unshieldedSdk.PublicKey.fromKeyStore(keystore)),
-        dust: () => restore?.dust
-            ? dustSdk.DustWallet(configuration).restore(restore.dust)
-            : dustSdk.DustWallet(configuration).startWithSeed(walletSeeds.dust, dustParameters)
-    });
+    // The tool never proves, but the wallet needs a proof server named.
+    const configuration = walletConfiguration({ facade: facadeSdk, abstractions },
+        { networkId: network, relayUrl: nodeUrl, indexerHttpUrl, indexerWsUrl, proofServerUrl: DEFAULT_PROOF_SERVER_URL });
+    const sdk = { ledger, facade: facadeSdk, shielded: shieldedSdk, unshielded: unshieldedSdk, dust: dustSdk };
+    const facade = await initWalletFacade(sdk, configuration, walletSeeds, keystore, restore);
     await facade.start(walletSeeds);
     log(`${w.label}: wallet started (${restore ? `restored from ${existing.savedAt}, dust appliedIndex=${existing.reached?.dustAppliedIndex ?? '?'}` : 'from zero'})`);
 
@@ -181,9 +130,9 @@ async function syncWallet(w) {
     let atTip = false;
     try {
         for (;;) {
-            const state = await firstEmission(facade.state(), 30_000);
+            const state = await firstEmission(facade.state(), 30_000, 'wallet state');
             const applied = appliedIndexOf(state, 'dust');
-            if (Date.now() - tipAt > 10_000) { const t = await readDustStreamTip(); if (t != null) { tip = t; tipAt = Date.now(); } }
+            if (Date.now() - tipAt > 10_000) { const t = await readLedgerEventStreamTip(indexerWsUrl, 'dust'); if (t != null) { tip = t; tipAt = Date.now(); } }
             const d = describeSyncState(state);
             reached = { dustAppliedIndex: d.dustAppliedIndex, dustSyncTime: d.dustSyncTime, shieldedAppliedIndex: d.shieldedAppliedIndex, streamTip: tip == null ? null : tip.toString() };
             atTip = applied != null && tip != null && tip > 0n && applied >= tip - TIP_GAP;

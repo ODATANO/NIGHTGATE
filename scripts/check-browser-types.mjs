@@ -29,9 +29,8 @@ void ((c: PreparedCall) => c);
 void createNightgateConnectorProviders;
 void buildProofProvider;
 
-// Width variant (0.19): slotWidth must be typeable on the witness builder,
-// the proof-prepare helpers, the PreparedCall passthrough and the CONTRACTS
-// metadata; a consumer targeting attestation-vault-32 writes exactly this.
+// slotWidth must be typeable on the witness builder, the proof-prepare helpers, the PreparedCall
+// passthrough and the CONTRACTS metadata. A consumer of attestation-vault-32 writes exactly this.
 import { prepareProveFieldEquality, prepareProveFieldsUnchangedExcept, CONTRACTS } from '@odatano/nightgate-tx/calls';
 void buildAttestationVaultWitnesses({ merkleProof: proof, slotWidth: 32 });
 const eq = prepareProveFieldEquality({ recordKey: 'p', fieldKey: 'f', expectedDigest: 'd', merkleProof: proof, slotWidth: 32 });

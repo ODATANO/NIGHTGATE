@@ -7,26 +7,27 @@ import cds from '@sap/cds';
 import crypto from 'crypto';
 import { BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
 import { encrypt as encryptAtRest, getEncryptionKey } from '../utils/crypto';
+import type { JobErrorCode } from '../utils/errors';
 import { jobCommandBinding } from '../utils/envelope-bindings';
 import { getArtifactGenerationDigest } from './contract-registry';
 import { configInt, configMs } from '../utils/config';
 import type { DbRunner } from '../utils/db-types';
 import { parseJobJson, safeStringify } from './job-json';
-import { childFailedMessage, hasCompletedChild, IDEMPOTENCY_KEY_MAX_LENGTH, IdempotencyKeyInvalidError, JobAdmissionBusyError, isUniqueViolation, WorkflowReconciliationRequiredError, getJobById, IdempotencyConflictError, __resetStoreForTests } from './job-store';
-import { processors, processorKey } from './job-registry';
+import { childFailedMessage, hasCompletedChild, IDEMPOTENCY_KEY_MAX_LENGTH, IdempotencyKeyInvalidError, JobAdmissionBusyError, isUniqueViolation, WorkflowReconciliationRequiredError, getJobById, IdempotencyConflictError } from './job-store';
+import { processors, processorKey, __resetRegistryForTests } from './job-registry';
 import { scheduleJob, __resetSchedulerForTests } from './job-scheduler';
 import { __resetReconciliationForTests } from './job-reconciliation';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-export { declareJobKind, jobKindTraits, kindsWithTrait, __workflowParentKindsForTests, registerBackgroundJobProcessor, undeclaredOrUnregisteredJobKinds, registerBackgroundJobReconciliationFinalizer, type BackgroundJobProcessor, type BackgroundJobReconciliationFinalizer } from './job-registry';
+export { declareJobKind, jobKindTraits, kindsWithTrait, __workflowParentKindsForTests, registerBackgroundJobProcessor, kindsWithoutProcessor, registerBackgroundJobReconciliationFinalizer, type BackgroundJobProcessor, type BackgroundJobReconciliationFinalizer } from './job-registry';
 export { type ReconciliationEvidence, WorkflowReconciliationRequiredError, runWithoutAmbientTx, getJobById, dropPendingJobsForClosedSessions, findLatestJob, supersedeQueuedJobs, IDEMPOTENCY_KEY_MAX_LENGTH, IdempotencyKeyInvalidError, IdempotencyConflictError, JobAdmissionBusyError, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
 export { recoverInterruptedJobs, BROADCAST_UNCONFIRMED, BROADCAST_NOT_INCLUDED, settleRejectedSponsorAttempts, registerChainOutcomeConfirmer, reconcileBackgroundJobs, refreshSucceededChainOutcomes, confirmChainOutcomesViaIndexer } from './job-reconciliation';
-export { startBackgroundJobProcessor, stopBackgroundJobProcessor, reclaimExpiredLeases, __pollOnceForTests } from './job-scheduler';
+export { startBackgroundJobProcessor, stopBackgroundJobProcessor, reclaimExpiredLeases, __pollOnceForTests, __dispatchedJobIdsForTests } from './job-scheduler';
 export { REJECTED_ATTEMPT_BOOKKEEPING_PENDING, SponsorAttemptBookkeepingPendingError } from './job-execution-context';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
 
-export interface StartJobArgs<TIn, TOut> {
+export interface StartJobArgs<TIn> {
     kind: string;
     sessionId: string;
     idempotencyKey?: string | null;
@@ -35,17 +36,15 @@ export interface StartJobArgs<TIn, TOut> {
     /** Used for duplicate detection instead of `request` when the request contains generated IDs. */
     idempotencyPayload?: unknown;
     /** Checked again on a re-run to confirm the caller still owns the session. */
-    requestedBy?: string;
+    requestedBy: string;
     grantId?: string | null;
-    /** Stored command that can be re-run after a restart. Needs a registered processor for `kind`. */
-    command?: unknown;
-    commandVersion?: number;
+    /** Run by the processor registered for `kind` and `commandVersion`, again after a restart. */
+    command: unknown;
+    commandVersion: number;
     /** Must be set when the command holds private circuit inputs. */
     encryptCommand?: boolean;
     parentJobId?: string;
     workflowStep?: string;
-    /** In-memory work that cannot be re-run after a restart. Omit when `command` is set. */
-    work?: () => Promise<TOut>;
 }
 
 export interface StartJobResult<TOut = unknown, TIn = unknown> {
@@ -58,19 +57,16 @@ export interface StartJobResult<TOut = unknown, TIn = unknown> {
 }
 
 /** Inserts the job row in the caller's transaction and starts the work in the background. Returns at once. */
-export async function startJob<TIn, TOut>(
-    args: StartJobArgs<TIn, TOut>
+export async function startJob<TIn, TOut = unknown>(
+    args: StartJobArgs<TIn>
 ): Promise<StartJobResult<TOut, TIn>> {
-    const { kind, sessionId, idempotencyKey, request, idempotencyPayload, requestedBy, grantId, command, commandVersion, encryptCommand, parentJobId, workflowStep, work } = args;
+    const { kind, sessionId, idempotencyKey, request, idempotencyPayload, requestedBy, grantId, command, commandVersion, encryptCommand, parentJobId, workflowStep } = args;
     if (!kind) throw new Error('startJob: kind is required');
     if (!sessionId) throw new Error('startJob: sessionId is required');
-    const replayable = command !== undefined;
-    if (!replayable && typeof work !== 'function') throw new Error('startJob: work or command is required');
-    if (replayable && (!Number.isInteger(commandVersion) || Number(commandVersion) < 1)) {
-        throw new Error('startJob: commandVersion must be a positive integer for replayable commands');
-    }
-    if (replayable && !requestedBy) throw new Error('startJob: requestedBy is required for replayable commands');
-    if (replayable && !processors.has(processorKey(kind, Number(commandVersion)))) {
+    if (!requestedBy) throw new Error('startJob: requestedBy is required');
+    if (command === undefined || command === null) throw new Error('startJob: command is required');
+    if (!Number.isInteger(commandVersion) || commandVersion < 1) throw new Error('startJob: commandVersion must be a positive integer');
+    if (!processors.has(processorKey(kind, commandVersion))) {
         throw new Error(`startJob: no command processor registered for '${kind}' v${commandVersion}`);
     }
 
@@ -102,7 +98,7 @@ export async function startJob<TIn, TOut>(
     // A contract name can later point to another build.
     // Store the build's digest now so the job refuses to run if the name changes.
     let effectiveCommand: unknown = command;
-    if (replayable && command && typeof command === 'object'
+    if (typeof command === 'object'
         && 'contractName' in command && typeof command.contractName === 'string'
         && !('artifactDigest' in command && command.artifactDigest !== undefined)) {
         effectiveCommand = {
@@ -110,9 +106,9 @@ export async function startJob<TIn, TOut>(
             artifactDigest: getArtifactGenerationDigest(command.contractName)
         };
     }
-    const serializedCommand = replayable ? safeStringify(effectiveCommand) : null;
-    const commandEncoding = replayable ? (encryptCommand ? 'aes-gcm-v1' : 'json-v1') : null;
-    const persistedCommand = serializedCommand && encryptCommand
+    const serializedCommand = safeStringify(effectiveCommand);
+    const commandEncoding = encryptCommand ? 'aes-gcm-v1' : 'json-v1';
+    const persistedCommand = encryptCommand
         ? encryptAtRest(serializedCommand, getEncryptionKey(), jobCommandBinding(jobId))
         : serializedCommand;
     const buildInsert = () => INSERT.into(BackgroundJobs).entries({
@@ -123,16 +119,15 @@ export async function startJob<TIn, TOut>(
         idempotencyKey: idempotencyKey || null,
         request: serializedRequest,
         payloadFingerprint,
-        commandVersion: replayable ? commandVersion : null,
+        commandVersion,
         command: persistedCommand,
         commandEncoding,
-        requestedBy: requestedBy ?? null,
+        requestedBy,
         grantId: grantId ?? null,
         parentJobId: parentJobId ?? null,
         workflowStep: workflowStep ?? null,
         queuedAt,
-        attempt: 1,
-        maxAttempts: 1
+        attempt: 1
     });
 
     // A failed INSERT committed nothing, so retrying on lock contention is safe.
@@ -182,7 +177,7 @@ export async function startJob<TIn, TOut>(
         }
     }
 
-    scheduleJob(jobId, kind, work);
+    scheduleJob(jobId, kind);
 
     return { jobId, status: 'pending', deduplicated: false };
 }
@@ -211,7 +206,6 @@ export async function runChildCommand(args: {
     encryptCommand?: boolean;
 }): Promise<unknown> {
     const { parent, kind, step, commandVersion, command, request, encryptCommand = true } = args;
-    if (!parent.sessionId || !parent.requestedBy) throw new Error(`Parent job ${parent.ID} lacks execution identity`);
     let child;
     try {
         child = await startJob({
@@ -250,7 +244,7 @@ export async function runChildCommand(args: {
             const siblings = await (await cds.connect.to('db')).run(SELECT.from(BackgroundJobs).where({ parentJobId: parent.ID }));
             const message = childFailedMessage(row, siblings);
             // Same code the reconciler writes when it fails the parent of a failed child.
-            throw Object.assign(new Error(message), { classification: { code: 'CHILD_FAILED', retryable: false, message } });
+            throw Object.assign(new Error(message), { code: 'CHILD_FAILED' satisfies JobErrorCode });
         }
         if (Date.now() >= deadline) {
             throw new WorkflowReconciliationRequiredError(
@@ -262,7 +256,7 @@ export async function runChildCommand(args: {
 }
 
 /** Who asks for a job: the user and, for an agent token, its grant. */
-type JobCaller = Pick<StartJobArgs<unknown, unknown>, 'requestedBy' | 'grantId'>;
+type JobCaller = Pick<StartJobArgs<unknown>, 'requestedBy' | 'grantId'>;
 
 /** Whether `caller` started `job`. Keys of one user are shared by its grants, so the grant counts too. */
 function startedBy(job: BackgroundJob, caller: JobCaller): boolean {
@@ -309,7 +303,7 @@ async function dedupExisting<TIn, TOut>(
 
 export function __resetForTests(): void {
     __resetSchedulerForTests();
-    __resetStoreForTests();
     __resetReconciliationForTests();
     __resetLockContentionBackoffForTests();
+    __resetRegistryForTests();
 }

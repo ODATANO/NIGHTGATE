@@ -1,23 +1,17 @@
-/**
- * The sponsoring executors (`sponsorFinalized`, `sponsorUnbound`)
- * act on the worker's failure CODE through one decision table: a dust race
- * rebuilds on the same sponsor, a policy refusal fails without touching the
- * pool, a sponsor-health failure benches the wallet and fails over.
- */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { WorkerSubmitError } from '../../srv/midnight/wallet-worker-protocol';
+/** The sponsoring executors decide on the worker's failure code: a dust race rebuilds on the same sponsor, a policy refusal fails
+ *  without touching the pool, and a sponsor health failure benches the wallet and moves to another. A dust race past its
+ *  rebuilds benches the wallet on the bound path only. */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { codedSubmitError } from '../fixtures/worker-errors';
 import { NightgateError } from '../../srv/utils/errors';
 
-const registeredProcessors = vi.hoisted(() => new Map<string, (command: unknown, row: any) => Promise<unknown>>());
 const sponsorCalls = vi.hoisted(() => ({ finalized: vi.fn(), unbound: vi.fn() }));
 
 vi.mock('../../srv/submission/background-jobs', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../srv/submission/background-jobs')>()),
     startJob: vi.fn(async () => ({ jobId: 'j', status: 'pending' })),
     runChildCommand: vi.fn(),
-    // (kind, version, [traits,] processor): the processor is the last argument.
-    registerBackgroundJobProcessor: (kind: string, version: number, ...rest: unknown[]) => registeredProcessors.set(`${kind}\0${version}`, rest[rest.length - 1] as (command: unknown, row: any) => Promise<unknown>),
-    registerBackgroundJobReconciliationFinalizer: () => undefined
+    ...(await vi.importActual<typeof import('../fixtures/job-registrations')>('../fixtures/job-registrations')).jobRegistrations
 }));
 vi.mock('../../srv/midnight/wallet-worker-client', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../srv/midnight/wallet-worker-client')>()),
@@ -31,39 +25,34 @@ vi.mock('../../srv/submission/fee-sponsor', async (importOriginal) => ({
 }));
 import { registerSubmissionHandlers } from '../../srv/submission/handlers';
 import { __resetSponsorPoolForTests, sponsorCandidatesNonExclusive, PLATFORM_POOL_SENTINEL } from '../../srv/submission/sponsor-pool';
+import { fakeService } from '../fixtures/fake-request';
+import { jobRow } from '../fixtures/job-rows';
+import { processorOf } from '../fixtures/job-registrations';
 
-const coded = (code: any, extra: Record<string, unknown> = {}, message = 'worker failure') =>
-    new WorkerSubmitError({ name: 'Error', message, code, retryable: false, ...extra } as any);
-
-function boot() {
-    const srv: any = { on: vi.fn(), before: vi.fn(), after: vi.fn() };
-    const db = { run: vi.fn(async (): Promise<any> => 1) };
-    registerSubmissionHandlers(srv, db, {});
-    return { srv, db };
+function boot(): void {
+    registerSubmissionHandlers(fakeService(), { run: vi.fn(async (): Promise<any> => 1) }, {});
 }
 
-const JOB = { ID: 'job-1', sessionId: 'sp-1', requestedBy: 'user-1', kind: 'sponsorFinalized' } as any;
+const JOB = jobRow('job-1', { sessionId: 'sp-1', requestedBy: 'user-1', kind: 'sponsorFinalized' });
 
 describe('sponsor executors follow the failure code', () => {
-    const env = { ...process.env };
     beforeEach(() => {
         __resetSponsorPoolForTests();
         sponsorCalls.finalized.mockReset();
         sponsorCalls.unbound.mockReset();
-        process.env.NIGHTGATE_NETWORK = 'preprod';
-        process.env.NIGHTGATE_SPONSOR_DUST_RETRIES = '2';
-        process.env.NIGHTGATE_SPONSOR_DUST_BACKOFF_MS = '0';
-        process.env.NIGHTGATE_SPONSOR_LEASE_WAIT_MS = '1000';
-        delete process.env.NIGHTGATE_SPONSOR_POLICY_FILE;
-        delete process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS;
+        vi.stubEnv('NIGHTGATE_NETWORK', 'preprod');
+        vi.stubEnv('NIGHTGATE_SPONSOR_DUST_RETRIES', '2');
+        vi.stubEnv('NIGHTGATE_SPONSOR_DUST_BACKOFF_MS', '0');
+        vi.stubEnv('NIGHTGATE_SPONSOR_LEASE_WAIT_MS', '1000');
+        vi.stubEnv('NIGHTGATE_SPONSOR_POLICY_FILE', undefined);
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', undefined);
     });
-    afterEach(() => { process.env = { ...env }; });
 
-    it('finalized: a dust race rebuilds on the SAME sponsor and never benches it', async () => {
+    it('finalized: a dust race rebuilds on the same sponsor, and a rebuild that passes leaves it unbenched', async () => {
         boot();
-        const run = registeredProcessors.get('sponsorFinalized\u00001')!;
+        const run = processorOf('sponsorFinalized');
         sponsorCalls.finalized
-            .mockRejectedValueOnce(coded('dust-race', { ledgerCode: '1010/170', retryable: true }, 'wallet not genuinely synced within 1ms <- 1010: Custom error: 170'))
+            .mockRejectedValueOnce(codedSubmitError('dust-race', { ledgerCode: '1010/170' }, 'wallet not genuinely synced within 1ms <- 1010: Custom error: 170'))
             .mockResolvedValueOnce({ txHash: 'h', circuits: ['attest'], contractAddress: 'c' });
         const out: any = await run({ op: 'sponsorFinalized', finalizedTxB64: 'AAAA', sponsorSessionId: 'sp-1' }, JOB);
         expect(out.feeSponsor).toBe('sp-1');
@@ -72,19 +61,33 @@ describe('sponsor executors follow the failure code', () => {
         expect(sponsorCandidatesNonExclusive(['sp-1'])).toEqual(['sp-1']); // not benched
     });
 
+    it('finalized: a known dust race past its rebuilds benches the wallet and fails over inside the pool', async () => {
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sp-1,sp-2');
+        boot();
+        const run = processorOf('sponsorFinalized');
+        const race = codedSubmitError('dust-race', { ledgerCode: '1010/170' });
+        sponsorCalls.finalized
+            .mockRejectedValueOnce(race).mockRejectedValueOnce(race).mockRejectedValueOnce(race)
+            .mockResolvedValueOnce({ txHash: 'h', circuits: ['attest'], contractAddress: 'c' });
+        const out: any = await run({ op: 'sponsorFinalized', finalizedTxB64: 'AAAA', sponsorSessionId: PLATFORM_POOL_SENTINEL }, { ...JOB, sessionId: PLATFORM_POOL_SENTINEL });
+        expect(out.feeSponsor).toBe('sp-2');
+        expect(sponsorCalls.finalized).toHaveBeenCalledTimes(4);
+        expect(sponsorCandidatesNonExclusive(['sp-1', 'sp-2'])).toEqual(['sp-2']);
+    });
+
     it('finalized: a policy refusal fails at once, the sponsor stays usable', async () => {
         boot();
-        const run = registeredProcessors.get('sponsorFinalized\u00001')!;
-        sponsorCalls.finalized.mockRejectedValueOnce(coded('policy', {}, "refusing to sponsor: circuit 'x' is not sponsorable"));
+        const run = processorOf('sponsorFinalized');
+        sponsorCalls.finalized.mockRejectedValueOnce(codedSubmitError('policy', {}, "refusing to sponsor: circuit 'x' is not sponsorable"));
         await expect(run({ op: 'sponsorFinalized', finalizedTxB64: 'AAAA', sponsorSessionId: 'sp-1' }, JOB)).rejects.toThrow(/not sponsorable/);
         expect(sponsorCalls.finalized).toHaveBeenCalledTimes(1);
         expect(sponsorCandidatesNonExclusive(['sp-1'])).toEqual(['sp-1']);
     });
 
     it('finalized: a sponsor-health failure benches the wallet and fails over inside the pool', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sp-1,sp-2';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sp-1,sp-2');
         boot();
-        const run = registeredProcessors.get('sponsorFinalized\u00001')!;
+        const run = processorOf('sponsorFinalized');
         sponsorCalls.finalized
             .mockRejectedValueOnce(new NightgateError('WALLET_NOT_SYNCED', 'wallet not genuinely synced within 180000ms'))
             .mockResolvedValueOnce({ txHash: 'h', circuits: ['attest'], contractAddress: 'c' });
@@ -95,20 +98,20 @@ describe('sponsor executors follow the failure code', () => {
 
     it('unbound: the generic pool Invalid gets one rebuild, then fails without benching', async () => {
         boot();
-        const run = registeredProcessors.get('sponsorUnbound\u00001')!;
+        const run = processorOf('sponsorUnbound');
         sponsorCalls.unbound
-            .mockRejectedValueOnce(coded('dust-race', { ledgerCode: 'pool-invalid', retryable: true }))
-            .mockRejectedValueOnce(coded('dust-race', { ledgerCode: 'pool-invalid', retryable: true }));
+            .mockRejectedValueOnce(codedSubmitError('dust-race', { ledgerCode: 'pool-invalid' }))
+            .mockRejectedValueOnce(codedSubmitError('dust-race', { ledgerCode: 'pool-invalid' }));
         await expect(run({ op: 'sponsorUnbound', unboundTxB64: 'AAAA', sponsorSessionId: 'sp-1' }, { ...JOB, kind: 'sponsorUnbound' })).rejects.toThrow(/worker failure/);
         expect(sponsorCalls.unbound).toHaveBeenCalledTimes(2);
         expect(sponsorCandidatesNonExclusive(['sp-1'])).toEqual(['sp-1']);
     });
 
     it('unbound: a known dust race moves to the next sponsor after its rebuilds, without benching', async () => {
-        process.env.NIGHTGATE_FEE_SPONSOR_SESSIONS = 'sp-1,sp-2';
+        vi.stubEnv('NIGHTGATE_FEE_SPONSOR_SESSIONS', 'sp-1,sp-2');
         boot();
-        const run = registeredProcessors.get('sponsorUnbound\u00001')!;
-        const race = coded('dust-race', { ledgerCode: '1010/170', retryable: true });
+        const run = processorOf('sponsorUnbound');
+        const race = codedSubmitError('dust-race', { ledgerCode: '1010/170' });
         sponsorCalls.unbound
             .mockRejectedValueOnce(race).mockRejectedValueOnce(race).mockRejectedValueOnce(race)
             .mockResolvedValueOnce({ txHash: 'h', circuits: ['attest'], contractAddress: 'c' });
@@ -120,8 +123,8 @@ describe('sponsor executors follow the failure code', () => {
 
     it('unbound: a known dust race on the only sponsor fails the job with that race', async () => {
         boot();
-        const run = registeredProcessors.get('sponsorUnbound\u00001')!;
-        sponsorCalls.unbound.mockRejectedValue(coded('dust-race', { ledgerCode: '1010/170', retryable: true }));
+        const run = processorOf('sponsorUnbound');
+        sponsorCalls.unbound.mockRejectedValue(codedSubmitError('dust-race', { ledgerCode: '1010/170' }));
         await expect(run({ op: 'sponsorUnbound', unboundTxB64: 'AAAA', sponsorSessionId: 'sp-1' }, { ...JOB, kind: 'sponsorUnbound' })).rejects.toThrow(/worker failure/);
         expect(sponsorCalls.unbound).toHaveBeenCalledTimes(3);
         expect(sponsorCandidatesNonExclusive(['sp-1'])).toEqual(['sp-1']);
@@ -129,8 +132,8 @@ describe('sponsor executors follow the failure code', () => {
 
     it('unbound: an ambiguous outcome is thrown untouched for reconciliation, no rebuild', async () => {
         boot();
-        const run = registeredProcessors.get('sponsorUnbound\u00001')!;
-        sponsorCalls.unbound.mockRejectedValueOnce(coded('ambiguous', {}, 'submit watch timed out'));
+        const run = processorOf('sponsorUnbound');
+        sponsorCalls.unbound.mockRejectedValueOnce(codedSubmitError('ambiguous', {}, 'submit watch timed out'));
         await expect(run({ op: 'sponsorUnbound', unboundTxB64: 'AAAA', sponsorSessionId: 'sp-1' }, { ...JOB, kind: 'sponsorUnbound' })).rejects.toThrow(/timed out/);
         expect(sponsorCalls.unbound).toHaveBeenCalledTimes(1);
     });

@@ -1,65 +1,10 @@
-/**
- * Tests for srv/submission/wallet-material-factory.ts.
- *
- * Verifies:
- *   - Deterministic accountId + password derivation across reconnects
- *   - Session lookup error paths
- *   - Encryption / decryption boundary
- *   - Wallet adapter shape, all four signing methods throw a recognizable
- *     error so the SubmitTx classifier can map them to a stable code
- */
+/** srv/submission/wallet-material-factory.ts: the account id of a viewing key, the session lookup errors,
+ *  the encryption boundary, the refusal of a session without a signing key, and the wallet the worker builds. */
 
+import assert from 'node:assert/strict';
 import crypto from 'crypto';
 import { openDekByViewingKey, privateStatePasswordFromDek, clearAllAccountDeks } from '../../srv/submission/account-keys';
 import { accountDekBinding, walletSessionSeedBinding, walletSessionViewingKeyBinding } from '../../srv/utils/envelope-bindings';
-
-// Mock loadLedger, ledger-v9 is ESM-only and cannot be loaded from this
-// unit suite (repo rule: never the real SDK). Tests verify wiring/shape; real crypto derivation is
-// exercised by scripts/integration-test-wallet-keys.mjs.
-vi.mock('../../srv/midnight/sdk-loader', async () => {
-    const actual = await vi.importActual('../../srv/midnight/sdk-loader');
-    return {
-        ...actual,
-        loadLedger: vi.fn(async () => ({
-            ZswapSecretKeys: {
-                fromSeed: (seed: Uint8Array) => {
-                    // Deterministic stub: hash the seed to produce stable pubkeys.
-                    const h = crypto.createHash('sha256').update(Buffer.from(seed)).digest('hex');
-                    return {
-                        coinPublicKey: 'coin_' + h.slice(0, 32),
-                        encryptionPublicKey: 'enc_' + h.slice(32, 64),
-                        coinSecretKey: 'sk_coin_' + h,
-                        encryptionSecretKey: 'sk_enc_' + h,
-                        clear: () => {}
-                    };
-                }
-            },
-            DustSecretKey: {
-                fromSeed: (seed: Uint8Array) => {
-                    const h = crypto.createHash('sha256').update(Buffer.from(seed)).update('dust').digest('hex');
-                    return { _stub: 'dust', hash: h };
-                }
-            }
-        }))
-    };
-});
-
-// Mock the ESM-only HD derivation lib. deriveRoleSeeds is deterministic per
-// input BIP39 seed so determinism / different-seed assertions hold.
-vi.mock('../../srv/utils/wallet-hd', async () => {
-    const c = require('crypto');
-    const role = (seed: Uint8Array, label: string) =>
-        new Uint8Array(c.createHash('sha256').update(Buffer.from(seed)).update(label).digest());
-    return {
-        deriveRoleSeeds: vi.fn(async (bip39Seed: Uint8Array) => ({
-            zswap: role(bip39Seed, 'zswap'),
-            dust:  role(bip39Seed, 'dust'),
-            night: role(bip39Seed, 'night')
-        })),
-        mnemonicToBip39SeedHex: vi.fn((m: string) =>
-            c.createHash('sha512').update(m).digest('hex'))
-    };
-});
 
 const getOrBuildWalletFacadeMock = vi.hoisted(() => vi.fn(async () => ({ facade: {} })));
 vi.mock('../../srv/submission/wallet-facade-builder', () => ({
@@ -70,38 +15,49 @@ import {
     buildWalletMaterialForSession,
     deriveAccountId,
     deriveStoragePassword,
-    SessionNotFoundError,
-    WalletSigningNotAvailable
+    derivedForSession,
+    attesterIdForSession,
+    forgetSessionDerivations,
+    __resetSessionDerivationsForTests,
+    SessionNotFoundError
 } from '../../srv/submission/wallet-material-factory';
+import { deriveRoleSeeds } from '../../srv/utils/wallet-hd';
+import { deriveAttesterId } from '../../srv/utils/wallet-info';
+import type { WalletSession } from '#cds-models/midnight';
+import { fakeDb, type FakeDb } from '../fixtures/fake-db';
 import { encrypt, KeyRing, decrypt } from '../../srv/utils/crypto';
 import { HEX64_RE } from '../../srv/utils/hex-patterns';
 
 // ---- Fake DB --------------------------------------------------------------
 
-function makeDbWithSession(row: Record<string, any> | null) {
-    return {
-        run: vi.fn(async (q: any): Promise<any> => {
-            const from = q?.SELECT?.from;
-            const entity = typeof from === 'string' ? from : from?.ref?.[0];
-            if (entity === 'midnight.AccountKeys') return null;   // no account key yet
-            if (q?.INSERT || q?.UPDATE) return 1;
-            return row;
-        })
-    };
+/** A database with one wallet session row, or none, and no account key yet. */
+function makeDbWithSession(row: Partial<WalletSession> | null): FakeDb {
+    return fakeDb({ 'midnight.WalletSessions': row ? [row] : [] });
 }
 
 const TEST_KEY = crypto.createHash('sha256').update('test-encryption-key').digest();
+const VALID_SEED = 'a'.repeat(128); // 64-byte BIP39 seed
+const FACADE_CONFIG = {
+    networkId: 'preview' as const,
+    indexerHttpUrl: 'http://i', indexerWsUrl: 'ws://i',
+    proofServerUrl: 'http://p', relayUrl: 'ws://r'
+};
 
-function buildEncryptedSession(viewingKey: string, overrides: Record<string, any> = {}) {
-    const enc = encrypt(viewingKey, TEST_KEY, walletSessionViewingKeyBinding('sess-1'));
+/** A session connected for signing: viewing key and seed, both sealed under TEST_KEY. */
+function buildEncryptedSession(viewingKey: string, overrides: Partial<WalletSession> = {}): Partial<WalletSession> {
     return {
         sessionId: 'sess-1',
         isActive: true,
-        encryptedViewingKey: enc,
+        encryptedViewingKey: encrypt(viewingKey, TEST_KEY, walletSessionViewingKeyBinding('sess-1')),
+        encryptedSeedKey: encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1')),
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         ...overrides
     };
 }
+
+/** The options a job passes, for the session row `sess-1` of `db`. */
+const optsFor = (db: FakeDb, extra: { sessionId?: string; expectedUserId?: string } = {}) =>
+    ({ sessionId: 'sess-1', db, encryptionKey: TEST_KEY, facadeConfig: FACADE_CONFIG, ...extra });
 
 // ---- Determinism ----------------------------------------------------------
 
@@ -136,341 +92,166 @@ describe('deriveAccountId / deriveStoragePassword', () => {
 // ---- buildWalletMaterialForSession ----------------------------------------
 
 describe('buildWalletMaterialForSession', () => {
-    beforeEach(() => { clearAllAccountDeks(); });
+    beforeEach(() => { clearAllAccountDeks(); getOrBuildWalletFacadeMock.mockClear(); });
 
-    test('returns a WalletMaterial with deterministic accountId and storage password', async () => {
+    test('returns the account id of the viewing key and the password of the account key', async () => {
         const viewingKey = 'mn_shield-vk_alice';
         const db = makeDbWithSession(buildEncryptedSession(viewingKey));
 
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        });
+        const material = await buildWalletMaterialForSession(optsFor(db));
 
         expect(material.accountId).toBe(deriveAccountId(viewingKey));
         const pw = await material.privateStoragePasswordProvider();
         // Derived from the account DEK the factory created on first use, sealed under the ring (TEST_KEY as key 1) and the viewing key.
         const ring = KeyRing.fromKek(TEST_KEY);
-        const insert = db.run.mock.calls.map(c => c[0]).find((q: any) => q?.INSERT?.into === 'midnight.AccountKeys' || q?.INSERT?.into?.ref?.[0] === 'midnight.AccountKeys');
-        expect(insert).toBeDefined();
-        const entry = (insert as any).INSERT.entries[0];
-        expect(entry.accountId).toBe(material.accountId);
+        const [entry] = db.tables['midnight.AccountKeys'] ?? [];
+        assert(entry, 'the factory stored an account key');
+        const { accountId, wrappedDek, wrappedDekByViewingKey } = entry;
+        assert(typeof accountId === 'string' && typeof wrappedDek === 'string' && typeof wrappedDekByViewingKey === 'string');
+        expect(accountId).toBe(material.accountId);
         // Both seals are ring envelopes bound to the account; the viewing-key seal needs the ring too.
-        expect(entry.wrappedDekByViewingKey).toMatch(/^v3:/);
-        const dek = Buffer.from(decrypt(entry.wrappedDek, ring, accountDekBinding(entry.accountId)), 'hex');
+        expect(wrappedDekByViewingKey).toMatch(/^v3:/);
+        const dek = Buffer.from(decrypt(wrappedDek, ring, accountDekBinding(accountId)), 'hex');
         expect(dek).toHaveLength(32);
-        expect(openDekByViewingKey(entry.wrappedDekByViewingKey, deriveStoragePassword(viewingKey), ring, entry.accountId).equals(dek)).toBe(true);
+        expect(openDekByViewingKey(wrappedDekByViewingKey, deriveStoragePassword(viewingKey), ring, accountId).equals(dek)).toBe(true);
         expect(pw).toBe(privateStatePasswordFromDek(dek, material.accountId));
         expect(pw).not.toBe(deriveStoragePassword(viewingKey));
         expect(pw.length).toBeGreaterThanOrEqual(16);
-        expect(material.walletAndMidnightProvider).toBeDefined();
     });
 
-    test('exposes ensureFacade for seed+facadeConfig sessions and inits the worker facade', async () => {
+    test('builds no wallet until ensureFacade, which hands the worker the seed, the sync passphrase and the account index', async () => {
         const viewingKey = 'mn_shield-vk_ensure';
         const seedHex = 'ab'.repeat(64);
         const db = makeDbWithSession(buildEncryptedSession(viewingKey, {
-            encryptedSeedKey: encrypt(seedHex, TEST_KEY, walletSessionSeedBinding('sess-1'))
+            encryptedSeedKey: encrypt(seedHex, TEST_KEY, walletSessionSeedBinding('sess-1')),
+            accountIndex: 2
         }));
-        const facadeConfig = {
-            networkId: 'preview' as const,
-            indexerHttpUrl: 'http://i', indexerWsUrl: 'ws://i',
-            proofServerUrl: 'http://p', relayUrl: 'ws://r'
-        };
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY, facadeConfig
+        const material = await buildWalletMaterialForSession(optsFor(db));
+        expect(getOrBuildWalletFacadeMock).not.toHaveBeenCalled();
+
+        await material.ensureFacade();
+        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledWith(deriveAccountId(viewingKey), {
+            ...FACADE_CONFIG, seedHex, syncStatePassphrase: deriveStoragePassword(viewingKey), accountIndex: 2
         });
-        expect(typeof material.ensureFacade).toBe('function');
-        getOrBuildWalletFacadeMock.mockClear();
-        await material.ensureFacade!();
-        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledWith(
-            deriveAccountId(viewingKey),
-            expect.objectContaining({
-                seedHex,
-                syncStatePassphrase: deriveStoragePassword(viewingKey),
-                networkId: 'preview'
-            })
-        );
     });
 
-    test('ensureFacade is absent without signing material or without a facade config', async () => {
-        const viewingKey = 'mn_shield-vk_noensure';
-        // Viewing-key-only session.
-        const dbViewOnly = makeDbWithSession(buildEncryptedSession(viewingKey));
-        const viewOnly = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db: dbViewOnly, encryptionKey: TEST_KEY
+    test('a session row without accountIndex builds account 0', async () => {
+        const material = await buildWalletMaterialForSession(optsFor(makeDbWithSession(buildEncryptedSession('vk-legacy'))));
+        await material.ensureFacade();
+        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ accountIndex: 0 }));
+    });
+
+    test('refuses a session connected by its viewing key only, before it creates an account key', async () => {
+        const db = makeDbWithSession(buildEncryptedSession('vk-view-only', { encryptedSeedKey: null }));
+        await expect(buildWalletMaterialForSession(optsFor(db))).rejects.toMatchObject({
+            code: 'PRECONDITION_FAILED', status: 412, message: 'Session has no signing key. Call connectWalletForSigning first.'
         });
-        expect(viewOnly.ensureFacade).toBeUndefined();
-        // Seed present but no facadeConfig.
-        const dbSeed = makeDbWithSession(buildEncryptedSession(viewingKey, {
-            encryptedSeedKey: encrypt('cd'.repeat(64), TEST_KEY, walletSessionSeedBinding('sess-1'))
+        expect(db.tables['midnight.AccountKeys'] ?? []).toHaveLength(0);
+    });
+
+    test('refuses a stored seed that is not 64 bytes of hex', async () => {
+        const db = makeDbWithSession(buildEncryptedSession('vk-short-seed', {
+            encryptedSeedKey: encrypt('ab'.repeat(32), TEST_KEY, walletSessionSeedBinding('sess-1'))
         }));
-        const seedNoCfg = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db: dbSeed, encryptionKey: TEST_KEY
-        });
-        expect(seedNoCfg.ensureFacade).toBeUndefined();
+        await expect(buildWalletMaterialForSession(optsFor(db))).rejects.toThrow(/seedHex must be 128 hex chars/);
     });
 
     test('throws SessionNotFoundError when session is missing', async () => {
-        const db = makeDbWithSession(null);
-        await expect(buildWalletMaterialForSession({
-            sessionId: 'missing', db, encryptionKey: TEST_KEY
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
+        await expect(buildWalletMaterialForSession(optsFor(makeDbWithSession(null), { sessionId: 'missing' })))
+            .rejects.toBeInstanceOf(SessionNotFoundError);
     });
 
     test('scopes the session load to expectedUserId', async () => {
-        // Capture the query so we can confirm the WHERE is user-scoped; return
-        // null so a foreign/absent match surfaces as SessionNotFoundError.
-        let captured: any;
-        const db = { run: vi.fn(async (q: any): Promise<any> => { captured = q; return null; }) };
-        await expect(buildWalletMaterialForSession({
-            sessionId: 's1', expectedUserId: 'owner-1', db, encryptionKey: TEST_KEY
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
-        const serialized = JSON.stringify(captured);
+        // An empty table: a foreign or absent session reads as SessionNotFoundError.
+        const db = fakeDb();
+        await expect(buildWalletMaterialForSession(optsFor(db, { sessionId: 's1', expectedUserId: 'owner-1' })))
+            .rejects.toBeInstanceOf(SessionNotFoundError);
+        const serialized = JSON.stringify(db.run.mock.calls[0][0]);
         expect(serialized).toContain('userId');
         expect(serialized).toContain('owner-1');
     });
 
     test('omits the userId filter when expectedUserId is not provided', async () => {
-        let captured: any;
-        const db = { run: vi.fn(async (q: any): Promise<any> => { captured = q; return null; }) };
-        await expect(buildWalletMaterialForSession({
-            sessionId: 's1', db, encryptionKey: TEST_KEY
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
-        expect(JSON.stringify(captured)).not.toContain('userId');
+        const db = fakeDb();
+        await expect(buildWalletMaterialForSession(optsFor(db, { sessionId: 's1' })))
+            .rejects.toBeInstanceOf(SessionNotFoundError);
+        expect(JSON.stringify(db.run.mock.calls[0][0])).not.toContain('userId');
     });
 
     test('throws SessionNotFoundError when expiresAt is in the past', async () => {
-        const session = buildEncryptedSession('vk', {
-            expiresAt: new Date(Date.now() - 60_000).toISOString()
-        });
-        const db = makeDbWithSession(session);
-        await expect(buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
+        const db = makeDbWithSession(buildEncryptedSession('vk', { expiresAt: new Date(Date.now() - 60_000).toISOString() }));
+        await expect(buildWalletMaterialForSession(optsFor(db))).rejects.toBeInstanceOf(SessionNotFoundError);
     });
 
     test('throws SessionNotFoundError when encryptedViewingKey is absent (logged-out session)', async () => {
-        const session = buildEncryptedSession('vk', { encryptedViewingKey: null });
-        const db = makeDbWithSession(session);
-        await expect(buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
+        const db = makeDbWithSession(buildEncryptedSession('vk', { encryptedViewingKey: null }));
+        await expect(buildWalletMaterialForSession(optsFor(db))).rejects.toBeInstanceOf(SessionNotFoundError);
     });
 
-    test('treats decryption failure as SessionNotFoundError (avoid oracle)', async () => {
-        // Session encrypted with a DIFFERENT key.
+    test('treats a viewing key sealed under another key as SessionNotFoundError (avoid oracle)', async () => {
         const otherKey = crypto.createHash('sha256').update('other-key').digest();
-        const session = {
-            sessionId: 'sess-1',
-            isActive: true,
-            encryptedViewingKey: encrypt('vk-victim', otherKey, walletSessionViewingKeyBinding('sess-1')),
-            expiresAt: new Date(Date.now() + 60_000).toISOString()
-        };
-        const db = makeDbWithSession(session);
-        await expect(buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY  // wrong key for this ciphertext
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
-    });
-});
-
-// ---- Wallet adapter shape -------------------------------------------------
-
-describe('walletAndMidnightProvider adapter (read-only material only)', () => {
-    let material: any;
-
-    beforeAll(async () => {
-        const db = makeDbWithSession(buildEncryptedSession('vk-adapter-test'));
-        material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        });
+        const db = makeDbWithSession(buildEncryptedSession('vk', {
+            encryptedViewingKey: encrypt('vk-victim', otherKey, walletSessionViewingKeyBinding('sess-1'))
+        }));
+        await expect(buildWalletMaterialForSession(optsFor(db))).rejects.toBeInstanceOf(SessionNotFoundError);
     });
 
-    test('getCoinPublicKey throws WalletSigningNotAvailable', () => {
-        expect(() => material.walletAndMidnightProvider.getCoinPublicKey())
-            .toThrow(WalletSigningNotAvailable);
-    });
-
-    test('getEncryptionPublicKey throws WalletSigningNotAvailable', () => {
-        expect(() => material.walletAndMidnightProvider.getEncryptionPublicKey())
-            .toThrow(WalletSigningNotAvailable);
-    });
-
-    test('balanceTx throws WalletSigningNotAvailable', async () => {
-        await expect(material.walletAndMidnightProvider.balanceTx({}, new Date()))
-            .rejects.toBeInstanceOf(WalletSigningNotAvailable);
-    });
-
-    test('submitTx throws WalletSigningNotAvailable', async () => {
-        await expect(material.walletAndMidnightProvider.submitTx({}))
-            .rejects.toBeInstanceOf(WalletSigningNotAvailable);
-    });
-
-    test('error message names the failing method and the missing material', () => {
-        try { material.walletAndMidnightProvider.getCoinPublicKey(); }
-        catch (e) {
-            const err = e as WalletSigningNotAvailable;
-            expect(err.message).toMatch(/getCoinPublicKey/);
-            expect(err.message).toMatch(/viewing key only/);
-            expect(err.message).toMatch(/encryptedSeedKey/);
-        }
-    });
-});
-
-// ---- Signing-capable adapter (seed present, no facade) --------------------
-
-describe('signing-capable wallet adapter (session with encryptedSeedKey)', () => {
-    const VALID_SEED = 'a'.repeat(128); // 64-byte BIP39 seed
-
-    test('returns real coinPublicKey and encryptionPublicKey from derived ZswapSecretKeys', async () => {
-        const encSeed = encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1'));
-        const db = makeDbWithSession(buildEncryptedSession('vk-signing', { encryptedSeedKey: encSeed }));
-
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        });
-
-        const w = material.walletAndMidnightProvider;
-        const coinPk = w.getCoinPublicKey();
-        const encPk  = w.getEncryptionPublicKey();
-
-        expect(typeof coinPk).toBe('string');
-        expect(coinPk.length).toBeGreaterThan(0);
-        expect(typeof encPk).toBe('string');
-        expect(encPk.length).toBeGreaterThan(0);
-        expect(coinPk).not.toBe(encPk);
-    });
-
-    test('derived public keys are deterministic across reconnects (same seed → same pubkeys)', async () => {
-        const encSeed = encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1'));
-        const db1 = makeDbWithSession(buildEncryptedSession('vk1', { encryptedSeedKey: encSeed }));
-        const db2 = makeDbWithSession(buildEncryptedSession('vk2', { encryptedSeedKey: encSeed }));
-
-        const m1 = await buildWalletMaterialForSession({ sessionId: 'sess-1', db: db1, encryptionKey: TEST_KEY });
-        const m2 = await buildWalletMaterialForSession({ sessionId: 'sess-1', db: db2, encryptionKey: TEST_KEY });
-
-        expect(m1.walletAndMidnightProvider.getCoinPublicKey())
-            .toBe(m2.walletAndMidnightProvider.getCoinPublicKey());
-        expect(m1.walletAndMidnightProvider.getEncryptionPublicKey())
-            .toBe(m2.walletAndMidnightProvider.getEncryptionPublicKey());
-    });
-
-    test('different seeds → different public keys', async () => {
-        const seedA = 'a'.repeat(128);
-        const seedB = 'b'.repeat(128);
-        const dbA = makeDbWithSession(buildEncryptedSession('vk', { encryptedSeedKey: encrypt(seedA, TEST_KEY, walletSessionSeedBinding('sess-1')) }));
-        const dbB = makeDbWithSession(buildEncryptedSession('vk', { encryptedSeedKey: encrypt(seedB, TEST_KEY, walletSessionSeedBinding('sess-1')) }));
-
-        const mA = await buildWalletMaterialForSession({ sessionId: 'sess-1', db: dbA, encryptionKey: TEST_KEY });
-        const mB = await buildWalletMaterialForSession({ sessionId: 'sess-1', db: dbB, encryptionKey: TEST_KEY });
-
-        expect(mA.walletAndMidnightProvider.getCoinPublicKey())
-            .not.toBe(mB.walletAndMidnightProvider.getCoinPublicKey());
-    });
-
-    test('balanceTx still throws when no facade is configured', async () => {
-        const encSeed = encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1'));
-        const db = makeDbWithSession(buildEncryptedSession('vk', { encryptedSeedKey: encSeed }));
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        });
-        await expect(material.walletAndMidnightProvider.balanceTx({}, new Date()))
-            .rejects.toThrow(/no WalletFacade configured/);
-    });
-
-    test('submitTx still throws when no facade is configured', async () => {
-        const encSeed = encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1'));
-        const db = makeDbWithSession(buildEncryptedSession('vk', { encryptedSeedKey: encSeed }));
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        });
-        await expect(material.walletAndMidnightProvider.submitTx({}))
-            .rejects.toThrow(/no WalletFacade configured/);
-    });
-
-    test('invalid encryptedSeedKey ciphertext is mapped to SessionNotFoundError', async () => {
-        // Encrypted with a different key.
+    test('treats a seed sealed under another key as SessionNotFoundError', async () => {
         const otherKey = crypto.createHash('sha256').update('other').digest();
         const db = makeDbWithSession(buildEncryptedSession('vk', {
             encryptedSeedKey: encrypt(VALID_SEED, otherKey, walletSessionSeedBinding('sess-1'))
         }));
-        await expect(buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        })).rejects.toBeInstanceOf(SessionNotFoundError);
-    });
-
-    test('exposes _internal handles for a facade-backed adapter to reuse', async () => {
-        const encSeed = encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1'));
-        const db = makeDbWithSession(buildEncryptedSession('vk', { encryptedSeedKey: encSeed }));
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY
-        });
-        const internal = material.walletAndMidnightProvider._internal;
-        expect(internal).toBeDefined();
-        expect(internal?.zswapKeys).toBeDefined();
-        expect(internal?.dustKey).toBeDefined();
+        await expect(buildWalletMaterialForSession(optsFor(db))).rejects.toBeInstanceOf(SessionNotFoundError);
     });
 });
 
-// ---- accountIndex threading (session row → HD derivation → facade) --------
+// ---- Values derived from the seed -----------------------------------------
 
-describe('accountIndex threading', () => {
-    const VALID_SEED = 'a'.repeat(128);
-    const FACADE_CONFIG = {
-        networkId: 'preview' as const,
-        indexerHttpUrl: 'http://i', indexerWsUrl: 'ws://i',
-        proofServerUrl: 'http://p', relayUrl: 'ws://r'
-    };
+describe('derivedForSession', () => {
+    beforeEach(() => { __resetSessionDerivationsForTests(); });
 
-    test('session accountIndex reaches deriveRoleSeeds (signing-capable adapter)', async () => {
-        const { deriveRoleSeeds } = await import('../../srv/utils/wallet-hd.js');
-        vi.mocked(deriveRoleSeeds).mockClear();
-        const db = makeDbWithSession(buildEncryptedSession('vk-acct1', {
-            encryptedSeedKey: encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1')),
-            accountIndex: 1
-        }));
-        await buildWalletMaterialForSession({ sessionId: 'sess-1', db, encryptionKey: TEST_KEY });
-        expect(vi.mocked(deriveRoleSeeds)).toHaveBeenCalledWith(expect.any(Uint8Array), 1);
+    /** A session of 'owner-1' that holds VALID_SEED, and a derive that counts its runs. */
+    function setup() {
+        const row = { ...buildEncryptedSession('vk-derive'), userId: 'owner-1' };
+        const db = makeDbWithSession(row);
+        const derive = vi.fn(async (roleSeeds: { zswap: Uint8Array }) => Buffer.from(roleSeeds.zswap).toString('hex'));
+        const opts = { sessionId: 'sess-1', db, encryptionKey: TEST_KEY, expectedUserId: 'owner-1' };
+        return { row, derive, opts };
+    }
+
+    test('derives once per session and name, from the role seeds of the stored seed', async () => {
+        const { derive, opts } = setup();
+        const value = await derivedForSession(opts, 'a', derive);
+        const roleSeeds = await deriveRoleSeeds(Buffer.from(VALID_SEED, 'hex'), 0);
+        expect(value).toBe(Buffer.from(roleSeeds.zswap).toString('hex'));
+        expect(await derivedForSession(opts, 'a', derive)).toBe(value);
+        expect(derive).toHaveBeenCalledTimes(1);
+        await derivedForSession(opts, 'b', derive);
+        expect(derive).toHaveBeenCalledTimes(2);
     });
 
-    test('missing accountIndex column (pre-upgrade row) falls back to account 0', async () => {
-        const { deriveRoleSeeds } = await import('../../srv/utils/wallet-hd.js');
-        vi.mocked(deriveRoleSeeds).mockClear();
-        const db = makeDbWithSession(buildEncryptedSession('vk-legacy', {
-            encryptedSeedKey: encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1'))
-        }));
-        await buildWalletMaterialForSession({ sessionId: 'sess-1', db, encryptionKey: TEST_KEY });
-        expect(vi.mocked(deriveRoleSeeds)).toHaveBeenCalledWith(expect.any(Uint8Array), 0);
+    test('a kept value is never handed to another user, nor after the session expired or closed', async () => {
+        const { row, derive, opts } = setup();
+        await derivedForSession(opts, 'a', derive);
+        await expect(derivedForSession({ ...opts, expectedUserId: 'intruder' }, 'a', derive)).rejects.toBeInstanceOf(SessionNotFoundError);
+        row.expiresAt = new Date(Date.now() - 1000).toISOString();
+        await expect(derivedForSession(opts, 'a', derive)).rejects.toBeInstanceOf(SessionNotFoundError);
+        Object.assign(row, { expiresAt: new Date(Date.now() + 60_000).toISOString(), isActive: false });
+        await expect(derivedForSession(opts, 'a', derive)).rejects.toBeInstanceOf(SessionNotFoundError);
+        expect(derive).toHaveBeenCalledTimes(1);
     });
 
-    test('facade-backed adapter derives with the session accountIndex and forwards it to the worker init', async () => {
-        const { deriveRoleSeeds } = await import('../../srv/utils/wallet-hd.js');
-        vi.mocked(deriveRoleSeeds).mockClear();
-        getOrBuildWalletFacadeMock.mockClear();
-        const db = makeDbWithSession(buildEncryptedSession('vk-facade-acct2', {
-            encryptedSeedKey: encrypt(VALID_SEED, TEST_KEY, walletSessionSeedBinding('sess-1')),
-            accountIndex: 2
-        }));
-        const material = await buildWalletMaterialForSession({
-            sessionId: 'sess-1', db, encryptionKey: TEST_KEY, facadeConfig: FACADE_CONFIG
-        });
-        expect(vi.mocked(deriveRoleSeeds)).toHaveBeenCalledWith(expect.any(Uint8Array), 2);
-        await material.ensureFacade!();
-        expect(getOrBuildWalletFacadeMock).toHaveBeenCalledWith(
-            expect.any(String),
-            expect.objectContaining({ accountIndex: 2 })
-        );
+    test('a forgotten session derives again', async () => {
+        const { derive, opts } = setup();
+        await derivedForSession(opts, 'a', derive);
+        forgetSessionDerivations(['sess-1']);
+        await derivedForSession(opts, 'a', derive);
+        expect(derive).toHaveBeenCalledTimes(2);
     });
-});
 
-// ---- Classifier integration -----------------------------------------------
-
-describe('classifySubmissionError recognizes WalletSigningNotAvailable', () => {
-    test('maps WalletSigningNotAvailable to stable code, non-retryable, with seed hint', async () => {
-        const { classifySubmissionError } = await import('../../srv/submission/TransactionSubmitter.js');
-        const err = new WalletSigningNotAvailable('balanceTx()');
-        const c = classifySubmissionError(err, 'preprod');
-        expect(c.code).toBe('WALLET_SIGNING_NOT_AVAILABLE');
-        expect(c.retryable).toBe(false);
-        expect(c.message).toMatch(/encryptedSeedKey/);
+    test('attesterIdForSession is the attester id of the zswap role seed', async () => {
+        const { opts } = setup();
+        const roleSeeds = await deriveRoleSeeds(Buffer.from(VALID_SEED, 'hex'), 0);
+        expect(await attesterIdForSession(opts)).toBe(await deriveAttesterId(roleSeeds.zswap));
     });
 });

@@ -8,13 +8,14 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { threadId, workerData } from 'node:worker_threads';
 import { computeArtifactGenerationDigest, effectiveModuleFormat, runtimeNodeModulesDir, proverKeyManifestProblems } from '../../submission/artifact-digest';
 import { BoundedCache } from './bounded-cache';
 import { importArtifactGeneration } from '../../submission/artifact-import';
 import { log } from './context';
 import { zkProviderBundles } from './contracts';
 import { noteGenerationImported } from './rotation';
-import { errorMessage } from '../../utils/errors';
+import { errorMessage, NightgateError } from '../../utils/errors';
 import type { Contract } from '@midnightntwrk/compact-js';
 import type { Types } from 'effect';
 import { ZK_ARTIFACT_MANIFEST_DIR, ZK_ARTIFACT_MANIFEST_FILE, hasZkArtifactManifest, zkArtifactManifestPath } from '../../submission/zk-artifact-manifest';
@@ -33,10 +34,10 @@ export interface ContractRegistration {
 
 /** A contract compiled from Compact. The artifact is imported at run time, so its private state and witnesses are not typed. */
 export type ArtifactContract = Contract<unknown>;
-export type ArtifactContractClass = Types.Ctor<ArtifactContract>;
+type ArtifactContractClass = Types.Ctor<ArtifactContract>;
 
 // Only the class is cached. Witnesses differ per session, so the contract object is built per call.
-export interface ContractScaffold {
+interface ContractScaffold {
     contractClass: ArtifactContractClass;
 }
 
@@ -56,7 +57,7 @@ function exportedContractClass(mod: unknown): unknown {
 export function generationCacheSize(): number {
     return configNumber('NIGHTGATE_WORKER_GENERATION_CACHE');
 }
-export const contractScaffolds = new BoundedCache<string, ContractScaffold>(generationCacheSize(), (key) => onGenerationEvicted(key.split('\0')[2] ?? ''));
+const contractScaffolds = new BoundedCache<string, ContractScaffold>(generationCacheSize(), (key) => onGenerationEvicted(key.split('\0')[2] ?? ''));
 
 /** Test only. Node keeps the imported modules anyway. */
 export function __resetScaffoldCacheForTests(): void {
@@ -79,61 +80,75 @@ export async function getContractScaffold(name: string, registration: ContractRe
     return scaffold;
 }
 
-/** Keys are read at proving time, so never from the registered folder. A snapshot is built, checked against the digest, renamed and never written again. */
-export interface ArtifactSnapshot {
+/** Keys are read at proving time, so never from the registered folder. A snapshot is built, checked against the digest and renamed. The files the digest covers are never written again. */
+interface ArtifactSnapshot {
     digest: string;
     zkConfigPath: string;
     modulePath: string;
 }
-export const verifiedSnapshots = new Set<string>();
-export let snapshotRootPrepared: string | null = null;
-export const SNAPSHOT_ROOT_MARKER = '.nightgate-snapshot-root';
+const verifiedSnapshots = new Set<string>();
+let snapshotRootPrepared: string | null = null;
+const SNAPSHOT_ROOT_MARKER = '.nightgate-snapshot-root';
 
-export function artifactSnapshotBase(): string {
+function artifactSnapshotBase(): string {
     return configString('NIGHTGATE_ARTIFACT_SNAPSHOT_DIR') || path.join(os.tmpdir(), 'nightgate-artifact-snapshots');
 }
 
 /** One folder per installation, because each links its own node_modules. */
-export function installKey(): string {
+function installKey(): string {
     return crypto.createHash('sha256').update(runtimeNodeModulesDir()).digest('hex').slice(0, 16);
 }
 
-/** Shared by all processes of this installation. A process using a snapshot leaves a file under `.holders/`, so no other process deletes it. */
+/** Shared by all processes of this installation. A thread using a snapshot leaves a file under `.holders/`, so no other thread or process deletes it. */
 export function artifactSnapshotRoot(): string {
     return path.join(artifactSnapshotBase(), installKey());
 }
 
-export const SNAPSHOT_HOLDERS_DIR = '.holders';
+const SNAPSHOT_HOLDERS_DIR = '.holders';
+/** The same in every worker of one server process and new with its next start. A container gives a restarted server the same pid. */
+const PROCESS_TAG: string = workerData?.processTag ?? crypto.randomBytes(8).toString('hex');
+/** One holder file per thread, because several worker threads of one process share the folder. */
+const HOLDER_NAME = `${process.pid}-${PROCESS_TAG}-${threadId}`;
+const heldSnapshots = new Set<string>();
 
-/** Records this process as a user of the snapshot. */
+/** Records this thread as a user of the snapshot. */
 export function holdSnapshot(dir: string): void {
     try {
         const holders = path.join(dir, SNAPSHOT_HOLDERS_DIR);
         fs.mkdirSync(holders, { recursive: true });
-        fs.writeFileSync(path.join(holders, String(process.pid)), new Date().toISOString());
+        fs.writeFileSync(path.join(holders, HOLDER_NAME), new Date().toISOString());
+        heldSnapshots.add(dir);
     } catch { /* best effort: a snapshot without a holder file is swept by the TTL only */ }
 }
 
-export function releaseSnapshotHold(dir: string): void {
-    try { fs.rmSync(path.join(dir, SNAPSHOT_HOLDERS_DIR, String(process.pid)), { force: true }); } catch { /* best effort */ }
+function releaseSnapshotHold(dir: string): void {
+    heldSnapshots.delete(dir);
+    try { fs.rmSync(path.join(dir, SNAPSHOT_HOLDERS_DIR, HOLDER_NAME), { force: true }); } catch { /* best effort */ }
 }
 
-/** Other running processes that use the snapshot. Files of dead processes are removed. */
-export function otherLiveHolders(dir: string): number[] {
+/** For a thread that ends. Its holder files would otherwise keep the snapshots as long as the process runs. */
+export function releaseAllSnapshotHolds(): void {
+    for (const dir of [...heldSnapshots]) releaseSnapshotHold(dir);
+}
+
+/** Other threads and processes that use the snapshot. Files of dead processes are removed. */
+function otherLiveHolders(dir: string): string[] {
     const holders = path.join(dir, SNAPSHOT_HOLDERS_DIR);
     let entries: string[];
     try { entries = fs.readdirSync(holders); } catch { return []; }
-    const live: number[] = [];
+    const live: string[] = [];
     for (const entry of entries) {
-        const pid = Number(entry);
-        if (!Number.isInteger(pid) || pid === process.pid) continue;
-        if (processAlive(pid)) live.push(pid);
+        const name = /^(\d+)-([0-9a-f]+)-\d+$/.exec(entry);
+        if (!name || entry === HOLDER_NAME) continue;
+        const [, pid, tag] = name;
+        const inUse = Number(pid) === process.pid ? tag === PROCESS_TAG : processAlive(Number(pid));
+        if (inUse) live.push(entry);
         else fs.rmSync(path.join(holders, entry), { force: true });
     }
     return live;
 }
 
-export function processAlive(pid: number): boolean {
+function processAlive(pid: number): boolean {
     if (!Number.isInteger(pid) || pid <= 0) return false;
     try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException)?.code === 'EPERM'; }
 }
@@ -143,14 +158,24 @@ export function __resetArtifactSnapshotsForTests(): void {
     verifiedSnapshots.clear();
     snapshotRootPrepared = null;
     generationRefs.clear();
+    heldSnapshots.clear();
 }
 
-export function snapshotTtlMs(): number {
+function snapshotTtlMs(): number {
     return configNumber('NIGHTGATE_ARTIFACT_SNAPSHOT_TTL_DAYS') * 24 * 60 * 60 * 1000;
 }
 
-/** Runs once per process. Creates the folder, links node_modules and removes old snapshots. */
-export function prepareSnapshotRoot(): string {
+/** A build is one blocking copy, so a temp folder of this age belongs to no running build. */
+const LEFTOVER_BUILD_MS = 60 * 60 * 1000;
+
+/** The temp folder of a build that no longer runs. Another thread or process may be building right now. */
+function isLeftoverBuild(entry: string, st: fs.Stats): boolean {
+    const pid = Number(/\.tmp-(\d+)-/.exec(entry)?.[1]);
+    return !processAlive(pid) || Date.now() - st.mtimeMs > LEFTOVER_BUILD_MS;
+}
+
+/** Runs once per worker thread. Creates the folder, links node_modules and removes old snapshots. */
+function prepareSnapshotRoot(): string {
     const root = artifactSnapshotRoot();
     if (snapshotRootPrepared === root) return root;
     fs.mkdirSync(artifactSnapshotBase(), { recursive: true, mode: 0o700 });
@@ -179,7 +204,7 @@ export function prepareSnapshotRoot(): string {
     if (!linkOk) {
         fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
     }
-    // Remove leftover temp builds, and snapshots that were not used for a while and no running process holds.
+    // Remove leftover temp builds, and snapshots that were not used for a while and nobody holds.
     // The folder's modified time is updated on every use.
     const cutoff = Date.now() - snapshotTtlMs();
     for (const entry of listDir(root)) {
@@ -189,6 +214,7 @@ export function prepareSnapshotRoot(): string {
             const st = fs.lstatSync(full);
             if (!st.isDirectory()) continue;
             if (entry.includes('.tmp-')) {
+                if (!isLeftoverBuild(entry, st)) continue;
                 fs.rmSync(full, { recursive: true, force: true });
                 log('info', `artifact snapshot sweep: removed leftover build ${entry.slice(0, 24)}…`);
             } else if (st.mtimeMs < cutoff && otherLiveHolders(full).length === 0) {
@@ -205,7 +231,7 @@ function listDir(dir: string): string[] {
     try { return fs.readdirSync(dir); } catch { return []; }
 }
 
-export function copyDirFiltered(from: string, to: string, filter: (f: string) => boolean): void {
+function copyDirFiltered(from: string, to: string, filter: (f: string) => boolean): void {
     let files: string[];
     try { files = fs.readdirSync(from).filter(filter).sort(); } catch { return; }
     if (files.length === 0) return;
@@ -214,11 +240,11 @@ export function copyDirFiltered(from: string, to: string, filter: (f: string) =>
 }
 
 /** The snapshot sits outside the package that decides whether `.js` is ESM, so it gets an explicit `.mjs` or `.cjs`. */
-export function snapshotModuleName(registration: ContractRegistration): string {
+function snapshotModuleName(registration: ContractRegistration): string {
     return effectiveModuleFormat(registration.artifactPath) === 'module' ? 'artifact.mjs' : 'artifact.cjs';
 }
 
-export function snapshotRegistration(dir: string, registration: ContractRegistration) {
+function snapshotRegistration(dir: string, registration: ContractRegistration) {
     return {
         artifactPath: path.join(dir, 'module', snapshotModuleName(registration)),
         privateStateId: registration.privateStateId,
@@ -230,7 +256,7 @@ export function snapshotRegistration(dir: string, registration: ContractRegistra
 /**
  * Copies a source map and points it at the original folder, so its relative paths still work.
  */
-export function copySourceMapRebased(from: string, to: string, originalDir: string): void {
+function copySourceMapRebased(from: string, to: string, originalDir: string): void {
     try {
         const map = JSON.parse(fs.readFileSync(from, 'utf8'));
         if (map && typeof map === 'object') {
@@ -250,7 +276,7 @@ function ensureSnapshotManifest(dir: string, registration: ContractRegistration)
     fs.copyFileSync(zkArtifactManifestPath(registration.zkConfigPath), zkArtifactManifestPath(dir));
 }
 
-export function touchSnapshot(dir: string): void {
+function touchSnapshot(dir: string): void {
     try { const now = new Date(); fs.utimesSync(dir, now, now); } catch { /* best effort */ }
 }
 
@@ -288,7 +314,7 @@ export function materializeArtifactSnapshot(name: string, registration: Contract
         if (manifestProblems.length) throw new Error(`Contract '${name}': prover keys do not match keys/manifest.json, refusing to prove from them: ${manifestProblems.join('; ')}`);
         const built = computeArtifactGenerationDigest(snapshotRegistration(tmp, registration));
         if (built !== digest) {
-            throw new Error(
+            throw new NightgateError('ARTIFACT_GENERATION_MISMATCH',
                 `Contract '${name}' on disk is artifact generation ${built.slice(0, 16)}… but this job was pinned to ` +
                 `${digest.slice(0, 16)}…; the module or its zk assets changed since the job was resolved. ` +
                 `Refusing to snapshot a different generation; re-register the artifact (or re-issue the action against the current one).`);
@@ -308,7 +334,7 @@ export function materializeArtifactSnapshot(name: string, registration: Contract
     }
 }
 
-export const generationRefs = new Map<string, number>();
+const generationRefs = new Map<string, number>();
 
 /** Keeps the snapshot from being deleted while a job uses it. Call the returned function when done. */
 export function retainGeneration(digest: string | undefined): () => void {
@@ -326,7 +352,7 @@ export function retainGeneration(digest: string | undefined): () => void {
     };
 }
 
-export function generationCached(digest: string): boolean {
+function generationCached(digest: string): boolean {
     return contractScaffolds.keys().some(k => k.endsWith(`\0${digest}`)) || zkProviderBundles.keys().some(k => k.endsWith(`|${digest}`));
 }
 
@@ -335,7 +361,7 @@ export function onGenerationEvicted(digest: string): void {
     if (digest) sweepGenerationIfUnused(digest);
 }
 
-export function sweepGenerationIfUnused(digest: string): void {
+function sweepGenerationIfUnused(digest: string): void {
     if (!digest || generationRefs.has(digest) || generationCached(digest)) return;
     const dir = path.join(artifactSnapshotRoot(), digest);
     verifiedSnapshots.delete(digest);
@@ -344,7 +370,7 @@ export function sweepGenerationIfUnused(digest: string): void {
             releaseSnapshotHold(dir);
             const others = otherLiveHolders(dir);
             if (others.length > 0) {
-                log('info', `artifact snapshot ${digest.slice(0, 16)}… released here; kept for ${others.length} other live process(es)`);
+                log('info', `artifact snapshot ${digest.slice(0, 16)}… released here; kept for ${others.length} other live holder(s)`);
                 return;
             }
             fs.rmSync(dir, { recursive: true, force: true });

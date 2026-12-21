@@ -1,13 +1,12 @@
 // Derives a wallet's viewing key, addresses and attester id from a mnemonic or seed, without a session.
 // The derivation must match signing. The seed is never logged or returned, and secrets are wiped after use.
 import { computeAttesterId } from '@odatano/contract-kit';
-import { mnemonicToBip39SeedHex, deriveRoleSeeds, type RoleSeeds } from './wallet-hd';
+import { mnemonicToBip39SeedHex, deriveRoleSeeds, wipeRoleSeeds, type RoleSeeds } from './wallet-hd';
 import { deriveAttestationSecret } from '../submission/contract-witnesses';
-import { loadLedger } from '../midnight/sdk-loader';
+import { loadAddressFormat, loadLedger, loadUnshieldedWalletSdk } from '../midnight/sdk-loader';
+import { shieldedIdentity } from '../../src/shared/shielded-address.mjs';
 import { assertSeedHex } from './hex-patterns';
 import type { NightgateNetwork } from './nightgate-config';
-import type * as AddressFormat from '@midnightntwrk/wallet-sdk-address-format';
-import type * as UnshieldedWallet from '@midnightntwrk/wallet-sdk-unshielded-wallet';
 
 export interface WalletInfo {
     viewingKey: string;      // shielded encryption public key, 64 hex chars, the input of connectWallet
@@ -25,19 +24,6 @@ export interface DeriveWalletInfoOptions {
     accountIndex?: number;   // default 0
     network: NightgateNetwork; // the network the addresses are encoded for
 }
-
-let cachedAddressFormat: typeof AddressFormat | undefined;
-async function loadAddressFormat(): Promise<typeof AddressFormat> {
-    if (!cachedAddressFormat) cachedAddressFormat = await import('@midnightntwrk/wallet-sdk-address-format');
-    return cachedAddressFormat;
-}
-
-let cachedUnshielded: typeof UnshieldedWallet | undefined;
-async function loadUnshielded(): Promise<typeof UnshieldedWallet> {
-    if (!cachedUnshielded) cachedUnshielded = await import('@midnightntwrk/wallet-sdk-unshielded-wallet');
-    return cachedUnshielded;
-}
-
 
 /** The wallet's attester id. It is the same value the vault contract computes with `caller_id()`. */
 export async function deriveAttesterId(zswapSeed: Uint8Array): Promise<string> {
@@ -65,11 +51,7 @@ export async function deriveViewingKeyForAccount(bip39SeedHex: string, accountIn
         }
     } finally {
         bip39Seed.fill(0);
-        if (roleSeeds) {
-            roleSeeds.zswap.fill(0);
-            roleSeeds.dust.fill(0);
-            roleSeeds.night.fill(0);
-        }
+        wipeRoleSeeds(roleSeeds);
     }
 }
 
@@ -99,21 +81,9 @@ export async function deriveWalletInfo(opts: DeriveWalletInfoOptions): Promise<W
         roleSeeds = await deriveRoleSeeds(bip39Seed, accountIndex);
         const ledger = await loadLedger();
         const af = await loadAddressFormat();
-        const unshielded = await loadUnshielded();
+        const unshielded = await loadUnshieldedWalletSdk();
 
-        const zswapKeys = ledger.ZswapSecretKeys.fromSeed(roleSeeds.zswap);
-        let viewingKey: string;
-        let shieldedAddress: string;
-        try {
-            viewingKey = zswapKeys.encryptionPublicKey;
-            const addr = new af.ShieldedAddress(
-                af.ShieldedCoinPublicKey.fromHexString(zswapKeys.coinPublicKey),
-                af.ShieldedEncryptionPublicKey.fromHexString(viewingKey)
-            );
-            shieldedAddress = af.MidnightBech32m.encode(opts.network, addr).toString();
-        } finally {
-            zswapKeys.clear?.();
-        }
+        const shielded = await shieldedIdentity(roleSeeds.zswap, opts.network);
 
         const keystore = unshielded.createKeystore({ kind: 'schnorr', secret: roleSeeds.night }, opts.network);
         const nightAddress: string = unshielded.PublicKey.fromKeyStore(keystore).address;
@@ -130,13 +100,9 @@ export async function deriveWalletInfo(opts: DeriveWalletInfoOptions): Promise<W
         // The same on every network, and known before the wallet's first transaction.
         const attesterId = await deriveAttesterId(roleSeeds.zswap);
 
-        return { viewingKey, shieldedAddress, nightAddress, dustAddress, attesterId, accountIndex, network: opts.network };
+        return { viewingKey: shielded.encryptionPublicKey, shieldedAddress: shielded.address, nightAddress, dustAddress, attesterId, accountIndex, network: opts.network };
     } finally {
         bip39Seed.fill(0);
-        if (roleSeeds) {
-            roleSeeds.zswap.fill(0);
-            roleSeeds.dust.fill(0);
-            roleSeeds.night.fill(0);
-        }
+        wipeRoleSeeds(roleSeeds);
     }
 }

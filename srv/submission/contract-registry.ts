@@ -1,5 +1,5 @@
 // In-memory map from a contract name to its compiled module, `privateStateId` and `zkConfigPath`.
-// Filled from `cds.requires.nightgate.contracts`. A generation digest identifies the exact build behind a name: module, keys and settings.
+// Filled from `cds.requires.nightgate.contracts` and from the runtime registrations. A generation digest identifies the exact build behind a name: module, keys and settings.
 
 import type { NightgateConfig } from '../utils/nightgate-config';
 import cds from '@sap/cds';
@@ -13,12 +13,11 @@ import { runtimeVersionProblem } from '../utils/runtime-version';
 import { ensureProverKeys, missingProverKeys, ZK_ASSET_URL_ENV } from './prover-keys';
 import { zkArtifactManifestProblem } from './zk-artifact-manifest';
 import { configMs } from '../utils/config';
-import { artifactImportSpec, importArtifactGeneration } from './artifact-import';
+import { importArtifactGeneration } from './artifact-import';
 import type { Contract } from '@midnightntwrk/compact-js';
 import type { Types } from 'effect';
-
-export { artifactImportSpec, importArtifactGeneration };
 import { NightgateError, errorMessage } from '../utils/errors';
+import type { WorkerContractRegistration } from '../midnight/wallet-worker-client';
 
 function resolveContractPath(p: string, baseDir: string): string {
     return path.isAbsolute(p) ? p : path.join(baseDir, p);
@@ -69,7 +68,7 @@ export interface ResolvedContract {
 }
 
 /** What the worker gets of a resolved contract. */
-export function workerRegistration(resolved: ResolvedContract) {
+export function workerRegistration(resolved: ResolvedContract): WorkerContractRegistration {
     return {
         artifactPath: resolved.artifactPath, artifactDigest: resolved.artifactDigest, privateStateId: resolved.privateStateId, zkConfigPath: resolved.zkConfigPath,
         ...(resolved.slotWidth !== undefined ? { slotWidth: resolved.slotWidth } : {}),
@@ -100,7 +99,7 @@ export function getArtifactGenerationDigest(name: string): string {
     if (cached) return cached;
     const reg = registry.get(name);
     if (!reg) throw new ContractNotRegisteredError(name, listRegisteredContracts());
-    const digest = computeGenerationDigest(reg);
+    const digest = computeArtifactGenerationDigest(reg);
     generationDigests.set(name, digest);
     return digest;
 }
@@ -145,25 +144,21 @@ export function getCurrentArtifactDigest(name: string): string {
     const fresh = cached && Date.now() - cached.computedAt < CURRENT_DIGEST_MAX_AGE_MS;
     if (cached && fresh && cached.fingerprint === fingerprint) return cached.digest;
 
-    const digest = computeGenerationDigest(reg);
+    const digest = computeArtifactGenerationDigest(reg);
     currentDigestCache.set(name, { fingerprint, digest, computedAt: Date.now() });
     return digest;
-}
-
-function computeGenerationDigest(reg: ContractRegistration): string {
-    return computeArtifactGenerationDigest(reg);
 }
 
 /** Throws unless a stored job or result was created for the build the name points to today. */
 export function assertArtifactGeneration(name: string, recorded: string | undefined, what: string): void {
     const current = getArtifactGenerationDigest(name);
     if (!recorded) {
-        throw new Error(
-            `${what} carries no artifact-generation digest (created by an older release). ` +
+        throw new NightgateError('ARTIFACT_GENERATION_MISMATCH',
+            `${what} carries no artifact-generation digest. ` +
             `Refusing to run it against whatever '${name}' resolves to today; re-issue the action.`);
     }
     if (recorded !== current) {
-        throw new Error(
+        throw new NightgateError('ARTIFACT_GENERATION_MISMATCH',
             `${what} was created against artifact generation ${recorded.slice(0, 16)}… but '${name}' now ` +
             `resolves to ${current.slice(0, 16)}…. Refusing to execute against a different generation; ` +
             `re-register the original artifact under this name (or a versioned alias) to proceed.`);
@@ -268,7 +263,11 @@ export function loadRegistryFromConfig(config?: NightgateConfig, baseDir = proce
                 continue;
             }
         } else {
-            if (!r?.artifactPath || !r?.privateStateId || !r?.zkConfigPath) continue;
+            if (!r?.artifactPath || !r?.privateStateId || !r?.zkConfigPath) {
+                const missing = (['artifactPath', 'privateStateId', 'zkConfigPath'] as const).filter(key => !r?.[key]);
+                cds.log('nightgate').error(`contract '${name}' not registered: the entry names no package and lacks ${missing.join(', ')}`);
+                continue;
+            }
             resolved = {
                 artifactPath: resolveContractPath(r.artifactPath, baseDir),
                 privateStateId: r.privateStateId,
@@ -297,10 +296,9 @@ function warnOnMissingProverKeys(name: string, zkConfigPath: string): void {
         `puts them under ${path.join(zkConfigPath, 'keys')}; no restart needed, the digest does not change.`);
 }
 
-/**
- * Resolves a contract, optionally only if it matches `expectedDigest`. The registration is read once and checked before any import, so a parallel re-registration cannot swap it.
- */
-export async function resolveContract(name: string, expectedDigest?: string, opts: { compile?: boolean } = {}): Promise<ResolvedContract> {
+/** Resolves a contract, optionally only if it matches `expectedDigest`. The registration is read once and checked before any import,
+ *  so a parallel re-registration cannot swap it. With `stateRead` no prover key is fetched. */
+export async function resolveContract(name: string, expectedDigest?: string, opts: { compile?: boolean; stateRead?: boolean } = {}): Promise<ResolvedContract> {
     const reg = registry.get(name);
     if (!reg) {
         const available = listRegisteredContracts();
@@ -310,17 +308,17 @@ export async function resolveContract(name: string, expectedDigest?: string, opt
     if (expectedDigest !== undefined) {
         // For a job nothing is imported here and the worker hashes its own copy, so the cheap
         // cached digest is enough. A main-thread import hashes the files fresh.
-        const current = opts.compile ? computeGenerationDigest(reg) : getCurrentArtifactDigest(name);
+        const current = opts.compile ? computeArtifactGenerationDigest(reg) : getCurrentArtifactDigest(name);
         digest = current;
         if (current !== expectedDigest) {
-            throw new Error(
+            throw new NightgateError('ARTIFACT_GENERATION_MISMATCH',
                 `Contract '${name}' currently resolves to artifact generation ${current.slice(0, 16)}… but ` +
                 `${expectedDigest.slice(0, 16)}… was recorded. Refusing to load a different generation; ` +
                 `re-register the original artifact under this name (or a versioned alias) to proceed.`);
         }
     }
     digest ??= getArtifactGenerationDigest(name);
-    if (expectedDigest !== undefined && !opts.compile) {
+    if (expectedDigest !== undefined && !opts.compile && !opts.stateRead) {
         // The worker copies these files, so prover keys must be on disk first.
         // This runs after the digest check, so an outdated job never starts a download.
         const { fetched } = await ensureProverKeys(name, reg, { log: (m) => cds.log('nightgate').info(m) });

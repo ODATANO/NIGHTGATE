@@ -8,12 +8,12 @@ import { readCapBinary, capBinaryInput } from './cap-binary';
 import { Blocks, ContractActions, ContractStates, SyncState, type Block, type ContractAction, type ContractState } from '#cds-models/midnight';
 import type { DbRunner, DbService, Row } from '../utils/db-types';
 import { bareHex } from '../utils/hex-patterns';
-import { errorMessage } from '../utils/errors';
+import { errorMessage, messageWithoutUrls, NightgateError } from '../utils/errors';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
 const log = cds.log('nightgate:crawler');
 
-export const CONTRACT_STATE_HISTORY_MODES = ['none', 'watched', 'all'] as const;
+const CONTRACT_STATE_HISTORY_MODES = ['none', 'watched', 'all'] as const;
 export type ContractStateHistory = typeof CONTRACT_STATE_HISTORY_MODES[number];
 
 export interface ContractStatePolicy {
@@ -24,7 +24,7 @@ export interface ContractStatePolicy {
 
 export const DEFAULT_CONTRACT_STATE_POLICY: ContractStatePolicy = { history: 'none', watched: new Set() };
 
-export function normalizeContractAddress(address: string): string {
+function normalizeContractAddress(address: string): string {
     return bareHex(address);
 }
 
@@ -47,7 +47,7 @@ export interface StateDigest {
     size: number | null;
 }
 
-export function digestOf(bytes: Buffer | null): StateDigest {
+function digestOf(bytes: Buffer | null): StateDigest {
     if (!bytes) return { hash: null, size: null };
     return { hash: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
 }
@@ -67,7 +67,8 @@ export interface CurrentStateInput {
 }
 
 // Stores `row` as the contract's current state, unless a state from a later block is already stored.
-// A state from the same block is replaced, so the last action of a block wins. Running it twice changes nothing.
+// A state from the same block is replaced, so the caller writes a block's states in the order of its actions.
+// Running it twice changes nothing.
 export async function upsertCurrentState(tx: DbRunner, row: CurrentStateInput): Promise<boolean> {
     const address = normalizeContractAddress(row.contractAddress);
     const existing: Pick<ContractState, 'height'> | null | undefined = await tx.run(
@@ -108,7 +109,7 @@ export interface ContractStateSnapshot {
     ledgerParameters: string | null;
     /** The database holds every contract state up to this block. Null while the supplement never ran. */
     coveredHeight: number | null;
-    /** The chain tip the crawler last saw. */
+    /** The finalized head the crawler last saw. */
     chainHeight: number | null;
 }
 
@@ -134,18 +135,22 @@ function base64Of(bytes: Buffer | null): string | null {
 }
 
 /** Thrown by a fetcher whose indexer read budget is used up. The caller answers 429 with this wait. */
-export class IndexerBudgetExhausted extends Error {
-    constructor(readonly retryAfterMs: number) { super('indexer request budget exhausted'); }
+export class IndexerBudgetExhausted extends NightgateError {
+    constructor(readonly retryAfterMs: number) { super('RATE_LIMITED', 'indexer request budget exhausted'); }
 }
 
 /** The indexer has not reached the newest action the crawler stored. A build on its answer would fail on chain. */
-export class IndexerBehind extends Error {
-    constructor(readonly address: string, readonly height: number) { super(`the indexer has not reached the contract's action at block ${height} yet; retry in a few seconds`); }
+export class IndexerBehind extends NightgateError {
+    constructor(readonly address: string, readonly height: number) {
+        super('UNAVAILABLE', `the indexer has not reached the contract's action at block ${height} yet; retry in a few seconds`, { exposeMessage: true });
+    }
 }
 
-/** No indexer answered the state read. The message names the indexer's error and is safe to show the caller. */
-export class IndexerUnavailable extends Error {
-    constructor(cause: unknown) { super(errorMessage(cause), { cause }); }
+/** No indexer answered a read of `what`. The message names the indexer's error without URLs, which can carry keys. */
+export class IndexerUnavailable extends NightgateError {
+    constructor(what: string, cause: unknown) {
+        super('BAD_GATEWAY', `indexer could not serve ${what}: ${messageWithoutUrls(cause, '<indexer>')}`, { cause, exposeMessage: true });
+    }
 }
 
 type LocatedSnapshot =Omit<ContractStateSnapshot, 'blockHash' | 'ledgerParameters' | 'coveredHeight' | 'chainHeight'>;
@@ -258,7 +263,7 @@ export async function contractStateAt(
                 .where({ contractAddress: address })
                 .orderBy('blockHeight desc', 'indexInBlock desc', 'actionIndex desc')
         );
-        if (!newest || newest.ID === current.contractAction_ID || Number(newest.height) <= Number(current.height)) return fromCurrent(current);
+        if (!newest || newest.ID === current.contractAction_ID || Number(newest.height) < Number(current.height)) return fromCurrent(current);
         staleHeight = Number(newest.height);
     }
 
@@ -411,7 +416,7 @@ export async function compactStoredContractState(
         if (rows.length === 0) break;
         last = String(rows[rows.length - 1].ID);
 
-        const updates: Array<{ id: string; values: Record<string, unknown> }> = [];
+        const updates: Array<{ id: string; values: Partial<ContractAction> }> = [];
         for (const row of rows) {
             if (opts.dryRun) {
                 report.actionsHashed++;

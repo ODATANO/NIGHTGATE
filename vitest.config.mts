@@ -31,19 +31,13 @@ export default defineConfig({
         hookTimeout: 60000,
         // At most 6 forks, fewer on small machines. More forks land on slow cores and starve the timing tests.
         maxWorkers: Math.min(6, Math.max(os.availableParallelism() - 1, 1)),
-        // Test files run in parallel fork processes (vitest default): each fork
-        // gets its own env, in-memory DB and random ports, so the cds.test()
-        // suites don't collide. Forks are killed after the run, which also ends
-        // the @midnight-ntwrk ledger WASM threads.
+        // Test files run in parallel fork processes, each with its own env, database and ports.
+        // The forks are killed after the run, which also ends the ledger WASM threads.
         coverage: {
             provider: 'v8',
             reportsDirectory: 'coverage',
-            // BOTH the .ts sources (vitest-graph imports) AND the in-place
-            // compiled .js twins: cds.test() boots the services through Node's
-            // native require, so their execution is only visible on the .js;
-            // the v8 provider remaps it onto the .ts via the build sourcemaps.
-            // Without the .js entries every handler exercised through the
-            // booted server counts as uncovered.
+            // The sources and their compiled .js twins: cds.test() boots the services through Node's require,
+            // so that execution shows only on the .js. The v8 provider maps it back through the sourcemaps.
             include: ['srv/**/*.ts', 'srv/**/*.js'],
             exclude: ['srv/**/*.d.ts', 'srv/**/index.{ts,js}', 'srv/types/**', 'srv/**/*.js.map']
         }

@@ -22,6 +22,7 @@ import { hasAllProverKeys } from './prover-keys';
 import { zkArtifactManifestProblem } from './zk-artifact-manifest';
 import { configString } from '../utils/config';
 import type { DbRunner } from '../utils/db-types';
+import type { NightgateNetwork } from '../utils/nightgate-config';
 import { NightgateError, errorMessage } from '../utils/errors';
 import { ContractRegistrations, type ContractRegistration as ContractRegistrationRow } from '#cds-models/midnight';
 
@@ -198,7 +199,7 @@ export async function validateRuntimeRegistration(input: RuntimeRegistrationInpu
 export async function registerContractAtRuntime(
     db: DbRunner,
     input: RuntimeRegistrationInput,
-    ctx: { registeredBy?: string; network?: string } = {}
+    ctx: { registeredBy?: string; network?: NightgateNetwork } = {}
 ): Promise<ContractListing> {
     const name = String(input.name ?? '').trim();
     // Lock per name, so the registry entry, its digest and the saved row always match.
@@ -211,7 +212,7 @@ async function registerContractAtRuntimeLocked(
     db: DbRunner,
     name: string,
     input: RuntimeRegistrationInput,
-    ctx: { registeredBy?: string; network?: string }
+    ctx: { registeredBy?: string; network?: NightgateNetwork }
 ): Promise<ContractListing> {
     if (isConfigRegisteredContract(name)) {
         throw new ContractRegistrationError(409,
@@ -245,7 +246,7 @@ async function registerContractAtRuntimeLocked(
         throw e;
     }
     if (!hasProverKeys) {
-        log.warn(`contract '${name}': no prover keys under ${registration.zkConfigPath}/keys; it deploys and verifies, but nothing can prove its circuits here`);
+        log.warn(`contract '${name}': no prover keys under ${registration.zkConfigPath}/keys; its state can be read, and a deploy or call fetches the keys on first need or fails with PROVER_KEYS_UNAVAILABLE`);
     }
     log.info(`contract '${name}' registered at runtime by ${ctx.registeredBy ?? 'admin'}: ${registration.artifactPath} (digest ${artifactDigest.slice(0, 16)}…${previous ? ', replaced a previous runtime registration' : ''})`);
     return describeContract(name, 'runtime')!;

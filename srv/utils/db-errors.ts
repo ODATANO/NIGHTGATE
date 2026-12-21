@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 import { errorMessage } from './errors';
 
 /** A row with this key exists already. A repeated write that already succeeded is not a real failure. */

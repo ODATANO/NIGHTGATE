@@ -1,5 +1,4 @@
 // Token-factory mint and burn, and token-type derivation.
-// SPDX-License-Identifier: Apache-2.0
 import crypto from 'node:crypto';
 import { deriveRawTokenType, TokenTypeError } from '../token-type';
 import { TOKEN_FACTORY_REF, TOKEN_FACTORY_MINT_CIRCUIT, TOKEN_FACTORY_BURN_CIRCUIT, parseFactoryTokenName, parseFactoryMintAmount } from '../token-factory';
@@ -9,7 +8,7 @@ import { bareHex } from '../../utils/hex-patterns';
 import { configString } from '../../utils/config';
 import { PLATFORM_POOL_SENTINEL } from '../sponsor-pool';
 
-import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, takeValueBudget } from './common';
+import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, takeValueBudget, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import type { Request } from '@sap/cds';
 import { burnFactoryToken, deriveTokenType, mintFactoryToken } from '#cds-models/NightgateService';
@@ -33,7 +32,6 @@ function mintSessionFor(req: Request, raw: unknown): string | undefined {
     if (!raw) { req.reject(400, 'sessionId is required'); return undefined; }
     return String(raw);
 }
-
 
 export function registerTokenActions(ctx: Pick<SubmissionContext, 'srv' | 'db' | 'walletFactory' | 'contractResolver' | 'resolveSponsorForRequest' | 'tokenFactory'>): void {
     const { srv, db, walletFactory, contractResolver, resolveSponsorForRequest, tokenFactory } = ctx;
@@ -81,7 +79,7 @@ export function registerTokenActions(ctx: Pick<SubmissionContext, 'srv' | 'db' |
                     // Tagged values work without the contract's type info. The untagged struct needs it.
                     args: [{ $bytes: parsedName.nameHex }, { $uint: amountText }, { bytes: { $bytes: recipient } }],
                     sponsorSessionId: sponsor?.sponsorSessionId, mintedTokenType: token.tokenType
-                }
+                } satisfies ContractCommandV1
             });
             return { ...job, name: parsedName.name, amount: amountText, issuerKey: token.issuerKey, domain: token.domain, tokenType: token.tokenType };
         });
@@ -129,7 +127,7 @@ export function registerTokenActions(ctx: Pick<SubmissionContext, 'srv' | 'db' |
                     op: 'call', contractAddress: address, circuit: TOKEN_FACTORY_BURN_CIRCUIT, contractName: TOKEN_FACTORY_REF,
                     args: [{ $bytes: token.domain }, { nonce: { $bytes: nonce }, color: { $bytes: token.tokenType }, value: { $uint: amountText } }],
                     sponsorSessionId: sponsor?.sponsorSessionId
-                }
+                } satisfies ContractCommandV1
             });
             return { ...job, name: parsedName.name, amount: amountText, issuerKey, domain: token.domain, tokenType: token.tokenType };
         });
@@ -139,10 +137,11 @@ export function registerTokenActions(ctx: Pick<SubmissionContext, 'srv' | 'db' |
         const { contractAddress, domainSeparator } = req.data;
         if (!contractAddress) return req.reject(400, 'contractAddress is required');
         if (!domainSeparator) return req.reject(400, 'domainSeparator is required');
+        if (!checkRateClass('read', 'read', req)) return;
         try {
             return await deriveRawTokenType(contractAddress, domainSeparator);
         } catch (e) {
-            if (e instanceof TokenTypeError) return req.reject(400, e.message);
+            if (e instanceof TokenTypeError) return req.reject(e);
             throw e;
         }
     });

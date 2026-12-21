@@ -1,5 +1,4 @@
 // Offer files hold a serialized swap transaction as bech32m text with the prefix `swapoffer`. They have no 90-character limit.
-// SPDX-License-Identifier: Apache-2.0
 import { errorMessage } from './errors';
 import { loadBech32m } from './bech32m';
 

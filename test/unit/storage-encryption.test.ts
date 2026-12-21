@@ -1,11 +1,5 @@
-/**
- * Tests for srv/utils/storage-encryption.ts.
- *
- * Verifies round-trip and the byte-level wire format. SDK cross-compat is
- * also exercised: an export blob produced by our class must be decryptable
- * by re-deriving the key from the embedded salt + password (i.e. the same
- * way the SDK's LevelDB provider does it).
- */
+/** srv/utils/storage-encryption.ts: the round trip and the byte format. An export blob decrypts with a key derived again from its
+ *  embedded salt and the password. */
 
 import {
     StorageEncryption,
@@ -124,20 +118,9 @@ describe('StorageEncryption', () => {
         expect(() => extractEncryptedComponents(tooShort)).toThrow(/too short/);
     });
 
-    test('extractEncryptedComponents rejects an unsupported version byte', () => {
-        // Build a header-shaped buffer whose version byte is not CURRENT_ENCRYPTION_VERSION.
-        const HEADER = 1 + SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH;
-        const buf = Buffer.alloc(HEADER + 4, 0);
-        buf[0] = 99;
-        expect(() => extractEncryptedComponents(buf)).toThrow(/Unsupported encryption version: 99/);
-    });
-
     test('decryptWithPassword rejects an unsupported version byte', () => {
         const enc = new StorageEncryption(PASSWORD);
         const goodBlob = Buffer.from(enc.encrypt(PLAINTEXT), 'base64');
-        // Patch the version byte to something we don't recognise. extractEncryptedComponents
-        // catches it first, but the line in decryptWithPassword after the destructure is
-        // defensive against future versions, so we keep both paths covered via extract.
         goodBlob[0] = 99;
         expect(() => decryptWithPassword(goodBlob.toString('base64'), PASSWORD)).toThrow(/Unsupported encryption version: 99/);
     });

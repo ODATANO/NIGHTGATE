@@ -1,8 +1,5 @@
-/**
- * Tests for srv/crawler/block-author.ts against three mainnet headers
- * (test/fixtures/aura-headers.json): a plain block, a block that changes the
- * authority list, and the first block signed under the new list.
- */
+/** srv/crawler/block-author.ts on three mainnet headers: a plain block, a block that changes the authority list,
+ *  and the first block signed under the new list. */
 
 import cds from '@sap/cds';
 import { TypeRegistry } from '@polkadot/types/create';

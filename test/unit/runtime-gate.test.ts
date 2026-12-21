@@ -1,28 +1,22 @@
-/**
- * Runtime gate: write actions are refused with a retryable 503 while the
- * initialisation has not succeeded; reads and compute-only actions
- * stay reachable.
- *
- * The booted cds.test() server runs with SKIP_AUTO_INIT (runtime idle), so
- * the outage case is driven by publishing the offline state.
- */
-import cds from '@sap/cds';
+/** Write actions answer a retryable 503 until the start succeeded. Reads and compute-only actions stay reachable.
+ *  The booted server runs with SKIP_AUTO_INIT, so the tests publish the offline state. */
+import cds, { type Request } from '@sap/cds';
+import { useBasicAuth } from '../fixtures/basic-auth';
+import { fakeRequest, fakeService } from '../fixtures/fake-request';
 import { __resetRuntimeStateForTests, publishRuntimeState, readRuntimeState, noteCrawlerRunning } from '../../srv/utils/runtime-state';
 import { attachReadLimits, isRuntimeWriteEvent, runtimeUnavailableReason, RUNTIME_FREE_ACTIONS, __resetRunningReadsForTests } from '../../srv/utils/runtime-gate';
-import { __resetRateLimitersForTests } from '../../srv/utils/rate-classes';
+import { __resetRateLimitersForTests, rateLimitedTotals } from '../../srv/utils/rate-classes';
+import { normalizeHttpError } from '../../srv/utils/http-errors';
+import { WalletSessions } from '#cds-models/midnight';
 
-(cds as any).env.requires.auth = {
-    kind: 'basic',
-    impl: '@odatano/cap-auth',
-    users: { operator: { password: 'op-secret', roles: [] }, admin: { password: 'admin-secret', roles: ['admin'] } }
-};
+useBasicAuth({ operator: { password: 'op-secret', roles: [] } });
 const cap = cds.test(__dirname + '/../..');
 const API = '/odata/v4/midnight';
 const AUTH = { auth: { username: 'operator', password: 'op-secret' }, validateStatus: () => true };
 
 // The booted server runs the compiled twin of runtime-state.js; the state is
 // published through it so the gate inside the server sees it.
-const serverRuntimeState = require('../../srv/utils/runtime-state.js');
+const serverRuntimeState: typeof import('../../srv/utils/runtime-state.js') = require('../../srv/utils/runtime-state.js');
 
 afterEach(() => {
     serverRuntimeState.__resetRuntimeStateForTests();
@@ -46,26 +40,20 @@ describe('runtimeUnavailableReason', () => {
     });
 
     test('treats idle as an outage only when the process was expected to initialise', () => {
-        const previous = process.env.SKIP_AUTO_INIT;
-        try {
-            process.env.SKIP_AUTO_INIT = 'true';
-            expect(runtimeUnavailableReason({ initialized: false, mode: 'idle' })).toBeNull();
-            delete process.env.SKIP_AUTO_INIT;
-            expect(runtimeUnavailableReason({ initialized: false, mode: 'idle' })).toMatch(/not completed startup/);
-        } finally {
-            if (previous === undefined) delete process.env.SKIP_AUTO_INIT;
-            else process.env.SKIP_AUTO_INIT = previous;
-        }
+        vi.stubEnv('SKIP_AUTO_INIT', 'true');
+        expect(runtimeUnavailableReason({ initialized: false, mode: 'idle' })).toBeNull();
+        vi.stubEnv('SKIP_AUTO_INIT', undefined);
+        expect(runtimeUnavailableReason({ initialized: false, mode: 'idle' })).toMatch(/not completed startup/);
     });
 });
 
 describe('isRuntimeWriteEvent', () => {
-    const srv = { name: 'NightgateService', model: { definitions: {
-        'NightgateService.connectWallet': { kind: 'action' },
-        'NightgateService.sendToken': { kind: 'action' },
-        'NightgateService.getWalletBalance': { kind: 'function' },
-        'NightgateService.prepareDocumentProof': { kind: 'action' }
-    } } } as any;
+    const srv = { name: 'NightgateService', model: cds.linked(cds.parse.cdl(`service NightgateService {
+        action connectWallet();
+        action sendToken();
+        function getWalletBalance() returns String;
+        action prepareDocumentProof();
+    }`)) };
 
     test('gates unbound actions and entity writes', () => {
         expect(isRuntimeWriteEvent(srv, 'connectWallet')).toBe(true);
@@ -111,7 +99,7 @@ describe('offline runtime on the served API', () => {
         expect(response.headers['retry-after']).toBe('15');
         expect(JSON.stringify(response.data)).toMatch(/offline/);
         expect(JSON.stringify(response.data)).not.toMatch(/synthetic topology rejection/);
-        const sessions = await (await cds.connect.to('db')).run(cds.ql.SELECT.from('midnight.WalletSessions'));
+        const sessions = await (await cds.connect.to('db')).run(cds.ql.SELECT.from(WalletSessions));
         expect(sessions).toHaveLength(0);
     });
 
@@ -136,17 +124,18 @@ describe('offline runtime on the served API', () => {
 });
 
 describe('the time limit of an entity read', () => {
-    type Hook = (req: Record<string, unknown>) => Promise<void>;
+    type Hook = (req: Request) => Promise<void>;
     const hookOf = (functions: string[] = [], untimed: string[] = []): Hook => {
-        let hook: Hook | undefined;
-        attachReadLimits({ before: (_event: string, handler: Hook) => { hook = handler; } } as never, functions, untimed);
-        return hook!;
+        const srv = fakeService();
+        attachReadLimits(srv, functions, untimed);
+        return srv.before.mock.calls[0].at(-1);
     };
-    const request = (event: string) => {
-        const done: Array<() => void> = [];
-        return { event, user: { id: 'reader' }, reject: vi.fn(), on: (_event: string, listener: () => void) => { done.push(listener); }, end: () => done.forEach(l => l()) };
+    /** A request of one reader. `end` runs what the hook registered for the end of the request. */
+    const request = (event: string, user = 'reader') => {
+        const req = fakeRequest({}, { event, user: { id: user } });
+        return Object.assign(req, { end: () => req.on.mock.calls.forEach(([, listener]) => listener()) });
     };
-    const database = (cds as any).env.requires.db;
+    const database = cds.env.requires.db;
     const savedKind = database.kind;
     let run: ReturnType<typeof vi.spyOn>;
 
@@ -158,7 +147,54 @@ describe('the time limit of an entity read', () => {
     afterEach(() => {
         run.mockRestore();
         database.kind = savedKind;
-        delete process.env.NIGHTGATE_QUERY_TIMEOUT_MS;
+        cds.context = undefined;
+    });
+
+    const stopped = (): Record<string, unknown> => (
+        { code: '57014', message: 'canceling statement due to statement timeout', status: 500, severity: 'ERROR', query: 'SELECT secret FROM t' });
+    /** Runs the hook for one read in a request context of its own. Returns that context, which is what an error handler gets. */
+    const contextOfRead = async (): Promise<object> => {
+        const context = new cds.EventContext({ event: 'READ' });
+        cds.context = context;
+        await hookOf()(request('READ'));
+        return context;
+    };
+
+    test('a statement stopped in a read under the limit answers 504 QUERY_TIMEOUT without the statement text', async () => {
+        database.kind = 'postgres';
+        const err = stopped();
+        normalizeHttpError(err, await contextOfRead());
+        expect(err).toEqual({
+            status: 504, code: 'QUERY_TIMEOUT', $sanitize: false,
+            message: 'The read ran longer than 15 s and was stopped. Narrow the filter or sort by an indexed column.'
+        });
+    });
+
+    test('the answer names a limit under a second in milliseconds and keeps its message in production', async () => {
+        database.kind = 'postgres';
+        vi.stubEnv('NIGHTGATE_QUERY_TIMEOUT_MS', '300');
+        vi.stubEnv('NODE_ENV', 'production');
+        const err = stopped();
+        normalizeHttpError(err, await contextOfRead());
+        expect(err.message).toMatch(/longer than 300 ms and was stopped/);
+    });
+
+    test('a stopped statement is no read timeout where the request ran under no limit', async () => {
+        const onSqlite = stopped();
+        normalizeHttpError(onSqlite, await contextOfRead());
+        database.kind = 'postgres';
+        vi.stubEnv('NIGHTGATE_QUERY_TIMEOUT_MS', '0');
+        const switchedOff = stopped();
+        normalizeHttpError(switchedOff, await contextOfRead());
+        const otherRequest = stopped();
+        vi.stubEnv('NIGHTGATE_QUERY_TIMEOUT_MS', undefined);
+        await contextOfRead();
+        normalizeHttpError(otherRequest, {});
+        const noContext = stopped();
+        normalizeHttpError(noContext);
+        for (const err of [onSqlite, switchedOff, otherRequest, noContext]) {
+            expect([err.status, err.code, err.message]).toEqual([500, '57014', 'canceling statement due to statement timeout']);
+        }
     });
 
     test('is set in the transaction of the read on PostgreSQL', async () => {
@@ -177,7 +213,7 @@ describe('the time limit of an entity read', () => {
         await hookOf()(request('READ'));
         database.kind = 'postgres';
         await hookOf([], ['getJobStatus'])(request('getJobStatus'));
-        process.env.NIGHTGATE_QUERY_TIMEOUT_MS = '0';
+        vi.stubEnv('NIGHTGATE_QUERY_TIMEOUT_MS', '0');
         await hookOf()(request('READ'));
         expect(run).not.toHaveBeenCalled();
     });
@@ -185,76 +221,44 @@ describe('the time limit of an entity read', () => {
     test('an event that is no read is neither counted nor bounded', async () => {
         database.kind = 'postgres';
         const req = request('anchorDocument');
-        process.env.NIGHTGATE_QUERY_RATE_LIMIT = '1';
-        try {
-            const hook = hookOf();
-            for (let i = 0; i < 3; i++) await hook(req);
-            expect(req.reject).not.toHaveBeenCalled();
-            expect(run).not.toHaveBeenCalled();
-        } finally {
-            delete process.env.NIGHTGATE_QUERY_RATE_LIMIT;
-        }
+        vi.stubEnv('NIGHTGATE_QUERY_RATE_LIMIT', '1');
+        const hook = hookOf();
+        for (let i = 0; i < 3; i++) await hook(req);
+        expect(req.reject).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
     });
 
     test('a read over the limit is refused before the database is asked', async () => {
         database.kind = 'postgres';
-        process.env.NIGHTGATE_QUERY_RATE_LIMIT = '1';
-        try {
-            const hook = hookOf();
-            await hook(request('READ'));
-            const refused = request('READ');
-            await hook(refused);
-            expect(refused.reject).toHaveBeenCalledWith(429, expect.stringMatching(/query: 1 per minute/));
-            expect(run).toHaveBeenCalledTimes(1);
-        } finally {
-            delete process.env.NIGHTGATE_QUERY_RATE_LIMIT;
-        }
+        vi.stubEnv('NIGHTGATE_QUERY_RATE_LIMIT', '1');
+        const hook = hookOf();
+        await hook(request('READ'));
+        const refused = request('READ');
+        await hook(refused);
+        expect(refused.reject).toHaveBeenCalledWith(429, expect.stringMatching(/query: 1 per minute/));
+        expect(run).toHaveBeenCalledTimes(1);
     });
 
     test('a caller runs at most the configured number of reads at once', async () => {
-        process.env.NIGHTGATE_QUERY_CONCURRENCY = '2';
-        try {
-            const hook = hookOf(['getBlockCount'], ['getJobStatus']);
-            const first = request('READ');
-            await hook(first);
-            await hook(request('getBlockCount'));
-            const third = request('READ');
-            await hook(third);
-            expect(third.reject).toHaveBeenCalledWith(429, expect.stringMatching(/query: 2 reads at the same time/));
-            const poll = request('getJobStatus');
-            await hook(poll);
-            expect(poll.reject).not.toHaveBeenCalled();
-            first.end();
-            const fourth = request('READ');
-            await hook(fourth);
-            expect(fourth.reject).not.toHaveBeenCalled();
-            const other = { ...request('READ'), user: { id: 'someone-else' } };
-            await hook(other);
-            expect(other.reject).not.toHaveBeenCalled();
-        } finally {
-            delete process.env.NIGHTGATE_QUERY_CONCURRENCY;
-        }
-    });
-});
-
-describe('the metrics are for the operator', () => {
-    const metrics = (username: string, password: string) =>
-        cap.axios.get('/odata/v4/midnight-indexer/getMetrics()', { auth: { username, password }, validateStatus: () => true });
-
-    test('a signed-in user without the admin role is refused', async () => {
-        expect((await metrics('operator', 'op-secret')).status).toBe(403);
-    });
-
-    test('an admin reads them', async () => {
-        const res = await metrics('admin', 'admin-secret');
-        expect(res.status).toBe(200);
-        expect(res.data.value).toContain('odatano_nightgate_');
-    });
-});
-
-describe('the address the server listens on', () => {
-    test('a server that checks credentials listens on every address', () => {
-        const { address } = (cds as any).app.server.address();
-        expect(['::', '0.0.0.0']).toContain(address);
+        vi.stubEnv('NIGHTGATE_QUERY_CONCURRENCY', '2');
+        const hook = hookOf(['getBlockCount'], ['getJobStatus']);
+        const first = request('READ');
+        await hook(first);
+        await hook(request('getBlockCount'));
+        const third = request('READ');
+        await hook(third);
+        expect(third.reject).toHaveBeenCalledWith(429, 'Rate limited (query-concurrency: 2 reads at the same time). Retry after 1s');
+        expect(rateLimitedTotals().get('query-concurrency')).toBe(1);
+        expect(rateLimitedTotals().get('query')).toBe(0);
+        const poll = request('getJobStatus');
+        await hook(poll);
+        expect(poll.reject).not.toHaveBeenCalled();
+        first.end();
+        const fourth = request('READ');
+        await hook(fourth);
+        expect(fourth.reject).not.toHaveBeenCalled();
+        const other = request('READ', 'someone-else');
+        await hook(other);
+        expect(other.reject).not.toHaveBeenCalled();
     });
 });

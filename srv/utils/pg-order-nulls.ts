@@ -1,6 +1,5 @@
 // On PostgreSQL, removes NULLS FIRST or NULLS LAST from ORDER BY for columns that cannot be NULL.
 // The CAP driver always adds the clause, which makes Postgres sort the whole table instead of reading the index.
-// SPDX-License-Identifier: Apache-2.0
 import cds from '@sap/cds';
 
 const log = cds.log('nightgate:pg-order-nulls');

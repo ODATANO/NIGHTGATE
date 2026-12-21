@@ -1,17 +1,12 @@
-/**
- * Tests for srv/submission/wallet-facade-builder.ts.
- *
- * The builder is a thin glue layer over the wallet worker. We mock the
- * worker RPC and the sync-state store so we can
- * exercise the restore-blob load, init-args forwarding, eviction, and the
- * state-save sink without touching the real SDK or DB.
- */
+/** srv/submission/wallet-facade-builder.ts over a mocked worker and sync-state store: restore blob, init arguments, eviction and
+ *  the state save sink. */
 
 import cds from '@sap/cds';
+import type { StateSaveSink } from '../../srv/midnight/wallet-worker-client';
 
 const mockWalletInit = vi.hoisted(() => (vi.fn()));
 const mockWalletEvict = vi.hoisted(() => (vi.fn()));
-const mockSetStateSaveSink = vi.hoisted(() => (vi.fn()));
+const mockSetStateSaveSink = vi.hoisted(() => vi.fn<(sink: StateSaveSink) => void>());
 const mockLoadSyncState = vi.hoisted(() => (vi.fn()));
 const mockSaveSyncState = vi.hoisted(() => (vi.fn()));
 const mockGetWalletSdkVersion = vi.hoisted(() => (vi.fn(() => 'sdk-test')));
@@ -36,9 +31,11 @@ vi.mock('../../srv/midnight/wallet-worker-client', () => ({
 vi.mock('../../srv/submission/wallet-sync-state-store', () => ({
     loadSyncState: mockLoadSyncState,
     saveSyncState: mockSaveSyncState,
-    getWalletSdkVersion: mockGetWalletSdkVersion,
-    evictEncryptionKey: mockEvictEncryptionKey
+    evictEncryptionKey: mockEvictEncryptionKey,
+    syncDebugLog: () => () => undefined
 }));
+
+vi.mock('../../srv/utils/package-version', () => ({ getWalletSdkVersion: mockGetWalletSdkVersion }));
 
 import {
     getOrBuildWalletFacade,
@@ -76,10 +73,8 @@ describe('wallet-facade-builder', () => {
 
     describe('worker lifecycle', () => {
         it('drops every registration when the worker is gone (no phantom facades)', async () => {
-            // A facade lives INSIDE the worker, so a crash or a stop takes all
-            // of them. Keeping the registrations would make `facadeCount`
-            // count wallets a respawned, empty worker does not hold, and let
-            // the sponsor-status cold guard treat them as warm.
+            // A crash or a stop of the worker takes all its facades. Kept registrations would count wallets the new worker
+            // does not hold, and the sponsor status would treat them as warm.
             const logSpy = vi.spyOn(cds.log('nightgate:facade'), 'info').mockImplementation(() => {});
             try {
                 await getOrBuildWalletFacade('cache-key-gone-1111', baseArgs);
@@ -104,23 +99,19 @@ describe('wallet-facade-builder', () => {
         });
 
         it('keeps persistence material so a save already in flight can still be written', async () => {
-            // The worker delivers `state-save` events before it dies, and they
-            // can be queued behind a slower DB write. Dropping the passphrase
-            // together with the residency would make the sink fail to resolve
-            // a session and discard the snapshot, and a dead worker cannot
-            // resend it: the next start would restore an older blob and
-            // cold-sync the gap.
+            // The worker sends `state-save` events before it dies, and they can queue behind a slow write. Without the passphrase
+            // the sink cannot open the session and drops the snapshot, and the next start restores an older blob.
             const logSpy = vi.spyOn(cds.log('nightgate:facade'), 'info').mockImplementation(() => {});
             try {
                 await getOrBuildWalletFacade('cache-key-inflight', baseArgs);
                 wireWorkerStateSaveSink();
-                const sink = mockSetStateSaveSink.mock.calls.at(-1)![0] as (e: any) => Promise<void>;
+                const [sink] = mockSetStateSaveSink.mock.calls.at(-1)!;
 
                 for (const fire of workerGoneListeners) await fire("exit", GONE);
                 expect(hasWalletFacade('cache-key-inflight')).toBe(false);   // no longer warm
                 expect(__getPersistenceSizeForTests()).toBe(1);              // still persistable
 
-                await sink({ sessionId: 'cache-key-inflight', blobs: { shielded: 'late-blob' }, seq: 1 });
+                await sink({ sessionId: 'cache-key-inflight', sdkVersion: 'sdk-test', blobs: { shielded: 'late-blob' }, seq: 1 });
                 expect(mockSaveSyncState).toHaveBeenCalledWith(expect.objectContaining({
                     accountId: 'cache-key-inflight'
                 }));
@@ -130,21 +121,18 @@ describe('wallet-facade-builder', () => {
         });
 
         it('a planned stop drains the queued saves and THEN releases the passphrases', async () => {
-            // A crash has to keep them; a stop can wait, and must, because the
-            // passphrases are derived storage credentials of sessions that are
-            // now closed. shutdown() followed by a re-initialise in the same
-            // process would otherwise keep them referenced for the process's
-            // life.
+            // A crash keeps the passphrases. A stop drops them: they are storage credentials of closed sessions,
+            // and a restart in the same process would otherwise keep them for the life of the process.
             const logSpy = vi.spyOn(cds.log('nightgate:facade'), 'info').mockImplementation(() => {});
             try {
                 await getOrBuildWalletFacade('cache-key-stop', baseArgs);
                 wireWorkerStateSaveSink();
-                const sink = mockSetStateSaveSink.mock.calls.at(-1)![0] as (e: any) => Promise<void>;
+                const [sink] = mockSetStateSaveSink.mock.calls.at(-1)!;
 
                 // A save still writing when the stop arrives.
                 let finishSave: () => void = () => { };
                 mockSaveSyncState.mockImplementationOnce(() => new Promise<void>(res => { finishSave = res; }));
-                const pending = sink({ sessionId: 'cache-key-stop', blobs: { dust: 'blob' }, seq: 1 });
+                const pending = sink({ sessionId: 'cache-key-stop', sdkVersion: 'sdk-test', blobs: { dust: 'blob' }, seq: 1 });
 
                 const stopped = Promise.all(workerGoneListeners.map(fire => fire('stop', GONE)));
                 await Promise.resolve();
@@ -173,7 +161,7 @@ describe('wallet-facade-builder', () => {
                 await getOrBuildWalletFacade('cache-key-user', baseArgs);
                 await getOrBuildWalletFacade('cache-key-sponsor', baseArgs);
                 wireWorkerStateSaveSink();
-                const sink = mockSetStateSaveSink.mock.calls.at(-1)![0] as (e: any) => Promise<void>;
+                const [sink] = mockSetStateSaveSink.mock.calls.at(-1)!;
 
                 // The empty user worker is done first, while the sponsor worker still writes its final save.
                 for (const fire of workerGoneListeners) await fire('stop', GONE);
@@ -182,7 +170,7 @@ describe('wallet-facade-builder', () => {
                 expect(getFacadeOrigin('cache-key-sponsor')).not.toBeNull();
                 expect(__getPersistenceSizeForTests()).toBe(1);
 
-                await expect(sink({ sessionId: 'cache-key-sponsor', blobs: { dust: 'final' }, seq: 133 })).resolves.toBeUndefined();
+                await expect(sink({ sessionId: 'cache-key-sponsor', sdkVersion: 'sdk-test', blobs: { dust: 'final' }, seq: 133 })).resolves.toBeUndefined();
                 expect(mockSaveSyncState).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'cache-key-sponsor' }));
                 expect(warnSpy).not.toHaveBeenCalled();
 
@@ -255,6 +243,30 @@ describe('wallet-facade-builder', () => {
                 expect(mockWalletInit).toHaveBeenCalledWith(expect.objectContaining({
                     restoreBlobs: { shielded: 'sh-blob', unshielded: 'un-blob', dust: 'du-blob' }
                 }));
+            } finally {
+                logSpy.mockRestore();
+            }
+        });
+
+        it('a wallet the worker holds is not loaded or sent again; one the worker lost is', async () => {
+            const logSpy = vi.spyOn(cds.log('nightgate:facade'), 'info').mockImplementation(() => {});
+            mockLoadSyncState.mockResolvedValue({ shielded: 'sh-blob', unshielded: 'un-blob', dust: 'du-blob' });
+            try {
+                await getOrBuildWalletFacade('cache-key', baseArgs);
+                mockWalletInit.mockClear();
+                mockLoadSyncState.mockClear();
+                mockWalletInit.mockResolvedValueOnce({ facadeReady: true, alreadyExisted: true });
+                await getOrBuildWalletFacade('cache-key', baseArgs);
+                expect(mockLoadSyncState).not.toHaveBeenCalled();
+                expect(mockWalletInit).toHaveBeenCalledTimes(1);
+                expect(mockWalletInit.mock.calls[0][0]).toMatchObject({ onlyIfLoaded: true });
+                expect(mockWalletInit.mock.calls[0][0].restoreBlobs).toBeUndefined();
+
+                mockWalletInit.mockClear();
+                mockWalletInit.mockResolvedValueOnce({ facadeReady: false, alreadyExisted: false });
+                await getOrBuildWalletFacade('cache-key', baseArgs);
+                expect(mockLoadSyncState).toHaveBeenCalledTimes(1);
+                expect(mockWalletInit).toHaveBeenLastCalledWith(expect.objectContaining({ restoreBlobs: { shielded: 'sh-blob', unshielded: 'un-blob', dust: 'du-blob' } }));
             } finally {
                 logSpy.mockRestore();
             }
@@ -345,7 +357,7 @@ describe('wallet-facade-builder', () => {
             }
         });
 
-        it('evicts the storage key even when key eviction itself rejects (logged, not thrown)', async () => {
+        it('a failed key eviction is logged, not thrown', async () => {
             mockEvictEncryptionKey.mockRejectedValueOnce(new Error('zeroize boom'));
             const warnSpy = vi.spyOn(cds.log('nightgate:facade'), 'warn').mockImplementation(() => {});
             try {

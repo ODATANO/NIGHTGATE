@@ -1,35 +1,24 @@
-/**
- * The worker's concurrency logic, exercised through the module boundaries
- * (`srv/midnight/worker/*`) rather than the thread entry: rotation drain and
- * refusal, an evict that waits behind an in-flight submit, session lock
- * chains of evicted sessions, the private-state RPC bound.
- */
+/** The worker's concurrency through its modules in srv/midnight/worker: rotation drain and refusal, an evict that waits for a submit,
+ *  and the session locks of evicted sessions. */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const fakeParentPort = vi.hoisted(() => {
-    const posted: any[] = [];
-    return {
-        posted,
-        postMessage: vi.fn((m: any) => { posted.push(m); }),
-        on: vi.fn(),
-        once: vi.fn()
-    };
-});
-
 vi.mock('node:worker_threads', async () => {
-    const actual = await vi.importActual<any>('node:worker_threads');
-    return { ...actual, parentPort: fakeParentPort };
+    const { workerThreadsWithFakeParentPort } = await vi.importActual<typeof import('../fixtures/fake-parent-port')>('../fixtures/fake-parent-port');
+    return workerThreadsWithFakeParentPort(await vi.importActual<typeof import('node:worker_threads')>('node:worker_threads'));
 });
 
 import { facades, type FacadeEntry } from '../../srv/midnight/worker/context';
 import { withSessionLocks, sessionChains, evict, init } from '../../srv/midnight/worker/facades';
-import { rotationState, noteGenerationImported, rotateIfDue, __resetRotationForTests, shutdown } from '../../srv/midnight/worker/rotation';
+import { rotationState, noteGenerationImported, rotateIfDue, __resetRotationForTests, __rotationStateForTests, shutdown } from '../../srv/midnight/worker/rotation';
 import { handleMessage } from '../../srv/midnight/worker/rpc';
-import { privateStateRpc, PRIVATE_STATE_RPC_TIMEOUT_MS } from '../../srv/midnight/worker/private-state';
 import { WORKER_ROTATING } from '../../srv/midnight/wallet-worker-protocol';
 import { revocableKeystore } from '../../srv/midnight/worker/revocable-keystore';
 import type { UnshieldedKeystore } from '@midnightntwrk/wallet-sdk-unshielded-wallet';
+import { fakeParentPort } from '../fixtures/fake-parent-port';
+
+// The main thread's messages reach the worker's dispatcher, as wallet-worker.ts wires it.
+fakeParentPort.on('message', (message) => { void handleMessage(message); });
 
 function fakePort() {
     return { postMessage: vi.fn(), close: vi.fn() };
@@ -63,9 +52,8 @@ beforeEach(() => {
     __resetRotationForTests();
     facades.clear();
     sessionChains.clear();
-    fakeParentPort.posted.length = 0;
-    fakeParentPort.postMessage.mockClear();
-    delete process.env.NIGHTGATE_WORKER_MAX_GENERATIONS;
+    fakeParentPort.reset();
+    vi.stubEnv('NIGHTGATE_WORKER_MAX_GENERATIONS', undefined);
 });
 
 afterEach(() => {
@@ -73,8 +61,19 @@ afterEach(() => {
 });
 
 describe('rotation drain', () => {
+    it('counts each generation once and never comes due with the budget at 0', () => {
+        vi.stubEnv('NIGHTGATE_WORKER_MAX_GENERATIONS', '2');
+        expect(noteGenerationImported('a'.repeat(64))).toBe(false);
+        expect(noteGenerationImported('a'.repeat(64))).toBe(false);
+        expect(noteGenerationImported('b'.repeat(64))).toBe(true);
+        expect(__rotationStateForTests()).toMatchObject({ generations: 2, pending: true });
+        __resetRotationForTests();
+        vi.stubEnv('NIGHTGATE_WORKER_MAX_GENERATIONS', '0');
+        for (let i = 0; i < 5; i++) expect(noteGenerationImported(String(i).repeat(64))).toBe(false);
+    });
+
     it('closes admission once the generation budget is reached and finalizes only at zero in-flight submits', async () => {
-        process.env.NIGHTGATE_WORKER_MAX_GENERATIONS = '2';
+        vi.stubEnv('NIGHTGATE_WORKER_MAX_GENERATIONS', '2');
         expect(noteGenerationImported('gen-a')).toBe(false);
         expect(noteGenerationImported('gen-b')).toBe(true);
         expect(rotationState.pending).toBe(true);
@@ -102,12 +101,7 @@ describe('rotation drain', () => {
 
     it('shutdown closes admission and evicts every facade with an acked final save', async () => {
         facades.set('s-shutdown', entryFor('s-shutdown'));
-        // the main thread acks every save it is pushed, like the persist sink does
-        const base = fakeParentPort.postMessage.getMockImplementation()!;
-        fakeParentPort.postMessage.mockImplementation((m: any) => {
-            base(m);
-            if (m?.kind === 'state-save') void handleMessage({ kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-        });
+        fakeParentPort.ackStateSaves();
         const out = await shutdown();
         expect(out).toEqual({ evicted: 1, failed: 0 });
         expect(rotationState.draining).toBe(true);
@@ -116,30 +110,29 @@ describe('rotation drain', () => {
     });
 
     it('shutdown waits for a running submit before it unloads any wallet', async () => {
-        facades.set('s-busy', entryFor('s-busy'));
-        const base = fakeParentPort.postMessage.getMockImplementation()!;
-        fakeParentPort.postMessage.mockImplementation((m: any) => {
-            base(m);
-            if (m?.kind === 'state-save') void handleMessage({ kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-        });
-        rotationState.inflight = 1;
-        const done = shutdown();
-        await new Promise(resolve => setTimeout(resolve, 250));
-        expect(facades.has('s-busy')).toBe(true);
-        rotationState.inflight = 0;
-        expect(await done).toEqual({ evicted: 1, failed: 0 });
-        expect(facades.size).toBe(0);
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
+        try {
+            facades.set('s-busy', entryFor('s-busy'));
+            fakeParentPort.ackStateSaves();
+            rotationState.inflight = 1;
+            const done = shutdown();
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(facades.has('s-busy')).toBe(true);
+            rotationState.inflight = 0;
+            await vi.advanceTimersByTimeAsync(100);
+            expect(await done).toEqual({ evicted: 1, failed: 0 });
+            expect(facades.size).toBe(0);
+        } finally {
+            rotationState.inflight = 0;
+            vi.useRealTimers();
+        }
     });
 
     it('shutdown saves the wallets once a stuck submit outlasts the drain limit', async () => {
-        vi.useFakeTimers();
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
         try {
             facades.set('s-stuck', entryFor('s-stuck'));
-            const base = fakeParentPort.postMessage.getMockImplementation()!;
-            fakeParentPort.postMessage.mockImplementation((m: any) => {
-                base(m);
-                if (m?.kind === 'state-save') void handleMessage({ kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-            });
+            fakeParentPort.ackStateSaves();
             rotationState.inflight = 1;
             const done = shutdown();
             await vi.advanceTimersByTimeAsync(39_000);
@@ -152,20 +145,11 @@ describe('rotation drain', () => {
         }
     });
 
-    /** The main thread confirms every save it is pushed. */
-    function ackEverySave() {
-        const base = fakeParentPort.postMessage.getMockImplementation()!;
-        fakeParentPort.postMessage.mockImplementation((m: any) => {
-            base(m);
-            if (m?.kind === 'state-save') void handleMessage({ kind: 'state-save-ack', sessionId: m.sessionId, seq: m.seq });
-        });
-    }
-
     it('shutdown with a budget ends the drain early enough to leave time for the saves', async () => {
-        vi.useFakeTimers();
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
         try {
             facades.set('s-budget', entryFor('s-budget'));
-            ackEverySave();
+            fakeParentPort.ackStateSaves();
             rotationState.inflight = 1;
             // 30 s in all: the drain may take 15 s, the rest is for the saves.
             const done = shutdown({ budgetMs: 30_000 });
@@ -181,12 +165,12 @@ describe('rotation drain', () => {
     });
 
     it('shutdown saves a wallet whose lock a submit still holds, and leaves its keys alone', async () => {
-        vi.useFakeTimers();
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
         let release!: () => void;
         try {
             const entry = entryFor('s-held');
             facades.set('s-held', entry);
-            ackEverySave();
+            fakeParentPort.ackStateSaves();
             const submit = withSessionLocks(['s-held'], () => new Promise<void>(resolve => { release = resolve; }));
             rotationState.inflight = 1;
             const done = shutdown({ budgetMs: 30_000 });
@@ -211,15 +195,22 @@ describe('rotation drain', () => {
         let release!: () => void;
         const entry = entryFor('s-wait');
         facades.set('s-wait', entry);
-        ackEverySave();
-        const submit = withSessionLocks(['s-wait'], () => new Promise<void>(resolve => { release = resolve; }));
-        const done = shutdown();
-        await new Promise(resolve => setTimeout(resolve, 150));
-        expect(fakeParentPort.posted.some(m => m.kind === 'state-save')).toBe(false);
-        release();
-        await submit;
-        expect(await done).toEqual({ evicted: 1, failed: 0 });
-        expect(entry.zswapKeys.clear).toHaveBeenCalled();
+        fakeParentPort.ackStateSaves();
+        vi.useFakeTimers({ fakeNodeBuiltins: true });
+        try {
+            const submit = withSessionLocks(['s-wait'], () => new Promise<void>(resolve => { release = resolve; }));
+            const done = shutdown();
+            // Far past every drain and save limit: without a budget nothing gives up on the lock.
+            await vi.advanceTimersByTimeAsync(600_000);
+            expect(fakeParentPort.posted.some(m => m.kind === 'state-save')).toBe(false);
+            release();
+            await submit;
+            expect(await done).toEqual({ evicted: 1, failed: 0 });
+            expect(entry.zswapKeys.clear).toHaveBeenCalled();
+        } finally {
+            release?.();
+            vi.useRealTimers();
+        }
     });
 });
 
@@ -283,6 +274,18 @@ describe('facade build in flight', () => {
         await evict({ sessionId: 's-join' });
     });
 
+    it('an init that only asks whether the wallet is loaded builds nothing, and joins a running build', async () => {
+        const { build, finish } = deferredBuild();
+        await expect(init({ sessionId: 's-ask', onlyIfLoaded: true } as any, build)).resolves.toEqual({ facadeReady: false, alreadyExisted: false });
+        expect(build).not.toHaveBeenCalled();
+        const building = init(args('s-ask'), build);
+        const asked = init({ sessionId: 's-ask', onlyIfLoaded: true } as any, build);
+        finish();
+        await building;
+        await expect(asked).resolves.toMatchObject({ facadeReady: true, alreadyExisted: true });
+        await evict({ sessionId: 's-ask' });
+    });
+
     it('an evict during the build tears the finished entry down instead of registering it', async () => {
         const { build, entry, finish } = deferredBuild();
         const building = init(args('s-evict'), build);
@@ -338,30 +341,17 @@ describe('session lock chains', () => {
         expect(sessionChains.has('s-keep')).toBe(true);
     });
 
-    it('multi-key locks never hold one slot while waiting for another', async () => {
+    it('a multi-key lock takes its place in every queue at once; later lockers wait behind it', async () => {
         const order: string[] = [];
         let releaseA!: () => void;
         const a = withSessionLocks(['a'], () => new Promise<void>(r => { releaseA = r; }).then(() => { order.push('a'); }));
         const ab = withSessionLocks(['b', 'a'], async () => { order.push('ab'); });
         const b = withSessionLocks(['b'], async () => { order.push('b'); });
         await new Promise(r => setImmediate(r));
-        // `ab` waits for `a`; `b` queued behind `ab` on key b is not run early
+        // `ab` waits for `a` and already holds its place on key b, so `b` waits too.
         expect(order).toEqual([]);
         releaseA();
         await Promise.all([a, ab, b]);
         expect(order).toEqual(['a', 'ab', 'b']);
-    });
-});
-
-describe('private-state RPC bound', () => {
-    it('rejects when the main thread does not answer within the bound', async () => {
-        vi.useFakeTimers();
-        const pending = privateStateRpc('proxy-1', 'get', ['key']);
-        const posted = fakeParentPort.posted.find(m => m.kind === 'private-state-rpc');
-        expect(posted).toMatchObject({ proxyId: 'proxy-1', method: 'get', args: ['key'] });
-        const settled = pending.then(() => 'resolved', (e: Error) => e.message);
-        await vi.advanceTimersByTimeAsync(PRIVATE_STATE_RPC_TIMEOUT_MS + 1);
-        await expect(settled).resolves.toMatch(/'get' was not answered by the main thread within 60000ms/);
-        posted.port?.close?.();
     });
 });

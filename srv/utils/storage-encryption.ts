@@ -4,13 +4,14 @@
 
 import crypto from 'crypto';
 
-export const ALGORITHM                  = 'aes-256-gcm';
-export const KEY_LENGTH                 = 32;
+const ALGORITHM = 'aes-256-gcm';
+const KEY_LENGTH = 32;
+const PBKDF2_ITERATIONS_V2 = 600_000;
+const ENCRYPTION_VERSION_V2 = 2;
+
 export const IV_LENGTH                  = 12;
 export const AUTH_TAG_LENGTH            = 16;
 export const SALT_LENGTH                = 32;
-export const PBKDF2_ITERATIONS_V2       = 600_000;
-export const ENCRYPTION_VERSION_V2      = 2;
 export const CURRENT_ENCRYPTION_VERSION = ENCRYPTION_VERSION_V2;
 
 const VERSION_PREFIX_LENGTH = 1;
@@ -57,19 +58,17 @@ export class StorageEncryption {
     /** Decrypts data in the SDK format. Its salt must match this instance's salt. */
     decrypt(encryptedData: string): string {
         this.assertUsable();
-        const data = Buffer.from(encryptedData, 'base64');
-        const { version, salt, iv, authTag, encrypted } = extractEncryptedComponents(data);
-        if (version !== CURRENT_ENCRYPTION_VERSION) {
-            throw new Error(`Unsupported encryption version: ${version}`);
-        }
-        if (!this.salt.equals(salt)) {
+        const parts = extractEncryptedComponents(Buffer.from(encryptedData, 'base64'));
+        if (!this.salt.equals(parts.salt)) {
             throw new Error('Salt mismatch: data was encrypted with a different password/salt');
         }
-        const decipher = crypto.createDecipheriv(ALGORITHM, this.encryptionKey, iv, { authTagLength: AUTH_TAG_LENGTH });
-        decipher.setAuthTag(authTag);
-        const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-        return decrypted.toString('utf-8');
+        return decryptComponents(parts, this.encryptionKey);
     }
+}
+
+/** Same account, passphrase and label give the same salt, so a stored salt shows which passphrase wrote the row. */
+export function stableSalt(accountId: string, passphrase: string, label: string): Buffer {
+    return crypto.createHash('sha256').update(`${passphrase}|${accountId}|${label}`).digest();
 }
 
 export function deriveKey(password: string, salt: Buffer): Buffer {
@@ -111,22 +110,14 @@ export function extractEncryptedComponents(data: Buffer): EncryptedComponents {
 
 /** Decrypts data in the SDK format, using the salt stored inside it. Derives the key on the calling thread. */
 export function decryptWithPassword(encryptedData: string, password: string): string {
-    const parts = checkedComponents(encryptedData);
+    const parts = extractEncryptedComponents(Buffer.from(encryptedData, 'base64'));
     return decryptComponents(parts, deriveKey(password, parts.salt));
 }
 
 /** Same as `decryptWithPassword`, but derives the key without blocking the event loop. */
 export async function decryptWithPasswordAsync(encryptedData: string, password: string): Promise<string> {
-    const parts = checkedComponents(encryptedData);
-    return decryptComponents(parts, await deriveKeyAsync(password, parts.salt));
-}
-
-function checkedComponents(encryptedData: string): EncryptedComponents {
     const parts = extractEncryptedComponents(Buffer.from(encryptedData, 'base64'));
-    if (parts.version !== CURRENT_ENCRYPTION_VERSION) {
-        throw new Error(`Unsupported encryption version: ${parts.version}`);
-    }
-    return parts;
+    return decryptComponents(parts, await deriveKeyAsync(password, parts.salt));
 }
 
 function decryptComponents({ iv, authTag, encrypted }: EncryptedComponents, key: Buffer): string {

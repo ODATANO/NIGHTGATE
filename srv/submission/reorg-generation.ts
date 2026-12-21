@@ -1,13 +1,11 @@
 // A counter on SyncState that goes up with every chain rollback.
 // Indexer lookups run outside the transaction that saves their result, so read the counter first, then lock and compare it when writing.
-// SPDX-License-Identifier: Apache-2.0
 
 import cds from '@sap/cds';
 import { SyncState } from '#cds-models/midnight';
 import type { DbRunner } from '../utils/db-types';
 
 const { SELECT } = cds.ql;
-
 
 export async function readReorgGeneration(runner: DbRunner): Promise<number> {
     const row = await runner.run(SELECT.one.from(SyncState).columns('reorgGeneration').where({ ID: 'SINGLETON' }));

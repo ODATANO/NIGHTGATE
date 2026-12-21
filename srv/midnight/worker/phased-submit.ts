@@ -8,9 +8,9 @@ import type * as NodeClientEffect from '@midnightntwrk/wallet-sdk-node-client/ef
 import type * as Abstractions from '@midnightntwrk/wallet-sdk-abstractions';
 import type * as EffectLib from 'effect';
 
-export type SubmitPhase = 'connect' | 'request' | 'watch';
+type SubmitPhase = 'connect' | 'request' | 'watch';
 
-export interface SubmitTimelineEntry { at: number; event: string; detail?: string }
+interface SubmitTimelineEntry { at: number; event: string; detail?: string }
 
 export type NodeSubmitEvent = {
     tag: 'Submitted' | 'InBlock' | 'Finalized' | string;
@@ -29,7 +29,7 @@ export interface SubmitNodeAdapter {
     close(): Promise<void>;
 }
 
-export interface PhasedSubmitTimeouts {
+interface PhasedSubmitTimeouts {
     connectMs: number;
     requestMs: number;
     watchMs: number;
@@ -39,7 +39,7 @@ export interface PhasedSubmitTimeouts {
     lateGraceMs: number;
 }
 
-export interface SubmitContext {
+interface SubmitContext {
     /** The tx id the job stores. Used in log lines. */
     identifier?: string;
     correlation?: string;
@@ -137,6 +137,7 @@ export function createPhasedSubmitService(opts: {
         const bytes = tx.serialize();
         const ac = new AbortController();
         let settled = false;
+        let endedByStream = false;
         let firstAt = 0;
         let last: NodeSubmitEvent | null = null;
         let resolveFirst!: () => void; let resolveWanted!: (ev: NodeSubmitEvent) => void;
@@ -150,6 +151,7 @@ export function createPhasedSubmitService(opts: {
             if (ev.tag === waitFor) resolveWanted(ev);
             if (settled && !ac.signal.aborted) log('warn', `submit-late ${key}: status ${ev.tag}${detail ? ` (${detail})` : ''} at +${((Date.now() - t0) / 1000).toFixed(1)}s, after the attempt had given up`);
         };
+        const lastStatus = (): string => last?.tag ?? 'none';
         mark('request-sent');
         const done = adapter.send(bytes, onEvent, ac.signal);
         const streamFailure = done.then(() => { throw new StreamEnded(); });
@@ -173,6 +175,7 @@ export function createPhasedSubmitService(opts: {
                     log('warn', phaseLine('request', `FAILED: no status from the node within ${opts.timeouts.requestMs}ms after the send; listening ${opts.timeouts.lateGraceMs}ms more for a late answer`));
                     throw fail('request', `submit request phase: no status from the node within ${opts.timeouts.requestMs}ms after the send; the transaction may or may not have reached the pool`);
                 }
+                endedByStream = true;
                 if (e instanceof StreamEnded) throw fail('request', `submit stream ended without any status`);
                 log('warn', phaseLine('request', `FAILED: ${describe(e)}`));
                 throw e; // the node's own error, classified later by its text
@@ -187,18 +190,19 @@ export function createPhasedSubmitService(opts: {
                 if (e instanceof PhaseTimeout) {
                     keepListening();
                     log('warn', phaseLine('watch', `FAILED: no ${waitFor} within ${opts.timeouts.watchMs}ms of the first status; listening ${opts.timeouts.lateGraceMs}ms more for a late outcome`));
-                    throw fail('watch', `submit watch timed out after ${opts.timeouts.watchMs}ms without a ${waitFor} status (the node acknowledged the request; last status ${(last as NodeSubmitEvent | null)?.tag ?? 'none'})`);
+                    throw fail('watch', `submit watch timed out after ${opts.timeouts.watchMs}ms without a ${waitFor} status (the node acknowledged the request; last status ${lastStatus()})`);
                 }
-                if (e instanceof StreamEnded) throw fail('watch', `submit stream ended before ${waitFor} (last status ${(last as NodeSubmitEvent | null)?.tag ?? 'none'})`);
+                endedByStream = true;
+                if (e instanceof StreamEnded) throw fail('watch', `submit stream ended before ${waitFor} (last status ${lastStatus()})`);
                 log('warn', phaseLine('watch', `FAILED: ${describe(e)}`));
                 throw e;
             }
         } finally {
             settled = true;
             if (socketLog === timeline) socketLog = null;
-            // Log anything the node says after the attempt ended. Our own abort is not logged.
-            void done.then(
-                () => { if (!ac.signal.aborted) log('info', `submit-late ${key}: subscription ended after the attempt settled (last status ${(last as NodeSubmitEvent | null)?.tag ?? 'none'})`); },
+            // Log anything the node says after the attempt ended. Our own abort and the end that failed the attempt are not logged.
+            if (!endedByStream) void done.then(
+                () => { if (!ac.signal.aborted) log('info', `submit-late ${key}: subscription ended after the attempt settled (last status ${lastStatus()})`); },
                 (err) => { if (!ac.signal.aborted) log('warn', `submit-late ${key}: node reported after the attempt settled: ${describe(err)}`); }
             );
         }

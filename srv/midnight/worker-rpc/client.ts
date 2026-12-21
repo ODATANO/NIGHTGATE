@@ -2,9 +2,9 @@
 // Does not import `@sap/cds`, because the wallet worker uses it too.
 
 import { Worker, MessageChannel, type MessagePort } from 'node:worker_threads';
-import { nightgateErrorFromPayload, errorMessage } from '../../utils/errors';
+import { NightgateError, nightgateErrorFromPayload, errorMessage } from '../../utils/errors';
 
-import type { WorkerRpcReply, WorkerRpcStarted } from './dispatch';
+import type { WorkerRpcErrorPayload, WorkerRpcReply, WorkerRpcStarted } from './dispatch';
 
 export type WorkerRpcLogLevel = 'info' | 'warn' | 'error' | 'debug';
 
@@ -18,7 +18,7 @@ export interface WorkerRpcClientOptions {
     log: (level: WorkerRpcLogLevel, message: string) => void;
     /** Read per call. */
     timeoutMs: () => number;
-    /** Counts the timeout from when the worker begins the call, so time spent queued is not charged. */
+    /** Counts the timeout from when the worker begins the call, so time spent queued is not charged. The worker must run one call at a time. */
     budgetFromStart?: boolean;
     /** Ends a worker whose call times out, so it does not block the calls behind it. Calls not yet begun go once to the restarted worker. Off, a timed-out call keeps running. */
     terminateOnTimeout?: boolean;
@@ -55,11 +55,18 @@ interface PendingRpc {
 }
 
 /** The worker gave no answer: it ran out of time or went away. This says nothing about the call's input, so asking again can succeed. */
-export class WorkerRpcUnansweredError extends Error {
+export class WorkerRpcUnansweredError extends NightgateError {
     constructor(message: string) {
-        super(message);
-        this.name = 'WorkerRpcUnansweredError';
+        super('UNAVAILABLE', message, { exposeMessage: true });
     }
+}
+
+/** The error of a worker's reply: our coded error when the reply carries one, else an `Error` with the worker's name and message. */
+export function errorFromReply(payload: Pick<WorkerRpcErrorPayload, 'name' | 'message' | 'nightgate'>): Error {
+    if (payload.nightgate) return nightgateErrorFromPayload(payload.nightgate, { name: payload.name, message: payload.message });
+    const err = new Error(payload.message);
+    if (payload.name) err.name = payload.name;
+    return err;
 }
 
 export class WorkerRpcClient {
@@ -212,8 +219,13 @@ export class WorkerRpcClient {
             return;
         }
         if (!this.pendingRpcs.has(pending)) return;
-        const state = this.client!;
         const { name, log } = this.options;
+        const state = this.client;
+        if (!state) {
+            // Stopped while the worker was starting. The call was never sent.
+            pending.settle(() => { throw new WorkerRpcUnansweredError(`${name} stopped`); });
+            return;
+        }
         const { method } = pending;
         const timeoutMs = this.options.timeoutMs();
         const { port1, port2 } = new MessageChannel();
@@ -243,10 +255,7 @@ export class WorkerRpcClient {
                 if (reply?.ok) return reply.result;
                 const payload = reply?.error;
                 if (!payload || typeof payload.message !== 'string') throw new Error(`${name} rpc failed`);
-                if (payload.nightgate) throw nightgateErrorFromPayload(payload.nightgate, { name: payload.name, message: payload.message });
-                const err = new Error(payload.message);
-                if (payload.name) err.name = payload.name;
-                throw err;
+                throw errorFromReply(payload);
             });
         });
         port2.once('messageerror', (err) => pending.settle(() => { throw err; }));
