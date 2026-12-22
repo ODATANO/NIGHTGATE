@@ -4,6 +4,7 @@ import { parentPort, MessageChannel } from 'node:worker_threads';
 import type { ContractPrivateStates, PrivateStateProvider } from '@midnightntwrk/midnight-js-types';
 import { errorFromReply } from '../worker-rpc/client';
 import type { WorkerRpcReply } from '../worker-rpc/dispatch';
+import { bareHex } from '../../utils/hex-patterns';
 
 /** A stuck database must not hold the worker call and its session lock forever. */
 export const PRIVATE_STATE_RPC_TIMEOUT_MS = 60_000;
@@ -43,7 +44,7 @@ export function createPrivateStateProxy(proxyId: string): PrivateStateProvider<s
         forContract(contractAddress: string): ContractPrivateStates<string, unknown> {
             if (!contractAddress) throw new Error('Contract address must not be empty');
             return {
-                contractAddress: contractAddress.toLowerCase(),
+                contractAddress: bareHex(contractAddress),
                 set: (privateStateId, state) => privateStateRpc(proxyId, 'set', [contractAddress, privateStateId, state]),
                 get: (privateStateId) => privateStateRpc(proxyId, 'get', [contractAddress, privateStateId]),
                 remove: (privateStateId) => privateStateRpc(proxyId, 'remove', [contractAddress, privateStateId]),

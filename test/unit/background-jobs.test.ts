@@ -2090,6 +2090,24 @@ describe('status-write contention hardening', () => {
         expect(row.errorMessage).toMatch(/announced no transaction, so nothing of it is on chain/);
     });
 
+    test('markSucceeded exhausted while steps cannot be read: a job that is no workflow still ends failed', async () => {
+        lockInjector.failUpdates = 5;
+        lockInjector.matchStatus = 'succeeded';
+        const run = runMock.getMockImplementation()!;
+        runMock.mockImplementation(async (q: any) => {
+            if (q?.kind === 'select' && q.where?.parentJobId) throw new Error('database is locked');
+            return run(q);
+        });
+        try {
+            const ret = await startWorkJob({ kind: 'sendToken', sessionId: 'sess-1', request: {}, work: async () => ({ done: true }) });
+            await flushJobs();
+            // Parked, it would wait for steps it never has.
+            expect(rows.get(ret.jobId)).toMatchObject({ status: 'failed', errorCode: 'RESULT_PERSIST_FAILED' });
+        } finally {
+            runMock.mockImplementation(run);
+        }
+    });
+
     // A failed job frees its idempotency key and is never looked up on the chain. After a broadcast neither may happen.
     test('markSucceeded exhausted after a broadcast: the job is parked for reconciliation', async () => {
         lockInjector.failUpdates = 5;

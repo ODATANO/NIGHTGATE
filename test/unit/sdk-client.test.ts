@@ -50,6 +50,15 @@ describe('connect: encoding', () => {
         expect(calls[0].url).toBe("https://ng.example/odata/v4/midnight/verifyDisclosure(contractAddress='c',attesterId='a',payloadHash='p',grantee='g',minLevel=1)");
     });
 
+    test('a text parameter of a function is encoded for the URL', async () => {
+        const { connect } = await importClient();
+        const { fn, calls } = fakeFetch([{ body: { tokenType: 't' } }]);
+        const ng = connect({ baseUrl: 'https://ng.example/', fetchFn: fn as any });
+        await ng.deriveTokenType({ contractAddress: 'ab', domainSeparator: "gold#1 50%/o'k?" });
+        expect(calls[0].url).toBe("https://ng.example/odata/v4/midnight/deriveTokenType(contractAddress='ab',domainSeparator='gold%231%2050%25%2Fo''k%3F')");
+        expect(decodeURIComponent(calls[0].url)).toContain("domainSeparator='gold#1 50%/o''k?'");
+    });
+
     test('actions POST a JSON body; bigint becomes a string; undefined dropped', async () => {
         const { connect } = await importClient();
         const { fn, calls } = fakeFetch([{ body: { jobId: null } }]);
@@ -98,7 +107,7 @@ describe('connect: encoding', () => {
         expect(await ng.getGrantUsage()).toEqual(expect.objectContaining({ maintenanceUpdatesUsed: 2 }));
         expect(calls[0].url).toBe('https://ng.example/odata/v4/midnight/getGrantUsage()');
         await ng.getGrantUsage({ grantId: 'g1', since: '2026-11-01T00:00:00Z' });
-        expect(calls[1].url).toBe("https://ng.example/odata/v4/midnight/getGrantUsage(grantId='g1',since='2026-11-01T00:00:00Z')");
+        expect(calls[1].url).toBe("https://ng.example/odata/v4/midnight/getGrantUsage(grantId='g1',since='2026-11-01T00%3A00%3A00Z')");
     });
 
     test('int64 rejects non-integers', async () => {

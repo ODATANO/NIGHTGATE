@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { toBigInt, toInt, exactNumbersAsText, attachExactNumberAnswers } from '../../srv/utils/numbers';
+import { toBigInt, toInt, nonNegativeInt64, exactNumbersAsText, attachExactNumberAnswers } from '../../srv/utils/numbers';
+
+describe('nonNegativeInt64', () => {
+    it('reads a number or a decimal string and nothing else', () => {
+        expect(nonNegativeInt64(0)).toBe(0);
+        expect(nonNegativeInt64('42')).toBe(42);
+        for (const bad of [null, undefined, '', -1, 1.5, 'ten', '1e3', {}, true, 2 ** 53]) expect(nonNegativeInt64(bad)).toBeUndefined();
+    });
+});
 
 describe('toInt', () => {
     it('coerces numbers and numeric strings, everything else to 0', () => {

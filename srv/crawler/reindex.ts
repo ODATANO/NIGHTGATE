@@ -32,6 +32,7 @@ export interface ReindexCrawlerControl {
     /** Stops the crawler. True when it must run again after the rollback. */
     stop(): Promise<boolean>;
     start(): Promise<void>;
+    emptyIndexStart: number; // the height the crawler starts at when no block is left
 }
 
 export interface ReindexOutcome {
@@ -67,7 +68,8 @@ async function runReindex(db: DbService, progress: ReindexProgress, crawler: Rei
     let resume: boolean;
     try {
         resume = await crawler.stop();
-        await rollbackInSlices(db, progress, await saveTarget(db, progress.requestedHeight), sliceBlocks);
+        const below = await rollbackInSlices(db, progress, await saveTarget(db, progress.requestedHeight), sliceBlocks);
+        progress.effectiveStartHeight = below === null ? crawler.emptyIndexStart : below + 1;
     } catch (err) {
         await recordFailure(db, progress.requestedHeight, err);
         throw err;
@@ -95,7 +97,8 @@ async function saveTarget(db: DbService, height: number): Promise<number> {
     });
 }
 
-async function rollbackInSlices(db: DbService, progress: ReindexProgress, target: number, sliceBlocks: number): Promise<void> {
+/** Resolves to the height of the highest block left, or null when none is left. */
+async function rollbackInSlices(db: DbService, progress: ReindexProgress, target: number, sliceBlocks: number): Promise<number | null> {
     for (;;) {
         // Every read runs in the slice's own transaction, never in the caller's request transaction.
         const { sliceFrom, result } = await db.tx(async (tx) => {
@@ -110,10 +113,7 @@ async function rollbackInSlices(db: DbService, progress: ReindexProgress, target
         });
         progress.blocksRolledBack += result.blocksRolledBack;
         progress.transactionsRolledBack += result.transactionsRolledBack;
-        if (sliceFrom === target) {
-            progress.effectiveStartHeight = result.forkBlock?.height != null ? Number(result.forkBlock.height) + 1 : 0;
-            return;
-        }
+        if (sliceFrom === target) return result.forkBlock?.height != null ? Number(result.forkBlock.height) : null;
         log.info(`reindex from ${target}: rolled back down to ${sliceFrom}, ${progress.blocksRolledBack} block(s) so far`);
     }
 }

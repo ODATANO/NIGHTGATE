@@ -77,7 +77,7 @@ describe('isRuntimeWriteEvent', () => {
 describe('an offline state caused by the crawler alone', () => {
     test('ends once the crawler runs, so write actions are served again', () => {
         publishRuntimeState({ initialized: true, mode: 'offline', lastError: 'node unreachable', crawlerOnly: true });
-        expect(runtimeUnavailableReason()).toMatch(/offline/);
+        expect(runtimeUnavailableReason()).toMatch(/offline.*until resumeCrawler succeeds/);
         noteCrawlerRunning();
         expect(readRuntimeState()).toEqual({ initialized: true, mode: 'active' });
         expect(runtimeUnavailableReason()).toBeNull();
@@ -87,7 +87,7 @@ describe('an offline state caused by the crawler alone', () => {
         publishRuntimeState({ initialized: true, mode: 'offline', lastError: 'submission pipeline did not start' });
         noteCrawlerRunning();
         expect(readRuntimeState().mode).toBe('offline');
-        expect(runtimeUnavailableReason()).toMatch(/offline/);
+        expect(runtimeUnavailableReason()).toMatch(/offline.*until it restarts/);
     });
 });
 

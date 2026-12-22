@@ -2,7 +2,7 @@ import cds from '@sap/cds';
 import { NightgateError, errorMessage } from '../srv/utils/errors';
 import { checkReceiptSigningKey } from '../srv/submission/receipts';
 
-import { startCrawler, stopCrawler } from '../srv/crawler/index';
+import { emptyIndexStartHeight, startCrawler, stopCrawler } from '../srv/crawler/index';
 import { pendingReindexHeight, startReindex } from '../srv/crawler/reindex';
 import {
     isNightgateConfigured,
@@ -75,6 +75,8 @@ export interface NightgateIndexerStatus {
     runtimeWarnings?: string[];
 }
 
+type TopologyStatus = Pick<NightgateIndexerStatus, 'instanceId' | 'runtimeMode' | 'replicaCount' | 'databaseKind' | 'runtimeWarnings'>;
+
 let initialized = false;
 let leaseHolder: string | undefined;
 let stopLeaseHeartbeat: (() => void) | undefined;
@@ -115,7 +117,7 @@ export class SchemaNotDeployedError extends NightgateError {
     ) {
         const causeMsg = errorMessage(cause);
         super('SCHEMA_NOT_DEPLOYED',
-            `Nightgate schema is not deployed (or out of date): ` +
+            `NIGHTGATE schema is not deployed (or out of date): ` +
             `missing table or column for '${missingTable}' in ${dbPath}. ` +
             `Underlying error: ${causeMsg}. ` +
             `Fix: ${schemaFix()}.`
@@ -208,37 +210,29 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
 
     const { network, nodeUrl, crawlerConfig, crawlerNodeUrl, submissionEndpoints, invalidNetwork } = resolveNightgateRuntimeConfig(nightgateConfig);
     const crawlerEnabled = crawlerConfig.enabled !== false;
+    /** Records a refused start. The caller throws after it. */
+    const refuseStart = (reason: string, lastError: string, topology: TopologyStatus = {}): void => {
+        setLastStatus({ initialized: false, crawlerEnabled, network, nodeUrl, mode: 'offline', lastError, ...topology });
+        logStartupState('offline', reason);
+    };
 
     if (invalidNetwork) {
         const message = `Invalid network "${invalidNetwork}". Must be one of: ${VALID_NIGHTGATE_NETWORKS.join(', ')}. ` +
             `Refusing to start on the "${DEFAULT_NETWORK}" fallback; fix NIGHTGATE_NETWORK / cds.requires.nightgate.network.`;
-        initialized = false;
-        setLastStatus({
-            initialized: false,
-            crawlerEnabled,
-            network,
-            nodeUrl,
-            mode: 'offline',
-            lastError: message
-        });
-        logStartupState('offline', 'invalid network');
+        refuseStart('invalid network', message);
         throw new Error(message);
     }
 
     const missingEndpoints = missingEndpointsMessage(network, nodeUrl, submissionEndpoints.indexerHttpUrl);
     if (missingEndpoints) {
-        initialized = false;
-        setLastStatus({ initialized: false, crawlerEnabled, network, nodeUrl, mode: 'offline', lastError: missingEndpoints });
-        logStartupState('offline', 'node or indexer not configured');
+        refuseStart('node or indexer not configured', missingEndpoints);
         throw new Error(missingEndpoints);
     }
 
     try {
         checkReceiptSigningKey();
     } catch (err) {
-        initialized = false;
-        setLastStatus({ initialized: false, crawlerEnabled, network, nodeUrl, mode: 'offline', lastError: errorMessage(err) });
-        logStartupState('offline', 'invalid receipt signing key');
+        refuseStart('invalid receipt signing key', errorMessage(err));
         throw err;
     }
 
@@ -246,23 +240,14 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
     try {
         runtimeTopology = assertSupportedRuntimeTopology(nightgateConfig);
     } catch (err) {
-        const message = errorMessage(err);
         const rejected = err instanceof UnsupportedRuntimeTopologyError ? err.topology : undefined;
-        initialized = false;
-        setLastStatus({
-            initialized: false,
-            crawlerEnabled,
-            network,
-            nodeUrl,
-            mode: 'offline',
-            lastError: message,
+        refuseStart('unsupported runtime topology', errorMessage(err), {
             instanceId: rejected?.instanceId,
             runtimeMode: rejected?.runtimeMode,
             replicaCount: rejected?.replicaCount,
             databaseKind: rejected?.databaseKind,
             runtimeWarnings: rejected?.warnings
         });
-        logStartupState('offline', 'unsupported runtime topology');
         throw err;
     }
     log.info(
@@ -270,7 +255,7 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         `mode=${runtimeTopology.runtimeMode}, replicas=${runtimeTopology.replicaCount}, database=${runtimeTopology.databaseKind}`
     );
     for (const warning of runtimeTopology.warnings) log.warn(warning);
-    const topologyStatus = {
+    const topologyStatus: TopologyStatus = {
         instanceId: runtimeTopology.instanceId,
         runtimeMode: runtimeTopology.runtimeMode,
         replicaCount: runtimeTopology.replicaCount,
@@ -281,18 +266,7 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
     try {
         await ensureSchemaDeployed();
     } catch (err) {
-        const message = errorMessage(err);
-        initialized = false;
-        setLastStatus({
-            initialized: false,
-            crawlerEnabled,
-            network,
-            nodeUrl,
-            mode: 'offline',
-            lastError: message,
-            ...topologyStatus
-        });
-        logStartupState('offline', 'schema unavailable');
+        refuseStart('schema unavailable', errorMessage(err), topologyStatus);
         throw err;
     }
 
@@ -301,18 +275,7 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         const db = await cds.connect.to('db');
         await ensureSyncStateSingleton(db);
     } catch (err) {
-        const message = errorMessage(err);
-        initialized = false;
-        setLastStatus({
-            initialized: false,
-            crawlerEnabled,
-            network,
-            nodeUrl,
-            mode: 'offline',
-            lastError: message,
-            ...topologyStatus
-        });
-        logStartupState('offline', 'network/database binding rejected');
+        refuseStart('network/database binding rejected', errorMessage(err), topologyStatus);
         throw err;
     }
 
@@ -330,37 +293,14 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
             onInstanceLeaseLost(holder);
         }, err => log.warn(`Instance lease heartbeat failed: ${errorMessage(err)}`));
     } catch (err) {
-        const message = errorMessage(err);
-        initialized = false;
-        setLastStatus({
-            initialized: false,
-            crawlerEnabled,
-            network,
-            nodeUrl,
-            mode: 'offline',
-            lastError: message,
-            ...topologyStatus
-        });
-        logStartupState('offline', 'instance lease held by another process');
+        refuseStart('instance lease held by another process', errorMessage(err), topologyStatus);
         throw err;
     }
 
-    // The job reconciliation and the crawler find rows by hash, so the stored hashes get one spelling first.
     try {
         await prepareDatabase();
     } catch (err) {
-        const message = errorMessage(err);
-        initialized = false;
-        setLastStatus({
-            initialized: false,
-            crawlerEnabled,
-            network,
-            nodeUrl,
-            mode: 'offline',
-            lastError: message,
-            ...topologyStatus
-        });
-        logStartupState('offline', 'database not prepared');
+        refuseStart('database not prepared', errorMessage(err), topologyStatus);
         throw err;
     }
 
@@ -471,11 +411,12 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
 
     if (crawlerEnabled) {
         try {
-            const start = () => startCrawler(crawlerStartConfig({ crawlerConfig, crawlerNodeUrl }));
+            const startConfig = crawlerStartConfig({ crawlerConfig, crawlerNodeUrl });
+            const start = () => startCrawler(startConfig);
             const openReindex = await pendingReindexHeight(cds.db);
             if (openReindex !== null) {
                 log.warn(`A reindex from ${openReindex} was interrupted. It finishes first, then the crawler starts.`);
-                startReindex(cds.db, openReindex, { stop: async () => true, start })
+                startReindex(cds.db, openReindex, { stop: async () => true, start, emptyIndexStart: emptyIndexStartHeight(startConfig) })
                     .catch(err => log.error(`Interrupted reindex did not finish: ${errorMessage(err)}`));
                 logStartupState('stopped', 'finishing an interrupted reindex');
             } else {

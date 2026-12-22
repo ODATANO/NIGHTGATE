@@ -79,6 +79,7 @@ vi.mock('@sap/cds', async () => {
 });
 
 vi.mock('../../srv/crawler/index', () => ({
+    emptyIndexStartHeight: () => 77,
     startCrawler: mockStartCrawler,
     stopCrawler: mockStopCrawler
 }));
@@ -214,6 +215,7 @@ describe('runtime initialize', () => {
         expect(mockStartCrawler).not.toHaveBeenCalled();
         expect(mockStartReindex.mock.calls[0][1]).toBe(1234);
         const crawler = mockStartReindex.mock.calls[0][2];
+        expect(crawler.emptyIndexStart).toBe(77);
         await expect(crawler.stop()).resolves.toBe(true);
         await crawler.start();
         expect(mockStartCrawler).toHaveBeenCalledTimes(1);

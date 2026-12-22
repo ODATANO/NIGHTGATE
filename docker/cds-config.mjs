@@ -87,9 +87,13 @@ export function postgresKind() {
 }
 
 /** Binds `cds` like the image does: to NIGHTGATE_DB_URL, else to a SQLite file, which must exist.
- *  The file is the first of `positional`, else NIGHTGATE_DB_PATH, else the package's `db/midnight.db`. */
+ *  The file is the first of `positional`, else NIGHTGATE_DB_PATH, else the package's `db/midnight.db`.
+ *  A file in `positional` next to NIGHTGATE_DB_URL is refused: the tool would work on the other database. */
 export function bindDatabase(cds, { positional, env = process.env } = {}) {
     if (String(env.NIGHTGATE_DB_URL ?? '').trim()) {
+        if (positional?.[0]) {
+            throw new Error(`the database file ${positional[0]} is named and NIGHTGATE_DB_URL is set; unset NIGHTGATE_DB_URL to work on the file, or leave the file out to work on PostgreSQL`);
+        }
         cds.env.requires.kinds = { ...(cds.env.requires.kinds ?? {}), postgres: postgresKind() };
         cds.env.requires.db = databaseConfig(env);
         return;
@@ -113,7 +117,12 @@ export function cdsConfig(env = process.env, { dbOnly = false } = {}) {
     return { log, requires };
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || import.meta.url === `file:///${String(process.argv[1]).replace(/\\/g, '/')}`) {
+// True when node was started with this file. Both sides are real file paths, as the module loader resolves them.
+function startedDirectly() {
+    try { return fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); } catch { return false; }
+}
+
+if (startedDirectly()) {
     try {
         process.stdout.write(JSON.stringify(cdsConfig(process.env, { dbOnly: process.argv.includes('--db-only') })) + '\n');
     } catch (e) {

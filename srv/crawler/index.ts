@@ -12,7 +12,7 @@ const NODE_DISCONNECT_MS = 5_000;
 
 export { BlockProcessor } from './BlockProcessor';
 export type { ProcessResult } from './BlockProcessor';
-export { MidnightCrawler } from './Crawler';
+export { MidnightCrawler, emptyIndexStartHeight } from './Crawler';
 export type { CrawlerConfig } from './Crawler';
 
 let activeCrawler: MidnightCrawler | null = null;

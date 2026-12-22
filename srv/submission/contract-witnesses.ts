@@ -2,14 +2,9 @@
 // Contracts without a builder get empty witnesses.
 import {
     buildAttestationVaultWitnesses as buildVaultWitnesses,
-    deriveAttestationSecret as deriveVaultSecret,
-    deriveTokenFactoryIssuerSecret as deriveFactorySecret,
     tokenFactoryWitnesses,
     type BuildWitnessesInput,
     type MerkleProof,
-    type SchemaDescriptor,
-    type SlotOpening,
-    type DocPair,
     type AttestationVaultWitnesses,
     type TokenFactoryWitnesses
 } from '@odatano/contract-kit';
@@ -21,19 +16,9 @@ export type WitnessFactoryInput = BuildWitnessesInput & {
     issuerSecret?: Uint8Array;
 };
 export type MerkleProofBundle = MerkleProof;
-export type SchemaDescriptorWire = SchemaDescriptor;
-export type SlotOpeningWire = SlotOpening;
-export type DocPairBundle = DocPair;
 
-/** 32-byte vault secret for `local_secret_key()`, derived from the seed with a fixed label. */
-export function deriveAttestationSecret(seedBytes: Uint8Array): Uint8Array {
-    return deriveVaultSecret(seedBytes);
-}
-
-/** Issuer secret for the factory. The rule comes from the contract kit, so the txbuilder derives the same bytes. */
-export function deriveTokenFactoryIssuerSecret(seedBytes: Uint8Array): Uint8Array {
-    return deriveFactorySecret(seedBytes);
-}
+// The rules come from the contract kit, so the txbuilder derives the same bytes.
+export { deriveAttestationSecret, deriveTokenFactoryIssuerSecret } from '@odatano/contract-kit';
 
 // Simplify turns the kit's interfaces into plain object types, which fit the string-keyed witness record.
 export function buildAttestationVaultWitnesses(input: WitnessFactoryInput): Types.Simplify<AttestationVaultWitnesses> {

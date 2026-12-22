@@ -24,9 +24,7 @@ function resolveTarget(spec) {
     const candidates = spec.startsWith('@') ? [spec] : [`@odatano/contract-${spec}`, spec];
     const errors = [];
     for (const name of candidates) {
-        for (const from of [process.cwd(), pkgRoot]) {
-            try { return resolveContractPackage(name, from); } catch (e) { errors.push(`${name}: ${e.message}`); }
-        }
+        try { return resolveContractPackage(name, pkgRoot); } catch (e) { errors.push(`${name}: ${e.message}`); }
     }
     console.error(`fetch-contract-keys: '${spec}' is not an installed contract package:\n  ${errors.join('\n  ')}`);
     process.exit(1);

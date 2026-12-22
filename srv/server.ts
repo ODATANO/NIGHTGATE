@@ -52,7 +52,7 @@ cds.on('served', async () => {
     } catch (err) {
         // The server keeps running while NIGHTGATE is offline, so getReadiness() can report it.
         if (err instanceof SchemaNotDeployedError) {
-            log.error(`Nightgate remains offline because its schema is not deployed. ${err.message}`);
+            log.error(`NIGHTGATE remains offline because its schema is not deployed. ${err.message}`);
             return;
         }
         log.error(`initialize() failed: ${errorMessage(err)}`);

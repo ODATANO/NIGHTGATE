@@ -8,14 +8,11 @@ import type * as AddressFormat from '@midnightntwrk/wallet-sdk-address-format';
 import { encodeAddressString, loadAddressFormat, loadSdk, log, parseReceiverAddress, requireFacade, type ReceiverParsed, type WalletSdk } from './context';
 import type { CombinedTokenTransfer, UnprovenTransactionRecipe } from '@midnightntwrk/wallet-sdk-facade';
 import { parseMidnightAddress } from '../../utils/midnight-address';
-import { BALANCE_SYNC_TIMEOUT_MS, SYNC_POLL_MS, countAllNightUtxos, countRegisteredNightUtxos, peekFacadeState, waitForGenuineSync, waitForSyncedStateBounded, withSessionLocks } from './facades';
+import { SYNC_POLL_MS, syncWaitMs, countAllNightUtxos, countRegisteredNightUtxos, peekFacadeState, waitForGenuineSync, waitForSyncedStateBounded, withSessionLocks } from './facades';
 import { type SubmitArgs, captureDustSnapshot, feeOfDiscardedRecipe, provesNotIncluded, revertRecipeBestEffort, submitWithDustGuard } from './submit';
 import { openTx, type FinalizedLedgerTx } from './wallet-tx';
 import { resolveSponsorEntry } from './sponsor';
 import { setTimeout as sleep } from 'node:timers/promises';
-
-/** A build that spends dust needs the strict sync check. A wallet behind the tip spends against roots the node no longer knows. */
-const strictSyncMs = (timeoutMs?: number): number => (timeoutMs && timeoutMs > 0 ? timeoutMs : BALANCE_SYNC_TIMEOUT_MS);
 
 /** The SDK outputs of one payment, to a shielded or an unshielded address. The ttl defaults to ten minutes. */
 async function transferOutputs(
@@ -63,7 +60,7 @@ async function registerDustGeneration({ sessionId, dustReceiverAddress, syncTime
     const entry = requireFacade(sessionId);
 
     log('info', `dust-register: waiting for synced state...`);
-    await waitForGenuineSync(entry, strictSyncMs(syncTimeoutMs), 'dust-register');
+    await waitForGenuineSync(entry, syncWaitMs(syncTimeoutMs), 'dust-register');
     const synced = await waitForSyncedStateBounded(entry, 'dust-register', syncTimeoutMs);
     log('info', `dust-register: synced.`);
 
@@ -208,7 +205,7 @@ async function deregisterDustGeneration({ sessionId, syncTimeoutMs, sponsorSessi
 
     const payer = sponsorEntry ?? entry;
     if (sponsorEntry) log('info', `dust-deregister: fee sponsored by ${sponsorEntry === entry ? 'self' : String(sponsorSessionId).slice(0, 16)}`);
-    await waitForGenuineSync(payer, strictSyncMs(sponsorEntry ? undefined : syncTimeoutMs), sponsorEntry ? 'deregister sponsor' : 'dust-deregister');
+    await waitForGenuineSync(payer, syncWaitMs(sponsorEntry ? undefined : syncTimeoutMs), sponsorEntry ? 'deregister sponsor' : 'dust-deregister');
 
     const verifyingKey = entry.unshieldedKeystore.getPublicKey();
     const signFn = async (payload: Uint8Array) => entry.unshieldedKeystore.signData(payload);
@@ -265,7 +262,7 @@ async function transferToken({ sessionId, receiverAddress, amount, ttlIso, syncT
     const sdk = await loadSdk();
 
     log('info', `transfer: waiting for synced state...`);
-    await waitForGenuineSync(entry, strictSyncMs(syncTimeoutMs), 'transfer');
+    await waitForGenuineSync(entry, syncWaitMs(syncTimeoutMs), 'transfer');
     await waitForSyncedStateBounded(entry, 'transfer', syncTimeoutMs);
     log('info', `transfer: synced.`);
 
@@ -301,7 +298,6 @@ async function transferToken({ sessionId, receiverAddress, amount, ttlIso, syncT
     };
 }
 
-/** Waits while the wallet is still catching up with the chain. */
 /** A wallet's balances as the worker reports them. Amounts are decimal strings in atoms. */
 export interface WalletBalanceSnapshot {
     shieldedNight: string;

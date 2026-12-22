@@ -91,7 +91,7 @@ export function registerHolderDisclosureActions(ctx: Pick<SubmissionContext, 'sr
             const expiresAt = expiry ?? existing?.expiresAt ?? null;
             const fields = {
                 payloadHash, tokenType, registryAddress, grantorUserId, grantorGrantId,
-                contentType: data.contentType ? String(data.contentType).slice(0, 100) : (existing?.contentType ?? (content ? 'text/plain' : null)),
+                contentType: data.contentType || (existing?.contentType ?? (content ? 'text/plain' : null)),
                 // An update keeps the stored content and expiry it does not name.
                 ...(content || !existing ? { contentHashKind: hashKind, content: stored } : {}),
                 expiresAt, isActive: true, revokedAt: null, modifiedAt: now

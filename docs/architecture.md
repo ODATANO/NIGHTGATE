@@ -62,6 +62,9 @@ Worker modules:
 | `cancellation.ts` | lets the main thread cancel a call after its timeout |
 | `revocable-keystore.ts` | a keystore that can drop its key |
 | `bounded-cache.ts` | size-limited cache that drops the least recently used entry |
+| `wallet-configuration.ts` | the wallet build settings, shared with the presync tool |
+| `indexer-subscription.ts` | one-shot reads over the indexer's GraphQL subscriptions |
+| `first-emission.ts` | the first value of an SDK observable, with a timeout |
 
 The worker posts messages with a `kind` on `parentPort`: `ready`, `log`, `state-save`, `save-stats`, `sync-progress`, `submit-intent`, `private-state-rpc`, `rotating` and `rotation-done`.
 

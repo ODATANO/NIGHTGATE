@@ -61,7 +61,7 @@ export const ERROR_CODES = {
     QUERY_NOT_INDEXED: { status: 400, doc: 'A read of a chain table filters or sorts by a column without an index; the message names the columns that have one.' },
     PURE_CIRCUITS_UNAVAILABLE: { status: 404, doc: 'The artifact does not export the pure circuits this operation needs.' },
     TOKEN_FACTORY_UNAVAILABLE: { status: 404, doc: 'No token-factory lineage is registered, or the artifact is not one.' },
-    RUNTIME_UNAVAILABLE: { status: 503, retryable: true, doc: 'The runtime did not start (schema, network or worker); see getRuntimeInfo.' },
+    RUNTIME_UNAVAILABLE: { status: 503, retryable: true, doc: 'Write actions are refused while the server starts, after a failed start, or after it lost the instance lease; see getReadiness.' },
     SCHEMA_NOT_DEPLOYED: { status: 503, doc: 'The database schema is missing tables or columns; run the schema delta.' },
     SESSION_NOT_FOUND: { status: 404, job: true, doc: 'The wallet session does not exist, is inactive or belongs to another user.' },
     SIGNING_KEY_EXPORT_REJECTED: { status: 400, statuses: [400, 404, 409, 500], doc: 'The signing-key export was refused. The status says why: 400 a bad parameter, 404 no signing key for the contract, 409 the session or account holds no key yet, 500 a stored key does not decrypt.' },

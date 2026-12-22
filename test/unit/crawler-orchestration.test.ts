@@ -1158,7 +1158,7 @@ describe('MidnightCrawler orchestration', () => {
             expect(Number((await readSyncState(db)).lastFinalizedHeight)).toBe(10);
         });
 
-        it('ignores live callbacks while catch-up is running and queues blocks while processing', async () => {
+        it('a head during a catch-up is fetched by one more catch-up after it, and a head during a block is queued', async () => {
             let liveCallback: ((header: any) => Promise<void>) | undefined;
             const provider = {
                 subscribeFinalizedHeads: vi.fn().mockImplementation(async (callback: (header: any) => Promise<void>) => {
@@ -1170,18 +1170,26 @@ describe('MidnightCrawler orchestration', () => {
             (crawler as any).db = db;
             (crawler as any).isRunning = true;
 
-            // Spy processLiveBlock so we can prove it's NOT called while catching up.
             const processLiveSpy = vi.spyOn(crawler as any, 'processLiveBlock').mockResolvedValue(undefined);
+            const catchUpSpy = vi.spyOn(crawler as any, 'catchUp').mockResolvedValue(0);
 
             await (crawler as any).subscribeLive();
 
-            // During catch-up, live callbacks are fully ignored.
+            // The running catch-up read its tip before this head, so the head waits for its end.
+            let endCatchUp!: () => void;
             (crawler as any).isCatchingUp = true;
-            await liveCallback!({ number: '0x2', parentHash: '0x1', stateRoot: '', extrinsicsRoot: '', digest: { logs: [] } });
+            (crawler as any).catchUpInFlight = new Promise<number>((resolve) => { endCatchUp = () => resolve(0); });
+            const during = liveCallback!({ number: '0x2', parentHash: '0x1', stateRoot: '', extrinsicsRoot: '', digest: { logs: [] } });
+            expect(catchUpSpy).not.toHaveBeenCalled();
+            (crawler as any).isCatchingUp = false;
+            (crawler as any).catchUpInFlight = null;
+            endCatchUp();
+            await during;
             expect(processLiveSpy).not.toHaveBeenCalled();
+            expect(catchUpSpy).toHaveBeenCalledTimes(1);
+            expect((crawler as any).processing).toBe(false);
 
             // During processing, blocks are queued (not dropped).
-            (crawler as any).isCatchingUp = false;
             (crawler as any).processing = true;
             await liveCallback!({ number: '0x3', parentHash: '0x2', stateRoot: '', extrinsicsRoot: '', digest: { logs: [] } });
             expect((crawler as any).pendingHeights).toContain(3);

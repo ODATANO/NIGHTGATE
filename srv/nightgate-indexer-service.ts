@@ -3,7 +3,7 @@ import { errorMessage } from './utils/errors';
 import { noteCrawlerRunning } from './utils/runtime-state';
 import { resolveNightgateRuntimeConfig, getNightgateConfig, crawlerStartConfig } from './utils/nightgate-config';
 import { ensureSyncStateSingleton } from './utils/sync-state';
-import { isCrawlerRunning, startCrawler, stopCrawler } from './crawler';
+import { emptyIndexStartHeight, isCrawlerRunning, startCrawler, stopCrawler } from './crawler';
 import { pendingReindexHeight, reindexInProgress, startReindex, type ReindexCrawlerControl, type ReindexOutcome } from './crawler/reindex';
 import { configMs } from './utils/config';
 import { SyncState, ReorgLog } from '#cds-models/midnight';
@@ -18,7 +18,7 @@ import {
 import { checkRateClass } from './utils/rate-classes';
 import { normalizeHttpError } from './utils/http-errors';
 import { attachHexInput } from './utils/hex-input';
-import { attachExactNumberAnswers } from './utils/numbers';
+import { attachExactNumberAnswers, nonNegativeInt64 } from './utils/numbers';
 import { attachReadLimits } from './utils/runtime-gate';
 import { buildBoardStatus } from './submission/board-status';
 import { receiptPublicKey } from './submission/receipts';
@@ -157,7 +157,7 @@ export default class NightgateIndexerService extends cds.ApplicationService {
             try {
                 const openReindex = await pendingReindexHeight(this.db);
                 if (openReindex !== null) {
-                    startReindex(this.db, openReindex, { stop: async () => true, start: () => this.startCrawlerNow() })
+                    startReindex(this.db, openReindex, { stop: async () => true, start: () => this.startCrawlerNow(), emptyIndexStart: emptyIndexStartHeight(this.resolveCrawlerStartConfig()) })
                         .catch(err => log.error(`reindex from ${openReindex} failed: ${errorMessage(err)}`));
                     return crawlerReply(false, `A reindex from ${openReindex} is not finished. It finishes first, then the crawler starts.`);
                 }
@@ -172,12 +172,9 @@ export default class NightgateIndexerService extends cds.ApplicationService {
         });
 
         this.on(reindexFromHeight, async (req) => {
-            const { height } = req.data;
-            const requestedHeight = Number(height);
-
-            if (!Number.isInteger(requestedHeight) || requestedHeight < 0) {
-                return req.reject(400, 'height must be a non-negative integer');
-            }
+            // A missing height must not read as 0: that would roll back the whole index.
+            const requestedHeight = nonNegativeInt64(req.data.height);
+            if (requestedHeight === undefined) return req.reject(400, 'height must be a non-negative integer');
             if (reindexInProgress()) return req.reject(409, REINDEX_RUNNING);
             if (crawlerStarting) return req.reject(409, CRAWLER_STARTING);
 
@@ -188,7 +185,8 @@ export default class NightgateIndexerService extends cds.ApplicationService {
                     if (wasRunning) await stopCrawler();
                     return wasRunning;
                 },
-                start: () => this.startCrawlerNow()
+                start: () => this.startCrawlerNow(),
+                emptyIndexStart: emptyIndexStartHeight(this.resolveCrawlerStartConfig())
             };
             const run = startReindex(this.db, requestedHeight, crawler);
             run.catch(() => { /* recorded in SyncState and the log by the reindex */ });

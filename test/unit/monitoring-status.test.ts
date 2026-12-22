@@ -215,7 +215,7 @@ describe('buildReadiness', () => {
             mode: 'offline',
             // The real SchemaNotDeployedError text, path and SQL included.
             lastError:
-                'Nightgate schema is not deployed (or out of date): missing table or column for ' +
+                'NIGHTGATE schema is not deployed (or out of date): missing table or column for ' +
                 "'midnight.WalletSessions (needs columns: label)' in /data/nightgate.db. " +
                 'Underlying error: no such column: $W.label in:\nSELECT json_insert(...) FROM midnight_WalletSessions'
         } as any);
@@ -231,7 +231,7 @@ describe('buildReadiness', () => {
         // path plus the driver's SQL.
         const warnings = (readiness.runtimeWarnings as string[]).join(' ');
         expect(warnings).toContain('schema is not deployed');
-        expect(warnings).toContain('scripts/apply-schema-delta.mjs');
+        expect(warnings).toContain('the server log names the steps');
         expect(warnings).not.toContain('/data/nightgate.db');
         expect(warnings).not.toContain('SELECT');
         expect(warnings).not.toContain('label');

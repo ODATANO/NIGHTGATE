@@ -78,6 +78,14 @@ describe('sponsor pool', () => {
         expect(pickFreeSponsor(['sp-a'], Date.now() + 61_000)).toBe('sp-a');
     });
 
+    it('a pause leaves a held sponsor held: only its holder releases it', async () => {
+        expect(await acquireSponsor(['sp-a'], 0)).toBe('sp-a');
+        benchSponsor('sp-a', 1);
+        expect(pickFreeSponsor(['sp-a'], Date.now() + 1000)).toBeNull();
+        releaseSponsor('sp-a');
+        expect(pickFreeSponsor(['sp-a'], Date.now() + 1000)).toBe('sp-a');
+    });
+
     it('the sentinel is a RESERVED UUID (every carrying surface is Edm.Guid)', () => {
         expect(PLATFORM_POOL_SENTINEL).toBe('00000000-0000-0000-0000-706f6f6c0000');
         expect(PLATFORM_POOL_SENTINEL).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);

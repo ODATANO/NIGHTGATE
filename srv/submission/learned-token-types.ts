@@ -4,10 +4,9 @@ import cds from '@sap/cds';
 import { LearnedTokenTypes, type LearnedTokenType } from '#cds-models/midnight';
 import { withKeyedLock } from '../utils/keyed-lock';
 import { runWithoutAmbientTx } from './background-jobs';
-import { HEX64_RE } from '../utils/hex';
 import { errorMessage } from '../utils/errors';
 import { countOf, type DbRunner } from '../utils/db-types';
-import { bareHex } from '../utils/hex-patterns';
+import { HEX64_RE, bareHex } from '../utils/hex-patterns';
 
 const log = cds.log('nightgate:learned-token-types');
 const { SELECT, INSERT } = cds.ql;

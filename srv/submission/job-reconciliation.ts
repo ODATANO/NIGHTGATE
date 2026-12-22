@@ -228,8 +228,8 @@ export const BROADCAST_UNCONFIRMED = 'BROADCAST_UNCONFIRMED';
 /** Final error code once the indexer is past the transaction's ttl and still does not know it. */
 export const BROADCAST_NOT_INCLUDED = 'BROADCAST_NOT_INCLUDED';
 
-/** For rows without a stored ttl. The longest ttl any send path sets. */
-const LEGACY_BROADCAST_TTL_MS = 60 * 60 * 1000;
+/** For a send without a stored ttl, as every wallet job is. The ledger refuses a ttl further ahead than this. */
+const LONGEST_BROADCAST_TTL_MS = 60 * 60 * 1000;
 
 // Marks a job never included once the indexer that reported it missing is past its ttl plus a margin. A parked job fails.
 // Only that indexer's tip counts. A lagging replica must not turn a landed transaction into a lost one, or the caller would pay twice.
@@ -243,7 +243,7 @@ async function finalizeLostBroadcast(
     const reservation = coordinates.deployReservation;
     const recorded = coordinates.ttl ? Date.parse(coordinates.ttl) : NaN;
     const submittedAt = Date.parse(String(submission?.submittedAt ?? job.submittedAt ?? ''));
-    const ttlMs = Number.isFinite(recorded) ? recorded : Number.isFinite(submittedAt) ? submittedAt + LEGACY_BROADCAST_TTL_MS : NaN;
+    const ttlMs = Number.isFinite(recorded) ? recorded : Number.isFinite(submittedAt) ? submittedAt + LONGEST_BROADCAST_TTL_MS : NaN;
     if (!Number.isFinite(ttlMs)) return 0;
     const margin = configMs('NIGHTGATE_BROADCAST_EXPIRY_MARGIN_MS');
     if (tipMs <= ttlMs + margin) return 0;
@@ -457,7 +457,9 @@ export async function reconcileBackgroundJobs(existingDb?: DbRunner): Promise<nu
 
     for (const job of page.rows) {
         const children = await db.run(SELECT.from(BackgroundJobs).where({ parentJobId: job.ID }));
-        if (children.length > 0 && children.every(child => child.status === 'succeeded')) {
+        // A workflow parked without any step did nothing, so it runs again like one whose steps all succeeded.
+        const untouched = children.length === 0 && !job.txId && !job.txHash;
+        if (untouched || (children.length > 0 && children.every(child => child.status === 'succeeded'))) {
             const requeued = affectedRows(await withLockContentionRetry(`requeueReconciledParent(${job.ID})`, () => db.run(
                 UPDATE.entity(BackgroundJobs).set({
                     status: 'pending', errorCode: null, errorMessage: null,
@@ -466,7 +468,7 @@ export async function reconcileBackgroundJobs(existingDb?: DbRunner): Promise<nu
             )));
             resolved += requeued;
             if (requeued === 1) {
-                cds.log('nightgate').info(`${job.kind} job ${job.ID}: parked as ${job.errorCode ?? 'unknown'}, its ${children.length} step(s) succeeded, the workflow runs again from them`);
+                cds.log('nightgate').info(`${job.kind} job ${job.ID}: parked as ${job.errorCode ?? 'unknown'}, ${untouched ? 'it has no step, the workflow runs again' : `its ${children.length} step(s) succeeded, the workflow runs again from them`}`);
             }
             continue;
         }

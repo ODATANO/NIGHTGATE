@@ -16,7 +16,6 @@ import { storedChainSegments } from './submission/job-reconciliation';
 import { holdUntil, waiterPool } from './utils/long-poll';
 import { contractStateAt, ledgerParametersAt, IndexerBudgetExhausted, IndexerBehind, IndexerUnavailable, type ContractStateFetcher, type FetchedContractState, type LedgerParametersFetcher } from './crawler/contract-state';
 import { fetchContractState, fetchLedgerParameters } from './crawler/indexer-supplement';
-import { normalizeIdentifier } from './crawler/transaction-identifiers';
 import { parseJsonStringList } from './utils/json-list';
 import { readCapBinary } from './crawler/cap-binary';
 import { extractLedgerPayload } from './crawler/ledger-payload';
@@ -117,7 +116,7 @@ async function indexedTxIdOf(db: cds.DatabaseService, txHash: string | null | un
 
 /** The ledger hash of a job stored with its identifier alone, from the local index. Null when the index does not have the transaction. */
 async function indexedHashOf(db: cds.DatabaseService, txId: string | null | undefined): Promise<string | null> {
-    const value = normalizeIdentifier(String(txId ?? ''));
+    const value = bareHex(txId);
     if (!HEX_RE.test(value)) return null;
     return (await locateByTxId(db, value))?.txHash ?? null;
 }

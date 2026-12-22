@@ -3,10 +3,10 @@ import crypto from 'node:crypto';
 import { deriveRawTokenType, TokenTypeError } from '../token-type';
 import { TOKEN_FACTORY_REF, TOKEN_FACTORY_MINT_CIRCUIT, TOKEN_FACTORY_BURN_CIRCUIT, parseFactoryTokenName, parseFactoryMintAmount } from '../token-factory';
 import { startJob } from '../background-jobs';
-import { HEX64_RE } from '../../utils/hex';
-import { bareHex } from '../../utils/hex-patterns';
+import { HEX64_RE, bareHex } from '../../utils/hex-patterns';
 import { configString } from '../../utils/config';
 import { PLATFORM_POOL_SENTINEL } from '../sponsor-pool';
+import { contractOutsideGrant } from '../../sessions/agent-grants';
 
 import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, takeValueBudget, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
@@ -19,6 +19,9 @@ function factoryAddressFor(req: Request, raw: unknown): string | undefined {
     const address = bareHex(raw ?? configString('NIGHTGATE_TOKEN_FACTORY_CONTRACT'));
     if (!address) { req.reject(400, 'contractAddress is required (a token-factory deployment; NIGHTGATE_TOKEN_FACTORY_CONTRACT sets the default)'); return undefined; }
     if (!HEX64_RE.test(address)) { req.reject(400, 'contractAddress must be 64 hex characters'); return undefined; }
+    // The grant check before the handler sees only an address the request names, not the instance default.
+    const outside = req.agentGrant && contractOutsideGrant(req.agentGrant.allowedContracts, address);
+    if (outside) { req.reject(403, outside); return undefined; }
     return address;
 }
 

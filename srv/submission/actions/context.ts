@@ -6,14 +6,14 @@ import { attesterIdForSession, SessionNotFoundError, type WalletMaterialFactory 
 import { resolveFeeSponsor, type ResolvedFeeSponsor } from '../fee-sponsor';
 import { loadCircuitArgTypes } from '../arg-coercion';
 import { resolveNightgateRuntimeConfig, type NightgateNetwork, isNightgateNetwork, getNightgateConfig } from '../../utils/nightgate-config';
-import { type ContractProvidersConfig } from '../../midnight/providers';
+import type { WalletMaterial } from '../../midnight/providers';
 import { startJob } from '../background-jobs';
 import { reindexDisclosuresForContract } from '../disclosure-indexer';
 import { readAttestationStateForContract } from '../attestation-state';
 import { vaultRef, vaultDims, contractProvidersConfigFromEnv, contractProvidersConfigForNetwork } from '../verify-state';
 import { readPredicateStateForContract } from '../predicate-state';
 import { loadPureCircuitsFromRegistry } from '../document-proof';
-import { DisclosureGrants, type BackgroundJob, type PredicateAttestation } from '#cds-models/midnight';
+import { DisclosureGrants, type BackgroundJob, type DisclosureGrant, type PredicateAttestation } from '#cds-models/midnight';
 import { configMs } from '../../utils/config';
 import type { DbRunner } from '../../utils/db-types';
 import type { TokenFactoryOps } from '../token-factory';
@@ -113,16 +113,31 @@ export function createStateVerifiers(deps: Pick<SubmissionDeps, 'contractResolve
 
 export type StateVerifiers = ReturnType<typeof createStateVerifiers>;
 
+/** The stored command of a `reindexDisclosures` job. `startJob` adds the digest of the artifact. */
+interface ReindexDisclosuresCommand {
+    op: 'reindexDisclosures';
+    contractAddress: string;
+    contractName: string;
+    atHeight: number | null;
+    artifactDigest?: string;
+}
+
+function isReindexDisclosuresCommand(raw: unknown): raw is ReindexDisclosuresCommand {
+    return typeof raw === 'object' && raw !== null && 'op' in raw && raw.op === 'reindexDisclosures'
+        && 'contractAddress' in raw && typeof raw.contractAddress === 'string'
+        && 'contractName' in raw && typeof raw.contractName === 'string';
+}
+
 /** Keeps the DisclosureGrants table in line with the chain after a grant or revoke lands. */
 export function createDisclosureProjection(deps: Pick<SubmissionDeps, 'db' | 'contractResolver' | 'disclosureReindexer'>) {
     const { db, contractResolver, disclosureReindexer } = deps;
 
     /** `isActive` is not set here. The reindex reads it from the ledger right after. */
-    function confirmedDisclosureLevel(level: number, txHash: string | null, changedAt: string, landedHeight: number | null): Record<string, unknown> {
+    function confirmedDisclosureLevel(level: number, txHash: string | null, changedAt: string, landedHeight: number | null): Partial<DisclosureGrant> {
         return { level, pendingLevel: null, grantedTxHash: txHash, revokedTxHash: null, modifiedAt: changedAt, ...heightStamp(landedHeight) };
     }
 
-    function heightStamp(height: number | null): Record<string, unknown> {
+    function heightStamp(height: number | null): Partial<DisclosureGrant> {
         return Number.isInteger(height) && (height as number) >= 0 ? { changedAtHeight: height } : {};
     }
 
@@ -175,16 +190,15 @@ export function createDisclosureProjection(deps: Pick<SubmissionDeps, 'db' | 'co
                 grantId: origin.grantId ?? undefined,
                 commandVersion: 1,
                 encryptCommand: false,
-                command: { op: 'reindexDisclosures', contractAddress, contractName, atHeight }
+                command: { op: 'reindexDisclosures', contractAddress, contractName, atHeight } satisfies ReindexDisclosuresCommand
             });
         } catch (err) {
             cds.log('nightgate').error(`could not queue the reindexDisclosures retry for ${contractAddress.slice(0, 16)}; run reindexDisclosures by hand: ${errorMessage(err).slice(0, 200)}`);
         }
     }
 
-    async function executeReindexDisclosures(raw: unknown, job: BackgroundJob): Promise<unknown> {
-        const command = raw as { op: string; contractAddress: string; contractName: string; atHeight: number | null; artifactDigest?: string };
-        if (!command || command.op !== 'reindexDisclosures') throw new Error(`Persisted command operation '${command?.op}' is incompatible with ${job.kind}`);
+    async function executeReindexDisclosures(command: unknown, job: BackgroundJob): Promise<unknown> {
+        if (!isReindexDisclosuresCommand(command)) throw new Error(`Persisted command of job ${job.ID} is no reindexDisclosures command`);
         const resolved = await contractResolver(command.contractName, command.artifactDigest, { stateRead: true });
         const windowMs = configMs('NIGHTGATE_DISCLOSURE_REINDEX_RETRY_MS');
         const startedAt = Date.now();
@@ -231,27 +245,12 @@ export function createSubmissionSupport(deps: Pick<SubmissionDeps, 'db' | 'attes
         return attesterId;
     }
 
-    function buildSubmitterDeps(
-        db: DbRunner,
-        resolved: ResolvedContract,
-        wallet: import('../../midnight/providers').WalletMaterial,
-        sponsorAccountId?: string
-    ): TransactionSubmitterDeps {
-        const nightgateConfig = getNightgateConfig();
-        const { network, submissionEndpoints } = resolveNightgateRuntimeConfig(nightgateConfig);
-
-        const contractProvidersConfig: ContractProvidersConfig = {
-            indexerHttpUrl: submissionEndpoints.indexerHttpUrl,
-            indexerWsUrl: submissionEndpoints.indexerWsUrl,
-            proofServerUrl: submissionEndpoints.proofServerUrl,
-            zkConfigPath: resolved.zkConfigPath
-        };
-
+    function buildSubmitterDeps(resolved: ResolvedContract, wallet: WalletMaterial, sponsorAccountId?: string): TransactionSubmitterDeps {
         return {
-            contractProvidersConfig,
+            contractProvidersConfig: contractProvidersConfigFromEnv(resolved.zkConfigPath),
             walletMaterial: wallet,
             db,
-            network: network as NightgateNetwork,
+            network: resolveNightgateRuntimeConfig(getNightgateConfig()).network,
             sponsorAccountId
         };
     }

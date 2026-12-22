@@ -3,7 +3,7 @@
 import { test, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import cds from '@sap/cds';
 import {
-    registerBackgroundJobProcessor, reclaimExpiredLeases, getJobById,
+    registerBackgroundJobProcessor, declareJobKind, reclaimExpiredLeases, getJobById,
     recoverInterruptedJobs, dropPendingJobsForClosedSessions,
     __pollOnceForTests, __dispatchedJobIdsForTests, __resetForTests
 } from '../../srv/submission/background-jobs';
@@ -141,6 +141,7 @@ test('a restart counts as an attempt: a running job is queued again, and after t
 });
 
 test('the cleanup after a restart parks a workflow whose step is done or on chain, and fails the rest', async () => {
+    declareJobKind('proveFieldPredicate', declaredJobKindTraits('proveFieldPredicate'));
     const queued: Partial<BackgroundJob> = { status: 'pending', leaseOwner: null, startedAt: null, heartbeatAt: null, sessionId: 'closed' };
     await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(
         row('parent-step-done', { ...queued, kind: 'proveFieldPredicate' }),
@@ -149,13 +150,16 @@ test('the cleanup after a restart parks a workflow whose step is done or on chai
         row('step-on-chain', { ...queued, status: 'reconciliation_required', txId: 'id-3', parentJobId: 'parent-step-on-chain' }),
         row('parent-nothing-ran', { ...queued, kind: 'proveFieldPredicate' }),
         row('step-not-started', { ...queued, parentJobId: 'parent-nothing-ran' }),
+        // No workflow, so nothing would take it out of the parked state: it fails even with a step done.
+        row('plain-job', queued),
+        row('step-of-plain-job', { ...queued, status: 'succeeded', parentJobId: 'plain-job' }),
         row('other-session', { ...queued, sessionId: 'open' })
     ));
-    expect(await dropPendingJobsForClosedSessions(['closed'])).toBe(2);
+    expect(await dropPendingJobsForClosedSessions(['closed'])).toBe(3);
     for (const id of ['parent-step-done', 'parent-step-on-chain']) {
         expect(await statusOf(id)).toEqual({ status: 'reconciliation_required', attempt: 1, errorCode: 'CHILD_RECONCILIATION_REQUIRED', leaseOwner: null });
     }
-    for (const id of ['parent-nothing-ran', 'step-not-started']) {
+    for (const id of ['parent-nothing-ran', 'step-not-started', 'plain-job']) {
         expect(await statusOf(id)).toMatchObject({ status: 'failed', errorCode: 'PROCESS_RESTART_SESSION_CLOSED' });
     }
     expect((await statusOf('step-done')).status).toBe('succeeded');

@@ -175,7 +175,7 @@ export function connect(opts) {
         const parts = [];
         for (const [key, value] of Object.entries(params)) {
             if (value === undefined || value === null || value === '') continue;
-            parts.push(`${key}=${odataLiteral(value)}`);
+            parts.push(`${key}=${encodeURIComponent(odataLiteral(value))}`);
         }
         return request('GET', `${service}/${name}(${parts.join(',')})`);
     }

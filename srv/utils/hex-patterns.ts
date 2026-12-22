@@ -13,7 +13,7 @@ export const HEX_RE = /^[0-9a-f]+$/;
 export const HEX_ANY_CASE_RE = /^[0-9a-fA-F]+$/;
 
 /** A 64-byte BIP39 seed: 128 hex characters in either case. */
-export const SEED_HEX_RE = /^[0-9a-fA-F]{128}$/;
+const SEED_HEX_RE = /^[0-9a-fA-F]{128}$/;
 
 /** Throws unless `seedHex` is a 64-byte BIP39 seed. `label` names the caller in the message. */
 export function assertSeedHex(seedHex: unknown, label?: string): asserts seedHex is string {

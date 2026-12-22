@@ -190,6 +190,20 @@ test('logs one line per parked workflow that runs again from its steps or fails 
     });
 });
 
+test('a workflow parked without any step runs again, since nothing of it is on chain', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows(
+        { ID: 'wf-none', kind: 'proveFieldPredicate', status: 'reconciliation_required', errorCode: 'CHILD_RECONCILIATION_REQUIRED' }
+    )));
+    const info = vi.spyOn(cds.log('nightgate'), 'info').mockImplementation(() => {});
+
+    expect(await reconcileBackgroundJobs(db)).toBe(1);
+
+    const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.includes('parked as'));
+    info.mockRestore();
+    expect(lines).toEqual(['proveFieldPredicate job wf-none: parked as CHILD_RECONCILIATION_REQUIRED, it has no step, the workflow runs again']);
+    expect(await db.run(cds.ql.SELECT.one.from(BackgroundJobs).columns('status', 'errorCode').where({ ID: 'wf-none' }))).toEqual({ status: 'pending', errorCode: null });
+});
+
 test('reconcile-by-identifier also finalizes the attempt PendingSubmissions row and rebuilds the typed result from it', async () => {
     await db.run(cds.ql.DELETE.from(PendingSubmissions));
     await db.run(cds.ql.INSERT.into(PendingSubmissions).entries(

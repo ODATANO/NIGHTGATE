@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Moves the database to the chain its node serves, after that chain was started again. Without --apply it only reports.
-// Run: node scripts/adopt-chain.mjs [--apply]. Stop the server before --apply. Exit 0 means the database is on the node's chain.
+// Run: node scripts/adopt-chain.mjs [--apply] [sqlite-file]. Stop the server before --apply. Exit 0: on the node's chain, or the node is behind the index and showed no other block.
 // Env: the server's NIGHTGATE_NODE_URL or NIGHTGATE_CRAWLER_NODE_URL, and NIGHTGATE_DB_URL or NIGHTGATE_DB_PATH.
 
 import { createRequire } from 'node:module';

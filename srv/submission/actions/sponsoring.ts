@@ -12,7 +12,7 @@ import { NightgateError, isNightgateError, errorMessage } from '../../utils/erro
 import { walletDescribeSwapHalf, walletDescribeTransaction, walletDescribeTransfer } from '../../midnight/wallet-worker-client';
 import { transactionBytesOf } from '../../utils/offer-file';
 import { expireSwapOffers, isSwapOfferOpen, loadSwapOffer, effectiveSwapOfferStatus } from '../swap-offers';
-import { HEX64_RE } from '../../utils/hex';
+import { HEX64_RE } from '../../utils/hex-patterns';
 import type { SubmissionContext } from './context';
 import cds, { type Request } from '@sap/cds';
 import { BackgroundJobs } from '#cds-models/midnight';

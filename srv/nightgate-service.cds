@@ -102,7 +102,7 @@ service NightgateService {
         remaining     : Integer;
     }
 
-    /** Most atoms of one token type a grant may move per UTC day through sponsored swaps, transfers and mints. */
+    /** Most atoms of one token type a grant may move per UTC day through swaps, transfers, mints and burns. */
     type ValueBudget {
         tokenType : Hex64;
         amount    : BigInt; // atoms
@@ -227,8 +227,8 @@ service NightgateService {
     /** Checks a hash against a recorded document. A mismatch or a record not yet on chain gives `verified: false`. */
     function verifyDocument(anchorId: UUID,
                             payloadHash: Hex64,
-                            contractAddress: HexEncoded, // optional; needed only for rows without a stored contract
-                            contractName: String // optional, default 'attestation-vault'
+                            contractAddress: HexEncoded, // optional; must equal the contract recorded with the document
+                            contractName: String // optional; must equal the artifact recorded with the document
     )                                                                         returns {
         verified       : Boolean not null;
         included       : Boolean not null;
@@ -652,7 +652,7 @@ service NightgateService {
      * `bindingInput` depends on the server setting `cds.requires.nightgate.granteeBinding`.
      * It is the wallet's coin public key for 'wallet' (default), a DID for 'did', or the 64 hex id for 'custom'. */
     action   registerGranteeIdentity(bindingInput: String,
-                                     scope: String // optional, default a global link
+                                     scope: String(500) // optional, default a global link
     )                                                                         returns {
         ID          : UUID;
         granteeId   : HexEncoded;
@@ -823,7 +823,7 @@ service NightgateService {
                                       tokenType: Hex64,
                                       registryAddress: HexEncoded,
                                       content: LargeString, // optional
-                                      contentType: String, // optional, default 'text/plain'
+                                      contentType: String(100), // optional, default 'text/plain'
                                       expiresAt: Timestamp // optional
     )                                                                         returns {
         holderGrantId   : UUID;
@@ -865,7 +865,7 @@ service NightgateService {
      * Calls to the same circuit have no fixed order among themselves.
      * If only part of the transaction succeeds on chain, the job fails. */
     action   submitContractCallBatch(contractAddress: HexEncoded,
-                                     calls: LargeString, // JSON array of { circuit, args }
+                                     calls: LargeString, // JSON array of { circuit, args, merkleProof? }
                                      contractName: String,
                                      sessionId: UUID,
                                      idempotencyKey: String, // optional
@@ -1146,7 +1146,7 @@ service NightgateService {
         envelopeJson : LargeString;
     };
 
-    /** The caller's agent grants. Their lists come back from the create and update actions, their use from getGrantUsage. */
+    /** The caller's agent grants. Their lists come back from the create actions, their use from getGrantUsage. */
     @readonly
     entity AgentGrants           as
         projection on midnight.AgentGrants

@@ -9,7 +9,7 @@ import { isCallNotAppliedFailure } from './sponsor-pool';
 import { configMs } from '../utils/config';
 import { affectedRows, type TxCapableDb } from '../utils/db-types';
 import { jobKindTraits, executePersistedCommand, kindsWithoutProcessor, registeredProcessors } from './job-registry';
-import { WorkflowReconciliationRequiredError, MAX_REQUEUES, WORKFLOW_FINISHES_FROM_STEPS, closeUnannouncedAttempts, hasCompletedChild, workflowWithCompletedStep, runWithoutAmbientTx, getJobById, markRunning, markSucceeded, markFailed, markReconciliationRequired, startLeaseHeartbeat, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
+import { WorkflowReconciliationRequiredError, MAX_REQUEUES, WORKFLOW_FINISHES_FROM_STEPS, closeUnannouncedAttempts, workflowWithCompletedStep, runWithoutAmbientTx, getJobById, markRunning, markSucceeded, markFailed, markReconciliationRequired, startLeaseHeartbeat, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
 import { BROADCAST_UNCONFIRMED, BROADCAST_NOT_INCLUDED, markChainFailureAfterBroadcast, settleRejectedSponsorAttempts, triggerChainConfirmPass, reconcileBackgroundJobs, refreshSucceededChainOutcomes, SCAN_PAGE_SIZE } from './job-reconciliation';
 import { errorMessage } from '../utils/errors';
 import { afterLockAttempts, runInOneTransaction, withLockContentionRetry } from './db-write-retry';
@@ -154,7 +154,7 @@ function dispatchJob(jobId: string, kind: string): void {
                         // A failed job frees its idempotency key. A job with something on chain must keep it, so it is parked and settled from the chain.
                         if (current?.txId) {
                             await markReconciliationRequired(jobId, { code: 'RESULT_PERSIST_FAILED', message: `${lost} The reconciler settles it from the indexer by ${current.txId}.` });
-                        } else if (await hasCompletedChild(jobId)) {
+                        } else if (await workflowWithCompletedStep(row)) {
                             await markReconciliationRequired(jobId, { code: 'CHILD_RECONCILIATION_REQUIRED', message: `${lost} Its steps are done; the workflow finishes from them.` });
                         } else {
                             await markFailed(jobId, { code: 'RESULT_PERSIST_FAILED', message: `${lost} The job announced no transaction, so nothing of it is on chain; submit the action again.` });

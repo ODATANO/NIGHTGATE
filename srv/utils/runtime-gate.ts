@@ -38,7 +38,9 @@ export function runtimeUnavailableReason(state: RuntimeState = readRuntimeState(
     if (state.initialized && state.mode !== 'offline') return null;
     if (state.mode === 'offline') {
         // The startup error goes to the log and the admin status, never into the response.
-        return 'NIGHTGATE runtime is offline after a failed startup; write actions are refused until it restarts';
+        return state.crawlerOnly
+            ? 'NIGHTGATE runtime is offline because the crawler did not start; write actions are refused until resumeCrawler succeeds'
+            : 'NIGHTGATE runtime is offline after a failed startup; write actions are refused until it restarts';
     }
     if (process.env.SKIP_AUTO_INIT === 'true') return null;
     return 'NIGHTGATE runtime has not completed startup in this process; retry shortly';

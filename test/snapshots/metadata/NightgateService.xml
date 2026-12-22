@@ -1395,7 +1395,7 @@
       </Action>
       <Action Name="registerGranteeIdentity" IsBound="false">
         <Parameter Name="bindingInput" Type="Edm.String"/>
-        <Parameter Name="scope" Type="Edm.String"/>
+        <Parameter Name="scope" Type="Edm.String" MaxLength="500"/>
         <ReturnType Type="NightgateService.return_NightgateService_registerGranteeIdentity"/>
       </Action>
       <Action Name="deployContract" IsBound="false">
@@ -1480,7 +1480,7 @@
         <Parameter Name="tokenType" Type="Edm.String"/>
         <Parameter Name="registryAddress" Type="Edm.String" MaxLength="512"/>
         <Parameter Name="content" Type="Edm.String"/>
-        <Parameter Name="contentType" Type="Edm.String"/>
+        <Parameter Name="contentType" Type="Edm.String" MaxLength="100"/>
         <Parameter Name="expiresAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <ReturnType Type="NightgateService.return_NightgateService_grantDisclosureToHolders"/>
       </Action>

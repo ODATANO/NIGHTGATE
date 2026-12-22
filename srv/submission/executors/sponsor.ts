@@ -267,6 +267,7 @@ export function createSponsorExecutors(ctx: Pick<SubmissionContext, 'db'>) {
                         throw e; // would fail the same way with every sponsor
                     }
                     // Pause this sponsor so the next job skips it too.
+                    releaseSponsor(sessionId);
                     benchSponsor(sessionId, cooldownMs);
                     cds.log('nightgate').warn(`sponsor ${sessionId.slice(0, 8)} failed over (${errorMessage(e).slice(0, 120)})`);
                     candidates = candidates.filter(c => c !== sessionId);

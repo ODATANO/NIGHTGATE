@@ -69,6 +69,7 @@ export function agentOutputProducedAt(contentType: string | null | undefined, me
 }
 
 async function recordedProducedAt(sessionId: string, idempotencyKey: string, userId: string | undefined): Promise<string | null> {
+    const { SELECT } = cds.ql;
     const job: BackgroundJob | null | undefined = await cds.db.run(
         SELECT.one.from(BackgroundJobs).columns('request')
             .where({ sessionId, kind: 'anchorDocument', idempotencyKey, requestedBy: userId ?? null })

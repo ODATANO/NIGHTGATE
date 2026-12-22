@@ -45,6 +45,10 @@ const nodeUrl = cfg.nodeUrl ?? DEFAULT_NODE_URLS[network];
 if (!nodeUrl) { console.error(`no node URL for network '${network}': set nodeUrl in the config`); process.exit(2); }
 if (!indexerHttpUrl || !indexerWsUrl) { console.error(`no indexer URL for network '${network}'`); process.exit(2); }
 if (!Array.isArray(cfg.wallets) || cfg.wallets.length === 0) { console.error('wallets.json: "wallets" must be a non-empty list'); process.exit(2); }
+if (ONLY && !cfg.wallets.some(w => w.label === ONLY)) {
+    console.error(`--only ${ONLY}: no wallet with this label; the config has ${cfg.wallets.map(w => w.label).join(', ')}`);
+    process.exit(2);
+}
 
 const sdkVersion = getWalletSdkVersion();
 const log = (m) => console.log(`${new Date().toISOString()} ${m}`);

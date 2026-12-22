@@ -748,6 +748,17 @@ describe('a read function a query replaces', () => {
     });
 });
 
+describe('a text parameter of a function, encoded for the URL', () => {
+    it('reaches the handler with the characters a URL reserves', async () => {
+        const anchorId = '00000000-0000-4000-8000-000000000009';
+        const contractName = encodeURIComponent("'a#b 50%/c?&d=e'");
+        const res = await cap.GET(`${API}/verifyDocument(anchorId='${anchorId}',payloadHash='${'ab'.repeat(32)}',contractName=${contractName})`)
+            .catch((e: any) => e.response ?? e);
+        expect(res.status).toBe(404);
+        expect(res.data.error.message).toBe(`Document ${anchorId} not found`);
+    });
+});
+
 describe('read-only enforcement', () => {
     it('rejects writes to blockchain entities over OData', async () => {
         await expect(
@@ -789,7 +800,7 @@ describe('BackgroundJobs idempotency constraint', () => {
 
     // startJob's path for the loser of a concurrent insert: on the pinned runner the colliding INSERT fails inside a savepoint,
     // ROLLBACK TO undoes only that insert, and the transaction still reads the winner and commits. SQLite never aborts on a
-    // constraint error, so scripts/test-postgres-idempotency.mjs runs the two-transaction case on PostgreSQL.
+    // constraint error, so `npm run integration:postgres` runs the two-transaction case on PostgreSQL.
     it('isolates a unique violation inside the pinned savepoint and keeps the tx usable', async () => {
         const key = 'pin-collision';
         const winnerId = cds.utils.uuid();

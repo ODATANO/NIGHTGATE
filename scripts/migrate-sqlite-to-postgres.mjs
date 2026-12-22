@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Copies a NIGHTGATE SQLite database into a deployed, empty PostgreSQL. Stop every writer first; a row-count mismatch exits 1.
+// Copies a NIGHTGATE SQLite database into a deployed, empty PostgreSQL. Stop the server first: the copy refuses a source a server still holds.
+// A row-count mismatch exits 1.
 // Run: node scripts/migrate-sqlite-to-postgres.mjs --from /data/nightgate.db --to postgres://user:pw@host:5432/db [--dry-run] [--force] [--ignore-unknown] [--batch 500]
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
-import { arg } from './lib/operator-tool.mjs';
+import { arg, serverStillRunning } from './lib/operator-tool.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -24,7 +25,10 @@ bindDatabase(cds, { env: { NIGHTGATE_DB_URL: TO } });
 
 const Database = require('better-sqlite3');
 const src = new Database(FROM, { readonly: true });
+// One read transaction, so the counts and the copy see the same rows.
+src.exec('BEGIN');
 const srcTables = new Set(src.prepare("select name from sqlite_master where type='table'").all().map(r => r.name));
+const snapshotAt = Date.now(); // the first read above fixed what this transaction sees
 
 const model = await cds.load('*');
 cds.model = cds.compile.for.nodejs(model);
@@ -81,7 +85,11 @@ try {
     process.exit(1);
 }
 if (old.length > 0) { console.error(describeOldStoredFormats(old)); process.exit(1); }
-if (DRY) { console.log('dry run, no rows copied'); process.exit(0); }
+const lease = srcTables.has('midnight_InstanceLeases')
+    ? src.prepare("select instanceId, heartbeatAt from midnight_InstanceLeases where role = 'background'").get()
+    : undefined;
+const running = serverStillRunning(lease, require('../srv/utils/config.js').configMs('NIGHTGATE_INSTANCE_LEASE_TTL_MS'), snapshotAt);
+if (running) console.error(running);
 
 // The SyncState singleton is written by every server boot (network binding),
 // so a target that has only run once holds one row: it is REPLACED by the
@@ -92,6 +100,9 @@ if (nonEmpty.length && !FORCE) {
     console.error(`target is not empty (${nonEmpty.map(p => p.table).join(', ')}); migrate into a freshly deployed database, or pass --force to append anyway`);
     process.exit(1);
 }
+if (DRY) { console.log('dry run, no rows copied'); process.exit(0); }
+// Rows the server writes after this point would be missing in the target.
+if (running) process.exit(1);
 for (const p of plan) {
     if (SINGLETONS.has(p.entity) && (p.target ?? 0) > 0 && (p.source ?? 0) > 0) {
         await cds.tx(async tx => { await tx.run(DELETE.from(p.entity)); });

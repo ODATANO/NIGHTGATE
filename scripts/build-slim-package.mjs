@@ -42,8 +42,6 @@ const FILES = [
     { path: 'src/browser/witnesses.mjs' },
     { path: 'src/browser/witnesses.d.ts' },
     { path: 'src/browser/witnesses.d.mts' },
-    { path: 'src/browser/hex.mjs' },
-    { path: 'src/browser/hex.d.mts' },
     { path: 'src/browser/private-state.mjs' },
     { path: 'src/browser/providers.mjs' },
     { path: 'src/browser/providers.d.mts' },

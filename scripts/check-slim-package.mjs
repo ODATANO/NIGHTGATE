@@ -87,12 +87,12 @@ async function main() {
     const dirty = [];
     for (const f of sources) {
         const text = await readFile(f, 'utf8');
-        if (/(from|require\()\s*['"]@sap\/cds/.test(text)) dirty.push(`${relative(PKG_DIR, f)} imports @sap/cds`);
-        if (/(from|require\()\s*['"]@odatano\/nightgate(?!-tx)/.test(text)) dirty.push(`${relative(PKG_DIR, f)} imports @odatano/nightgate`);
+        if (/(from|require\(|import\()\s*['"]@sap\/cds/.test(text)) dirty.push(`${relative(PKG_DIR, f)} imports @sap/cds`);
+        if (/(from|require\(|import\()\s*['"]@odatano\/nightgate(?!-tx)/.test(text)) dirty.push(`${relative(PKG_DIR, f)} imports @odatano/nightgate`);
         if (/@odatano\/nightgate(?!-tx)/.test(text)) dirty.push(`${relative(PKG_DIR, f)} still names @odatano/nightgate`);
-        // A shipped runtime file may only require files that ship with it.
+        // A shipped runtime file may only load files that ship with it.
         if (/\.m?js$/.test(f)) {
-            for (const [line, spec] of text.matchAll(/^.*?(?:from|require\()\s*['"](\.{1,2}\/[^'"]+)['"].*$/gm)) {
+            for (const [line, spec] of text.matchAll(/^.*?(?:from|require\(|import\()\s*['"](\.{1,2}\/[^'"]+)['"].*$/gm)) {
                 // the one sanctioned exception: a require marked slim-optional
                 // (runtime-config's guarded lookup of the server config table)
                 if (/slim-optional/.test(line)) continue;

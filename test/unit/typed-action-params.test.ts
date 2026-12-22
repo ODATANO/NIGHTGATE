@@ -51,6 +51,8 @@ describe('typed parameters and answer formats of the model', () => {
 
     test.each([
         ['anchorDocument', { contentType: 'x'.repeat(101) }, 'contentType'],
+        ['grantDisclosureToHolders', { contentType: 'x'.repeat(101) }, 'contentType'],
+        ['registerGranteeIdentity', { bindingInput: 'x', scope: 'x'.repeat(501) }, 'scope'],
         ['anchorDocument', { storageRef: 's3://' + 'x'.repeat(500) }, 'storageRef'],
         ['attestAgentOutput', { storageRef: 's3://' + 'x'.repeat(500) }, 'storageRef'],
         ['proveFieldPredicate', { unit: 'u'.repeat(51) }, 'unit'],

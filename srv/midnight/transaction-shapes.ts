@@ -140,7 +140,7 @@ export function shieldedTransferShape(tx: InspectedTx, refuse: Refuse): { inputs
 /** What a plain unshielded transfer moves. `to` is the recipient's raw address, `ownerKeys` the verifying keys of its inputs. */
 export interface UnshieldedTransferShape { tokenType: string; amount: bigint; to: string; inputs: number; outputs: number; ownerKeys: string[] }
 
-/** One intent with one signed unshielded offer and nothing else. Every output pays the one recipient or goes back to a spender. */
+/** One intent with one signed unshielded offer of one spender and nothing else. Every output pays the one recipient or goes back to the spender. */
 export function unshieldedTransferShape(
     tx: InspectedTx, addressFromKey: (key: LedgerV9.SignatureVerifyingKey) => string, refuse: Refuse
 ): UnshieldedTransferShape {
@@ -174,6 +174,8 @@ export function unshieldedTransferShape(
         spenders.add(bareHex(addressFromKey(input.owner)));
         spent += amountOf(input?.value) ?? refuse('has an input with a value that is not readable');
     }
+    // With a second owner, a payment between the two would pass as change and stay out of the amount.
+    if (spenders.size !== 1) refuse(`spends coins of ${spenders.size} owners; a transfer has one spender`);
     let to: string | undefined;
     let paid = 0n;
     let created = 0n;
@@ -183,7 +185,7 @@ export function unshieldedTransferShape(
         if (!HEX64_RE.test(owner)) refuse('has an output without a readable owner');
         const value = amountOf(output?.value) ?? refuse('has an output with a value that is not readable');
         created += value;
-        if (spenders.has(owner)) continue; // change back to a spender
+        if (spenders.has(owner)) continue; // change back to the spender
         if (to !== undefined && to !== owner) refuse('pays two addresses; a transfer pays one');
         to = owner;
         paid += value;

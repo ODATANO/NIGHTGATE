@@ -12,9 +12,8 @@ export class SyncStateNetworkMismatchError extends NightgateError {
         super('SYNC_STATE_NETWORK_MISMATCH',
             `This database is bound to network '${storedNetwork}' but the configured network is ` +
             `'${configuredNetwork}'. Refusing to start: mixing chains in one database corrupts ` +
-            `indexed and verification data. Use a separate database file per network (set ` +
-            `NIGHTGATE_DB_PATH), or, to deliberately rebind an EMPTY/expendable database, delete it ` +
-            `and redeploy.`
+            `indexed and verification data. Use a separate database per network, or, to deliberately ` +
+            `rebind an EMPTY/expendable database, delete it and redeploy.`
         );
     }
 }

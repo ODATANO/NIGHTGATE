@@ -6,7 +6,7 @@ import path from 'node:path';
 // @ts-expect-error plain ESM script without a declaration file
 import { bindDatabase, POSTGRES_POOL, POSTGRES_CLIENT } from '../../docker/cds-config.mjs';
 // @ts-expect-error plain ESM script without a declaration file
-import { holdDatabase, walletExportRefusals } from '../../scripts/lib/operator-tool.mjs';
+import { holdDatabase, serverStillRunning, walletExportRefusals } from '../../scripts/lib/operator-tool.mjs';
 
 describe('bindDatabase', () => {
     const fakeCds = (requires: Record<string, any> = {}) => ({ env: { requires } });
@@ -44,6 +44,28 @@ describe('bindDatabase', () => {
         });
         expect(cds.env.requires.kinds.postgres).toMatchObject({ impl: '@cap-js/postgres' });
         expect(cds.env.requires.kinds.other).toEqual({ impl: 'x' });
+    });
+
+    it('refuses a file argument next to NIGHTGATE_DB_URL: the tool would work on PostgreSQL while the command line names a file', () => {
+        const cds = fakeCds();
+        expect(() => bindDatabase(cds, { positional: ['/data/a.db'], env: { NIGHTGATE_DB_URL: 'postgres://u:p@db:5433/nightgate' } }))
+            .toThrow(/the database file \/data\/a\.db is named and NIGHTGATE_DB_URL is set/);
+        expect(cds.env.requires.db).toBeUndefined();
+    });
+});
+
+describe('serverStillRunning', () => {
+    const now = Date.parse('2026-01-01T00:10:00.000Z');
+
+    it('names the server whose lease is younger than its lifetime', () => {
+        expect(serverStillRunning({ instanceId: 'nightgate-primary:1', heartbeatAt: '2026-01-01T00:09:30.000Z' }, 90_000, now))
+            .toBe('a server holds the source database (nightgate-primary:1, last sign of life 30 s ago). Stop it first, then wait 90 s.');
+    });
+
+    it('answers null without a lease, and for a lease a stopped server left', () => {
+        expect(serverStillRunning(undefined, 90_000, now)).toBeNull();
+        expect(serverStillRunning({ instanceId: 'x', heartbeatAt: null }, 90_000, now)).toBeNull();
+        expect(serverStillRunning({ instanceId: 'x', heartbeatAt: '2026-01-01T00:08:30.000Z' }, 90_000, now)).toBeNull();
     });
 });
 

@@ -347,15 +347,19 @@ function checkUnshieldedOffer(
     const allowedType = (type: string): boolean => (ctx.nightType !== undefined && type === ctx.nightType) || ctx.tokenTypes.includes(type);
     const sums = new Map<string, bigint>();
     const ownerAddresses = new Set<string>();
+    const ownerKeys = new Set<string>();
     for (const input of inputs) {
         const type = bareHex(input?.type);
         if (!allowedType(type)) throw new SponsorRefusalError(`refusing to sponsor: ${key} spends token type ${type.slice(0, 16)}…, which is neither NIGHT nor in allowedUnshieldedTokenTypes`);
         const owner = verifyingKeyHex(input?.owner);
         if (!HEX64_RE.test(owner)) throw new SponsorRefusalError(`refusing to sponsor: ${key} has an input without a readable owner key`);
         if (ctx.sponsorInputKeys?.includes(owner)) throw new SponsorRefusalError(`refusing to sponsor: ${key} spends a UTXO of the sponsor itself`);
+        ownerKeys.add(owner);
         if (ctx.addressFromKey) ownerAddresses.add(bareHex(ctx.addressFromKey(input.owner)));
         sums.set(type, (sums.get(type) ?? 0n) + utxoValue(input?.value, `${key} input`));
     }
+    // With a second owner, a payment between the two would pass as change.
+    if (ownerKeys.size > 1) throw new SponsorRefusalError(`refusing to sponsor: ${key} spends UTXOs of ${ownerKeys.size} owners; a sponsored offer has one spender`);
     const moves: UnshieldedMove[] = [];
     let payouts = 0;
     for (const output of outputs) {
@@ -377,7 +381,7 @@ function checkUnshieldedOffer(
             moves.push({ type, amount: value.toString(), to });
             continue;
         }
-        if (ownerAddresses.has(to)) continue; // change back to a spender
+        if (ownerAddresses.has(to)) continue; // change back to the spender
         throw new SponsorRefusalError(`refusing to sponsor: ${key} pays ${to.slice(0, 16)}…, which is neither a sponsorable contract nor an owner of its inputs, and no called contract claims that payout`);
     }
     if (inputs.length === 0 && payouts === 0) throw new SponsorRefusalError(`refusing to sponsor: ${key} spends nothing and pays out nothing a called contract claims`);
@@ -621,7 +625,7 @@ function noteSpecks(note: DustNote | undefined): bigint {
 /** Reserves the free backing with the most dust. Value `notes` at the spend's block time, because dust grows and the current clock shows too much. */
 function tryLockBacking(
     sessionId: string, notes: readonly DustNote[], needSpecks: bigint, ttlMs: number, skipBackings: ReadonlySet<string> = new Set()
-): { note: DustNote; key: string; token: number; backing: string } | null {
+): { key: string; token: number; backing: string } | null {
     const now = Date.now();
     const eligible = notes
         .filter((n) => noteSpecks(n) >= needSpecks)
@@ -633,7 +637,7 @@ function tryLockBacking(
         if (held && held.exp > now) continue;
         const token = ++noteLeaseSeq;
         noteLocks.set(key, { exp: now + ttlMs, token });
-        return { note: n, key, token, backing: String(n?.token?.backingNight ?? '?').slice(0, 16) };
+        return { key, token, backing: String(n?.token?.backingNight ?? '?').slice(0, 16) };
     }
     return null;
 }
@@ -775,8 +779,8 @@ export const __noteLeaseForTests = { tryLockBacking, tryLockDust, pickNotesAcros
 
 /** The sponsor adds the dust fee to a tx the caller finalized and sends it. */
 async function sponsorAndSubmitFinalized(
-    sponsor: FacadeEntry, rehydrated: FinalizedLedgerTx, site: string, replyPort?: MessagePort,
-    calls?: Array<{ address: string; entryPoint: string }>, minted: string[] = [], unshielded: UnshieldedMove[] = []
+    sponsor: FacadeEntry, rehydrated: FinalizedLedgerTx, site: string, replyPort: MessagePort | undefined,
+    calls: Array<{ address: string; entryPoint: string }>, minted: string[], unshielded: UnshieldedMove[]
 ): Promise<{ txId: string; txHash: string }> {
     await waitForGenuineSync(sponsor, BALANCE_SYNC_TIMEOUT_MS, `${site} sponsor`);
     await captureDustSnapshot(sponsor, `${site} sponsor`);
@@ -796,7 +800,7 @@ async function sponsorAndSubmitFinalized(
         refuseOverCost(() => finalized, tipLedgerParameters(await loadSdk(), await getIndexerTip(sponsor.indexerHttpUrl)));
         await announceSubmitIntent(replyPort, {
             txId: String(finalized.identifiers().at(-1)), txHash: String(finalized.transactionHash()),
-            contractAddress: calls?.[0]?.address, circuits: calls?.map(c => c.entryPoint), sponsorAccountId: sponsor.sessionId,
+            contractAddress: calls[0]?.address, circuits: calls.map(c => c.entryPoint), sponsorAccountId: sponsor.sessionId,
             ...deployedAndMaintained(calls),
             ttl: sponsorTtl.toISOString(),
             segments: callSegments(finalized),
@@ -961,7 +965,7 @@ async function buildDustSpend(
     const v2 = await loadDustV2Sdk();
     return withSessionLocks([sponsor.sessionId], async () => {
         if (facades.get(sponsor.sessionId) !== sponsor) {
-            throw new Error('sponsor facade was evicted while waiting for the dust build lock');
+            throw new NightgateError('FEE_SPONSOR_UNUSABLE', 'the sponsor wallet was unloaded while the call waited for its dust build lock', { status: 412 });
         }
         const { core, notes: fresh } = await readDustNotes(sponsor.facade.dust, ctime);
         const bestOn = (key: string) => fresh.filter((n) => backingKey(sponsor.sessionId, n) === key)
@@ -1121,6 +1125,8 @@ async function sponsorUnboundTx(args: SponsorPolicyArgs & SubmitArgs & {
                 else for (const p of leased.parts) shortBackings.add(p.key);
                 continue;
             }
+            // Coded, so the pool moves on to its next sponsor.
+            if (e instanceof DustBackingShortError) throw new NightgateError('SPONSOR_DUST_UNAVAILABLE', `${e.message}; ${attempt + 1} selections fell short`, { cause: e });
             throw e;
         }
     }
@@ -1134,7 +1140,7 @@ async function sponsorUnboundTx(args: SponsorPolicyArgs & SubmitArgs & {
         const tProve = Date.now();
         // The facade's prover picks its backend by the protocol version the chain is on.
         const version = (await peekFacadeState(sponsor.facade, 5_000))?.activeProtocolVersion;
-        if (version == null) throw new Error('sponsorUnboundTx: no protocol version from the sponsor wallet state');
+        if (version == null) throw new NightgateError('FEE_SPONSOR_UNUSABLE', 'the sponsor wallet did not report its state in time (no protocol version)', { status: 412 });
         const proven = await sponsor.facade.provingService.prove(built!.dustUnproven, version);
         if (!(proven instanceof sdk.ledger.Transaction)) throw new Error('sponsorUnboundTx: the dust spend was proven for ledger 8; this sponsor pays on ledger 9 only');
         const dustProven = proven;

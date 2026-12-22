@@ -303,7 +303,7 @@ class SubmitWatchTimeoutError extends NightgateError {
     constructor(ms: number) { super('SUBMIT_WATCH_TIMEOUT', `submit watch timed out after ${ms}ms without a final answer from the node`); }
 }
 
-async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmitService) => Promise<T>, opts: { abandonAfterMs?: number; label?: string } = {}): Promise<T> {
+async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmitService) => Promise<T>, opts: { abandonAfterMs: number; label: string }): Promise<T> {
     const key = relayURL.toString();
     let pool = submitClientPools.get(key);
     if (!pool) { pool = []; submitClientPools.set(key, pool); }
@@ -345,7 +345,7 @@ async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmi
     }
     const run = fn(slot.svc!);
     slot.busy = run.catch(() => undefined);
-    const label = opts.label ?? 'submit';
+    const { abandonAfterMs, label } = opts;
     // Drop a client whose state is unknown.
     const evict = async (): Promise<void> => {
         const idx = pool!.indexOf(slot!);
@@ -356,28 +356,18 @@ async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmi
         ]);
         slot!.busy = null;
     };
-    if (!opts.abandonAfterMs) {
-        try {
-            return await run;
-        } catch (e) {
-            // After a timeout the client keeps listening for a while, so no other submit may use it.
-            if (submitPhaseOf(e) !== null) await evict();
-            throw e;
-        } finally {
-            if (pool.includes(slot)) { slot.busy = null; slot.readyAt = Date.now() + submitClientSettleMs; }
-        }
-    }
     // Last resort only, since each step has its own timeout. On timeout, drop the client and let the caller ask the indexer.
     try {
-        return await withTimeout(run, opts.abandonAfterMs, () => new SubmitWatchTimeoutError(opts.abandonAfterMs!));
+        return await withTimeout(run, abandonAfterMs, () => new SubmitWatchTimeoutError(abandonAfterMs));
     } catch (e) {
         if (e instanceof SubmitWatchTimeoutError) {
             void run.then(
-                () => log('warn', `${label}: submit resolved after the ${opts.abandonAfterMs}ms backstop had abandoned it (the transaction reached the node; the confirmer resolves the job)`),
-                (err) => log('warn', `${label}: submit failed after the ${opts.abandonAfterMs}ms backstop had abandoned it: ${formatErrWithCauses(err).slice(0, 400)}`)
+                () => log('warn', `${label}: submit resolved after the ${abandonAfterMs}ms backstop had abandoned it (the transaction reached the node; the confirmer resolves the job)`),
+                (err) => log('warn', `${label}: submit failed after the ${abandonAfterMs}ms backstop had abandoned it: ${formatErrWithCauses(err).slice(0, 400)}`)
             );
             await evict();
         } else if (submitPhaseOf(e) !== null) {
+            // After a timeout the client keeps listening for a while, so no other submit may use it.
             await evict();
         }
         throw e;

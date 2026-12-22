@@ -197,7 +197,6 @@ export interface SessionSeedOptions {
     expectedUserId?: string;
     encryptionKey?: Buffer | KeyRing;
 }
-export type AttesterIdForSessionOptions = SessionSeedOptions;
 
 type SeedSession = WalletSession & { encryptedSeedKey: string };
 
@@ -213,11 +212,7 @@ async function loadSeedSession(opts: SessionSeedOptions): Promise<SeedSession> {
     return { ...session, encryptedSeedKey: session.encryptedSeedKey };
 }
 
-/** Runs `fn` with the session's HD role seeds and wipes them afterwards. The session must hold a seed. */
-export async function withSessionRoleSeeds<T>(opts: SessionSeedOptions, fn: (roleSeeds: RoleSeeds) => T | Promise<T>): Promise<T> {
-    return withRoleSeedsOf(await loadSeedSession(opts), opts.encryptionKey, fn);
-}
-
+/** Runs `fn` with the session's HD role seeds and wipes them afterwards. */
 async function withRoleSeedsOf<T>(session: SeedSession, encryptionKey: Buffer | KeyRing | undefined, fn: (roleSeeds: RoleSeeds) => T | Promise<T>): Promise<T> {
     let seedHex: string;
     try {
@@ -254,7 +249,7 @@ export function forgetSessionDerivations(sessionIds: Iterable<string>): void {
 }
 
 /** The session's attester id in the vault contract, as `caller_id()` returns it. */
-export async function attesterIdForSession(opts: AttesterIdForSessionOptions): Promise<string> {
+export async function attesterIdForSession(opts: SessionSeedOptions): Promise<string> {
     return derivedForSession(opts, 'attesterId', roleSeeds => deriveAttesterId(roleSeeds.zswap));
 }
 

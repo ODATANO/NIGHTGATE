@@ -21,6 +21,8 @@ export const BOUND_ENVELOPE_VERSION = 'v3';
 export const LEGACY_KEY_ID = '1';
 /** Secrets shorter than this are refused in production and warned about elsewhere. */
 const MIN_SECRET_LENGTH = 32;
+/** A placeholder that gets copied into `ENCRYPTION_KEY` as it stands. It is public, so it protects nothing. */
+const TEMPLATE_PLACEHOLDER_KEY = 'REPLACE_WITH_OUTPUT_OF_openssl_rand_hex_32';
 
 /** What a value belongs to. A value copied to another column or row will not decrypt. */
 export interface EnvelopeBinding {
@@ -151,6 +153,12 @@ export function getEncryptionKey(): KeyRing {
                 throw new Error(`encryption key '${k.id}' is shorter than ${MIN_SECRET_LENGTH} characters; production requires a high-entropy secret of at least ${MIN_SECRET_LENGTH} characters (hex or base64) in ENCRYPTION_KEY / ENCRYPTION_KEYS`);
             }
             log.warn(`encryption key '${k.id}' is shorter than ${MIN_SECRET_LENGTH} characters; use a high-entropy secret of at least ${MIN_SECRET_LENGTH} characters (hex or base64), production refuses to start with it`);
+        }
+        // Only the active key is refused. As an older key of the ring the placeholder must stay readable for the rewrap.
+        if (spec.keys.some(k => k.id === spec.activeId && k.secret === TEMPLATE_PLACEHOLDER_KEY)) {
+            const placeholder = `encryption key '${spec.activeId}' is a placeholder, not a secret; generate a key with: openssl rand -hex 32`;
+            if (production) throw new Error(`${placeholder}. Data written under it moves to a new key by a key rotation, see docs/operations.md`);
+            log.warn(`${placeholder}, production refuses to start with it`);
         }
         // Never trimmed: data written under the key as given would become unreadable.
         const single = process.env.ENCRYPTION_KEY ?? '';

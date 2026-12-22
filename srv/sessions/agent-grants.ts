@@ -260,6 +260,13 @@ const OP_ACTION: Readonly<Record<string, string>> = {
     documentDiffWorkflow: 'proveDocumentDiff'
 };
 
+/** The refusal for a contract outside `allowedContracts`, else null. An empty list allows every contract. */
+export function contractOutsideGrant(allowedContracts: readonly string[], contractAddress: string): string | null {
+    const address = contractAddress.toLowerCase();
+    if (allowedContracts.length === 0 || allowedContracts.some(c => c.toLowerCase() === address)) return null;
+    return `contract '${contractAddress.slice(0, 16)}' is not in this agent grant's allowedContracts`;
+}
+
 /** Checks a queued job against the grant as it is now. A child job is checked by its parent's kind. Null if allowed, else the reason. */
 export function grantJobScopeViolation(
     grant: Pick<AgentGrant, 'allowedActions' | 'allowedContracts' | 'allowedCircuits'>,
@@ -290,10 +297,9 @@ export function grantScopeViolation(
     event?: string
 ): string | null {
     const d = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
-    const contracts = parseJsonStringList(grant.allowedContracts).map(c => c.toLowerCase());
-    if (contracts.length > 0 && typeof d.contractAddress === 'string' && d.contractAddress.length > 0
-        && !contracts.includes(d.contractAddress.toLowerCase())) {
-        return `contract '${d.contractAddress.slice(0, 16)}' is not in this agent grant's allowedContracts`;
+    if (typeof d.contractAddress === 'string' && d.contractAddress.length > 0) {
+        const outside = contractOutsideGrant(parseJsonStringList(grant.allowedContracts), d.contractAddress);
+        if (outside) return outside;
     }
     const circuits = parseJsonStringList(grant.allowedCircuits);
     if (circuits.length === 0) return null;
@@ -908,7 +914,7 @@ export function registerAgentGrantHandlers(srv: cds.ApplicationService, db: DbRu
         if (refused) return rejectRefusal(req, refused);
         const unbindable = v.allowedActions ? bindingRefusal(v.allowedActions, existing.sessionId, existing.sponsorSessionId) : null;
         if (unbindable) return req.reject(400, unbindable);
-        const patch: Record<string, unknown> = {
+        const patch: Partial<AgentGrant> = {
             allowedContracts: v.allowedContracts.length ? JSON.stringify(v.allowedContracts) : null,
             allowedCircuits: v.allowedCircuits.length ? JSON.stringify(v.allowedCircuits) : null,
             allowedTokenTypes: v.allowedTokenTypes.length ? JSON.stringify(v.allowedTokenTypes) : null,

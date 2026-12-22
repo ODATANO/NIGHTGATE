@@ -31,6 +31,13 @@ export async function holdDatabase(db, tool, fromServer, { wait = false } = {}) 
     };
 }
 
+/** Why a copy of a database would miss rows: a server still renews `lease`, its row in InstanceLeases. Null when none does. */
+export function serverStillRunning(lease, ttlMs, now = Date.now()) {
+    const ageMs = lease?.heartbeatAt ? now - Date.parse(lease.heartbeatAt) : NaN;
+    if (!(ageMs < ttlMs)) return null;
+    return `a server holds the source database (${lease.instanceId}, last sign of life ${Math.max(0, Math.round(ageMs / 1000))} s ago). Stop it first, then wait ${Math.round(ttlMs / 1000)} s.`;
+}
+
 /** Why a wallet state file of presync-wallets.mjs must not be loaded into a server with these values. Empty when it may. */
 export function walletExportRefusals(exp, { sponsors, sdkVersion, network }) {
     const reasons = [];

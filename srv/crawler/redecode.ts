@@ -5,6 +5,7 @@ import { lockReorgGeneration } from '../submission/reorg-generation';
 import { Blocks, SyncState } from '#cds-models/midnight';
 import { countOf } from '../utils/db-types';
 import { NightgateError } from '../utils/errors';
+import { nonNegativeInt64 } from '../utils/numbers';
 
 const { SELECT, UPDATE } = cds.ql;
 const log = cds.log('nightgate:crawler');
@@ -21,9 +22,8 @@ export interface RedecodeResult {
 // Moves the decode cursor down to `height - 1`. It is never raised, because that would skip blocks.
 // Runs under the reorg lock, so a pass running at the same time discards its own cursor update.
 export async function redecodeFromHeight(db: cds.DatabaseService, height: unknown): Promise<RedecodeResult> {
-    // An Integer64 arrives as a number or a decimal string. Anything else is rejected.
-    const from = typeof height === 'number' || (typeof height === 'string' && /^\d+$/.test(height)) ? Number(height) : NaN;
-    if (!Number.isInteger(from) || from < 0) throw new NightgateError('INVALID_ARGUMENT', 'height must be a non-negative integer');
+    const from = nonNegativeInt64(height);
+    if (from === undefined) throw new NightgateError('INVALID_ARGUMENT', 'height must be a non-negative integer');
 
     const r = await db.tx(async (tx): Promise<RedecodeResult> => {
         await lockReorgGeneration(tx);

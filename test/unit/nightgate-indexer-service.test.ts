@@ -584,12 +584,12 @@ describe('resumeCrawler', () => {
 });
 
 describe('reindexFromHeight', () => {
-    it('rejects invalid heights', async () => {
-        await expect(
-            srv.send({ event: 'reindexFromHeight', data: { height: -1 } })
-        ).rejects.toMatchObject({
-            message: expect.stringContaining('height must be a non-negative integer')
-        });
+    it('rejects invalid heights, a missing one included, before anything is rolled back', async () => {
+        for (const data of [{ height: -1 }, { height: null }, {}]) {
+            await expect(srv.send({ event: 'reindexFromHeight', data })).rejects.toMatchObject({
+                message: expect.stringContaining('height must be a non-negative integer')
+            });
+        }
     });
 
     it('reports effective start height when no rollback is required', async () => {
@@ -806,7 +806,7 @@ describe('reindexFromHeight: slices and the reindex lock', () => {
     let rollbackSpy: { mockRestore(): void } | undefined;
     afterEach(() => { rollbackSpy?.mockRestore(); rollbackSpy = undefined; reindexNative.__resetReindexForTests(); });
 
-    const noCrawler = { stop: async () => false, start: async () => undefined };
+    const noCrawler = { stop: async () => false, start: async () => undefined, emptyIndexStart: 5 };
     const updateSyncState = (fields: Partial<SyncState>) => db.run(cds.ql.UPDATE.entity(SyncState).set(fields).where({ ID: 'SINGLETON' }));
     afterEach(async () => { await updateSyncState({ reindexTargetHeight: null, lastError: null, lastErrorAt: null, syncStatus: 'stopped' }); });
 
@@ -874,7 +874,7 @@ describe('reindexFromHeight: slices and the reindex lock', () => {
         mockStartCrawler.mockResolvedValue(undefined);
         failFromCall(2);
 
-        await expect(reindexNative.startReindex(db, 41, { stop: async () => true, start: mockStartCrawler }, 1)).rejects.toThrow('disk full');
+        await expect(reindexNative.startReindex(db, 41, { stop: async () => true, start: mockStartCrawler, emptyIndexStart: 2 }, 1)).rejects.toThrow('disk full');
         expect(mockStartCrawler).not.toHaveBeenCalled();
         expect(await heights()).toEqual(expect.arrayContaining([40, 41, 42]));
         expect(await heights()).not.toContain(43);
@@ -926,7 +926,8 @@ describe('reindexFromHeight: slices and the reindex lock', () => {
         await seedBlocks(stored);
         await updateSyncState({ syncStatus: 'error', lastError: 'reindex from 0 failed: disk full', lastErrorAt: new Date().toISOString() });
         const result = await reindexNative.startReindex(db, 0, noCrawler, 2);
-        expect(result.progress).toMatchObject({ blocksRolledBack: 4, effectiveStartHeight: 0 });
+        // No block is left, so the crawler starts where it starts an empty index.
+        expect(result.progress).toMatchObject({ blocksRolledBack: 4, effectiveStartHeight: 5 });
         expect(await heights()).toEqual([]);
         expect(await readSyncState(db)).toMatchObject({ reindexTargetHeight: null, lastError: null, lastErrorAt: null, syncStatus: 'stopped' });
     });

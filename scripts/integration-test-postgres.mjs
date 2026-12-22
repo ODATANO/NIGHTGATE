@@ -1,9 +1,9 @@
-// Checks deploy, BYTEA round trip, indexes and lock-contention retry against a real PostgreSQL.
+// Checks deploy, BYTEA round trip, indexes, lock-contention retry and job admission against a real PostgreSQL.
 // Run: npm run integration:postgres
 // Env: NIGHTGATE_PG_URL, else a throwaway postgres:16 container on port 15432 is used (needs Docker).
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -541,6 +541,51 @@ try {
             await deployStateStored() && fromDatabase?.source === 'history', `source ${fromDatabase?.source}, stored ${await deployStateStored()}`);
     } finally {
         await rowHolder.end();
+    }
+
+    // ---- Two requests with one idempotency key ------------------------------
+    // The second insert meets the unique key inside its transaction, which must stay usable and answer with the first job.
+    const { startJob } = require('./srv/submission/background-jobs.js');
+    const { registerBackgroundJobProcessor } = require('./srv/submission/job-registry.js');
+    const { JOB_KINDS } = require('./srv/submission/job-kinds.js');
+    // A fenced process starts no job, so the row stays as startJob wrote it. Reads are not affected.
+    require('./srv/utils/instance-lease.js').fenceBackgroundWork();
+    registerBackgroundJobProcessor('reindexDisclosures', 1, JOB_KINDS.reindexDisclosures.traits, async () => ({}));
+    const jobSession = randomUUID();
+    const admit = () => startJob({
+        kind: 'reindexDisclosures', sessionId: jobSession, idempotencyKey: 'one-key', request: { probe: 1 },
+        requestedBy: 'lane', command: { op: 'reindexDisclosures' }, commandVersion: 1
+    });
+    const watcher = pgClient();
+    await watcher.connect();
+    try {
+        let commitFirst;
+        const firstMayCommit = new Promise(resolve => { commitFirst = resolve; });
+        let firstAdmitted;
+        const firstInserted = new Promise(resolve => { firstAdmitted = resolve; });
+        const first = cds.tx(async () => { const job = await admit(); firstAdmitted(); await firstMayCommit; return job; });
+        await Promise.race([firstInserted, first]);
+        const second = cds.tx(async tx => {
+            const job = await admit();
+            const seen = await tx.run(cds.ql.SELECT.from('midnight.BackgroundJobs').columns('ID').where({ sessionId: jobSession }));
+            return { job, seen: seen.length };
+        });
+        second.catch(() => undefined);
+        // A statement that waits for the first transaction has passed the read that found no job.
+        let waiting = 0;
+        for (let i = 0; i < 50 && waiting === 0; i++) {
+            await sleep(100);
+            waiting = (await watcher.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'transactionid' AND query ILIKE '%midnight_backgroundjobs%'")).rows[0].n;
+        }
+        commitFirst();
+        const [winner, loser] = await Promise.all([first, second]);
+        ok('postgres: the second insert waited for the first request', waiting === 1, `${waiting} waiting statement(s)`);
+        ok('postgres: a second request with the same idempotency key gets the first job',
+            winner.deduplicated === false && loser.job.deduplicated === true && loser.job.jobId === winner.jobId, `first ${JSON.stringify(winner)}, second ${JSON.stringify(loser.job)}`);
+        ok('postgres: its transaction still reads after the refused insert, and one job exists', loser.seen === 1, `${loser.seen} row(s)`);
+    } finally {
+        await watcher.end();
+        await db.run(cds.ql.DELETE.from('midnight.BackgroundJobs').where({ sessionId: jobSession }));
     }
 
     // ---- A read that takes too long is stopped ------------------------------

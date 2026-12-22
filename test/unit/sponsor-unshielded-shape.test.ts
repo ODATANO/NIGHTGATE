@@ -107,6 +107,13 @@ describe('unshielded offers next to a call', () => {
         expect(() => allowed(canonical, { addressFromKey: undefined })).toThrow(/neither a sponsorable contract/);
     });
 
+    it('refuses inputs of two owners: a payment between them would pass as change', () => {
+        const KEY_B = '22'.repeat(32);
+        const between = payIn([input(100n), input(11n, KEY_B)], [output(10n, C), output(100n, 'ee'.repeat(32)), output(1n, ADDR_A)]);
+        expect(() => allowed(between)).toThrow(/fallibleUnshieldedOffer spends UTXOs of 2 owners; a sponsored offer has one spender/);
+        expect(() => allowed(between, { addressFromKey: undefined })).toThrow(/spends UTXOs of 2 owners/);
+    });
+
     it('an output of zero value is no claimed payout and follows the rules of every other output', () => {
         expect(() => allowed(payIn([input(50n)], [output(10n, C), output(40n, ADDR_A), output(0n, ADDR_B)])))
             .toThrow(/pays b2b2b2b2b2b2b2b2…, which is neither a sponsorable contract nor an owner of its inputs/);
@@ -248,6 +255,7 @@ describe('checkUnshieldedTransferShape', () => {
     it('refuses an offer that is no payment to one address', () => {
         expect(() => check(send(offer([input(50n)], [output(50n, ADDR_A)])))).toThrow(/pays nobody but its own spender/);
         expect(() => check(send(offer([input(50n)], [output(10n, ADDR_B), output(40n, ADDR_C)])))).toThrow(/pays two addresses; a transfer pays one/);
+        expect(() => check(send(offer([input(100n), input(1n, '22'.repeat(32))], [output(100n, 'ee'.repeat(32)), output(1n, ADDR_B)])))).toThrow(/spends coins of 2 owners; a transfer has one spender/);
         expect(() => check(send(offer([input(50n)], [output(10n, ADDR_B), output(20n, ADDR_B), output(20n, ADDR_A)])))).toThrow(/carries 3 outputs/);
         expect(() => check(send(offer([], [output(10n, ADDR_B)])))).toThrow(/spends nothing/);
         expect(() => check(send(offer([input(50n), input(5n, KEY_A, CREDIT)], [output(55n, ADDR_B)])))).toThrow(/spends more than one token type/);

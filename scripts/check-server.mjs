@@ -61,8 +61,8 @@ if (SPONSOR) {
     const b = await get(`/odata/v4/midnight/getWalletBalance(sessionId=${SPONSOR})`);
     const night = (Number(b.unshieldedNight) / 1e6).toFixed(2);
     const line = `${night} NIGHT, dust ${b.dustBalance}, backings ${b.registeredNightUtxoCount}, ` +
-      `dust utxos ${b.dustUtxoCount} (${b.dustPendingCount} pending)`;
-    if (b.dustUtxoCount === 0) fail('sponsor wallet', `${line}  <- no free dust, sponsoring will stall`);
+      `dust utxos ${b.dustUtxoCount} (${b.dustAvailableCount} free, ${b.dustPendingCount} pending)`;
+    if (b.dustAvailableCount === 0) fail('sponsor wallet', `${line}  <- no free dust, sponsoring will stall`);
     else if (b.dustPendingCount > 0) warn('sponsor wallet', line);
     else ok('sponsor wallet', line);
   } catch (e) {

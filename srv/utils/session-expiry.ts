@@ -23,8 +23,7 @@ export function refuseSponsorAsActor(sessionId: string | undefined | null, confi
     if (isConfiguredPlatformSponsor(sessionId, config)) throw new NightgateError('FORBIDDEN', SPONSOR_ONLY_PAYS);
 }
 
-/** Expired when `expiresAt` is in the past, unless the session is a configured sponsor.
- *  Pass the public `sessionId` that the config lists, not the database row ID. */
+/** Expired when `expiresAt` is in the past, unless the session is a configured sponsor. */
 export function isSessionExpired(
     sessionId: string | undefined | null,
     expiresAt: unknown,

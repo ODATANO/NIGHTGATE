@@ -67,7 +67,7 @@ The script reads `NIGHTGATE_DB_PATH`, renames columns, adds tables, columns and 
 
 ## PostgreSQL
 
-`NIGHTGATE_DB_URL=postgres://user:pw@host:5432/db` selects PostgreSQL. The entrypoint deploys the schema on every boot (`scripts/deploy-schema.mjs`). `NIGHTGATE_DB_DEPLOY=never` skips it. Compose bundles `postgres:16-alpine` under `--profile postgres` with the password in `NIGHTGATE_PG_PASSWORD`.
+`NIGHTGATE_DB_URL=postgres://user:pw@host:5432/db` selects PostgreSQL. On every boot the entrypoint brings an older database to the current columns and keys (`scripts/apply-schema-delta.mjs --postgres`), then deploys the schema (`scripts/deploy-schema.mjs`). `NIGHTGATE_DB_DEPLOY=never` skips both. Compose bundles `postgres:16-alpine` under `--profile postgres` with the password in `NIGHTGATE_PG_PASSWORD`.
 
 - TLS through `sslmode`: `disable` or unset, `require` without certificate check, `verify-full` against system CAs or `sslrootcert=<pem file>`. Other values are refused.
 - Pool defaults: max 20, acquire timeout 30 s, connect timeout 10 s. CAP env vars override them, for example `cds_requires_db_pool_max=30`.
@@ -82,7 +82,7 @@ NIGHTGATE_DB_URL=postgres://nightgate:$NIGHTGATE_PG_PASSWORD@nightgate-postgres:
   migrate --from /data/nightgate.db
 ```
 
-`migrate` waits for PostgreSQL up to `NIGHTGATE_DB_WAIT_SECONDS` (60), deploys the schema, copies every table and compares row counts. Flags: `--dry-run`, `--force` for a non-empty target, `--ignore-unknown` for unknown source tables. From a clone, run `node scripts/migrate-sqlite-to-postgres.mjs --from <file> --to <url>`. Keep the SQLite file until a backup and a smoke test of PostgreSQL succeed.
+`migrate` waits for PostgreSQL up to `NIGHTGATE_DB_WAIT_SECONDS` (60), deploys the schema, copies every table and compares row counts. It refuses a source a server still holds; after a server was killed, that ends when `NIGHTGATE_INSTANCE_LEASE_TTL_MS` has passed. Flags: `--dry-run`, `--force` for a non-empty target, `--ignore-unknown` for unknown source tables. From a clone, run `node scripts/migrate-sqlite-to-postgres.mjs --from <file> --to <url>`. Keep the SQLite file until a backup and a smoke test of PostgreSQL succeed.
 
 ## Health and watchdog
 

@@ -44,7 +44,13 @@ LACE_VIEWING_KEY=<64 hex>
 LACE_MNEMONIC="word1 word2 ... word24"
 ```
 
-`LACE_MNEMONIC="..." node scripts/derive-keys.mjs` prints the viewing key of a mnemonic.
+The running server derives the viewing key of a mnemonic. `viewingKey` of the answer is the value for `LACE_VIEWING_KEY`:
+
+```bash
+curl -X POST http://localhost:4004/odata/v4/midnight/deriveWalletInfo \
+  -H "Content-Type: application/json" \
+  -d '{ "mnemonic": "word1 word2 ... word24" }'
+```
 
 Long syncs run under `serve:sync`, which uses the file database and does not restart on file changes:
 

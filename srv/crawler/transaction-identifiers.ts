@@ -6,14 +6,10 @@ import { bareHex } from '../utils/hex-patterns';
 
 const { INSERT, DELETE } = cds.ql;
 
-export function normalizeIdentifier(raw: string): string {
-    return bareHex(raw);
-}
-
 /** Replaces the identifier rows of one transaction. Running it again with the same list changes nothing. */
 export async function replaceTransactionIdentifiers(tx: DbRunner, transactionId: string, identifiers: readonly string[]): Promise<void> {
     await tx.run(DELETE.from(TransactionIdentifiers).where({ transaction_ID: transactionId }));
-    const rows = [...new Set(identifiers.map(normalizeIdentifier).filter(Boolean))]
+    const rows = [...new Set(identifiers.map(bareHex).filter(Boolean))]
         .map(txId => ({ txId, transaction_ID: transactionId }));
     if (rows.length) await tx.run(INSERT.into(TransactionIdentifiers).entries(rows));
 }

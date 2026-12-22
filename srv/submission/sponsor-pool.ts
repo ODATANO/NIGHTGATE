@@ -72,11 +72,9 @@ export function releaseSponsor(id: string): void {
     lane(id).busy = false;
 }
 
-/** Pauses a sponsor after a failure, so retries use another one. */
+/** Pauses a sponsor after a failure, so retries use another one. A caller that holds the sponsor releases it itself. */
 export function benchSponsor(id: string, cooldownMs: number): void {
-    const s = lane(id);
-    s.busy = false;
-    s.cooldownUntil = Date.now() + cooldownMs;
+    lane(id).cooldownUntil = Date.now() + cooldownMs;
 }
 
 /**

@@ -11,7 +11,7 @@ import { holdUntil, waiterPool } from '../../utils/long-poll';
 import { runWithoutAmbientTx } from '../background-jobs';
 import { runSubmission } from './common';
 import type { SubmissionContext } from './context';
-import { HEX64_RE } from '../../utils/hex';
+import { HEX64_RE } from '../../utils/hex-patterns';
 import { getSwapOffer, listSwapOffers, postSwapOffer, retireSwapOffer } from '#cds-models/NightgateService';
 import { futureTimeProblem } from '../../utils/validation';
 import { checkRateClass } from '../../utils/rate-classes';

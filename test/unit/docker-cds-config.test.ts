@@ -1,4 +1,4 @@
-/** The standalone image: the CDS_CONFIG docker/cds-config.mjs builds from the environment, how docker/entrypoint.sh starts node, and the proof server in the compose file. */
+/** The standalone image: the CDS_CONFIG docker/cds-config.mjs builds from the environment, how docker/entrypoint.sh starts node, the lineages the Dockerfile fetches keys for, and the proof server in the compose file. */
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,6 +20,23 @@ describe('docker/cds-config.mjs', () => {
         const cfg = JSON.parse(r.out);
         expect(cfg.requires.db).toEqual({ kind: 'sqlite', credentials: { url: '/data/nightgate.db' }, client: { timeout: 30000 } });
         expect(cfg.requires.auth).toEqual({ kind: 'basic', impl: '@odatano/cap-auth', realm: 'nightgate', users: { nightgate: { password: 'pw', roles: [] } } });
+    });
+
+    it('prints the config from a folder with a space and a # in its name', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nightgate cfg #'));
+        try {
+            const copy = path.join(root, 'docker', 'cds-config.mjs');
+            const helper = path.join(root, 'srv', 'utils', 'redact-url.js');
+            fs.mkdirSync(path.dirname(copy));
+            fs.mkdirSync(path.dirname(helper), { recursive: true });
+            fs.copyFileSync(SCRIPT, copy);
+            fs.copyFileSync(path.resolve(__dirname, '../../srv/utils/redact-url.js'), helper);
+            const r = spawnSync(process.execPath, [copy], { env: { PATH: process.env.PATH ?? '', NIGHTGATE_HTTP_PASSWORD: 'pw' }, encoding: 'utf8' });
+            expect(r.status).toBe(0);
+            expect(JSON.parse(r.stdout).requires.db.kind).toBe('sqlite');
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
     });
 
     it('masks the agent token header in the JSON request log (CAP prints every header otherwise)', () => {
@@ -131,6 +148,15 @@ describe('docker/entrypoint.sh node flags', () => {
         const bad = spawnSync(process.execPath, ['-e', '0'], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '--no-concurrent-recompilation' } });
         expect(bad.status).not.toBe(0);
         expect(bad.stderr).toMatch(/not allowed in NODE_OPTIONS/);
+    });
+});
+
+describe('Dockerfile', () => {
+    it('fetches the prover keys of exactly the lineages the server registers', () => {
+        const dockerfile = fs.readFileSync(path.resolve(__dirname, '../../Dockerfile'), 'utf8');
+        const fetched = /for c in ([^;]+); do node scripts\/fetch-contract-keys\.mjs/.exec(dockerfile)?.[1].trim().split(/\s+/) ?? [];
+        const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'));
+        expect([...fetched].sort()).toEqual(Object.keys(pkg.cds.requires.nightgate.contracts).sort());
     });
 });
 

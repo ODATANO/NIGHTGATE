@@ -82,7 +82,6 @@ export async function getContractScaffold(name: string, registration: ContractRe
 
 /** Keys are read at proving time, so never from the registered folder. A snapshot is built, checked against the digest and renamed. The files the digest covers are never written again. */
 interface ArtifactSnapshot {
-    digest: string;
     zkConfigPath: string;
     modulePath: string;
 }
@@ -287,7 +286,7 @@ export function materializeArtifactSnapshot(name: string, registration: Contract
     const root = prepareSnapshotRoot();
     const dir = path.join(root, digest);
     const snapReg = snapshotRegistration(dir, registration);
-    const result: ArtifactSnapshot = { digest, zkConfigPath: dir, modulePath: snapReg.artifactPath };
+    const result: ArtifactSnapshot = { zkConfigPath: dir, modulePath: snapReg.artifactPath };
 
     if (verifiedSnapshots.has(digest) && fs.existsSync(snapReg.artifactPath)) { ensureSnapshotManifest(dir, registration); touchSnapshot(dir); holdSnapshot(dir); return result; }
     if (fs.existsSync(dir)) {

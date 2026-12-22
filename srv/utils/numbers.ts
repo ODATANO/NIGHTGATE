@@ -18,6 +18,12 @@ export function toInt(value: unknown): number {
     return big <= BigInt(Number.MAX_SAFE_INTEGER) && big >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(big) : 0;
 }
 
+/** An Integer64 parameter as a non-negative integer. It arrives as a number or a decimal string; undefined for anything else. */
+export function nonNegativeInt64(value: unknown): number | undefined {
+    const n = typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value)) ? Number(value) : NaN;
+    return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
 /** An Integer64 value as CAP stores it. cds-typer types it as number, but a decimal string keeps 64-bit precision. */
 export function int64Value(value: string | number | null | undefined): number | null {
     return (value ?? null) as unknown as number | null;

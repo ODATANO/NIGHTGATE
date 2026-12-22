@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Re-encrypts every stored ciphertext under the active key. Stop the server first; exit 0 without --dry-run means the old key may leave the ring.
-// Run: node scripts/rewrap-encryption-keys.mjs [--dry-run] [--batch 200]
+// Run: node scripts/rewrap-encryption-keys.mjs [--dry-run] [--batch 200] [sqlite-file]
 // Env: ENCRYPTION_KEYS="id=secret,..." with the old key, ENCRYPTION_KEY_ACTIVE, and NIGHTGATE_DB_URL or NIGHTGATE_DB_PATH.
 
 import { createRequire } from 'node:module';

@@ -242,7 +242,7 @@ export interface BuildSponsorableInput {
      */
     calls?: PreparedCall[];
     /**
-     * Batch only. One witnesses object for all calls, because a contract instance takes its witnesses once.
+     * One witnesses object for the call, or for all calls of a batch: a contract instance takes its witnesses once.
      * Use each call's `before` hook for what differs per call.
      */
     witnesses?: object;

@@ -3,7 +3,7 @@
 import cds from '@sap/cds';
 import { SwapOffers, type SwapOffer } from '#cds-models/midnight';
 import { runWithoutAmbientTx } from './background-jobs';
-import { HEX64_RE } from '../utils/hex';
+import { HEX64_RE } from '../utils/hex-patterns';
 import { parseJsonStringList } from '../utils/json-list';
 import { NightgateError, errorMessage } from '../utils/errors';
 import { affectedRows, type DbRunner } from '../utils/db-types';

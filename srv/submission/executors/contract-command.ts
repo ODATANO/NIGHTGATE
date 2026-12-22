@@ -312,7 +312,7 @@ export function createContractCommandExecutor(ctx: Pick<SubmissionContext, 'db' 
             : null;
         await wallet.ensureFacade();
         if (sponsor) await ensureFeeSponsorFacade(sponsor, facadeCfg);
-        const submitter = submitterFactory(buildSubmitterDeps(db, resolved, wallet, sponsor?.accountId));
+        const submitter = submitterFactory(buildSubmitterDeps(resolved, wallet, sponsor?.accountId));
         const registration = workerRegistration(resolved);
 
         if (command.op === 'buildSponsorable') {

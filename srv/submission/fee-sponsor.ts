@@ -12,18 +12,11 @@ import { assignDedicatedWorker, onWorkerGone, walletWaitForSyncedState, walletWo
 import { NightgateError, errorMessage, type ERROR_CODES } from '../utils/errors';
 import { publishPrewarmState } from '../utils/runtime-state';
 import { getConfiguredFeeSponsorSessions, isSessionExpired } from '../utils/session-expiry';
-import { configMs, configNumberFrom } from '../utils/config';
+import { configMs } from '../utils/config';
 import { noteSponsorAccount, sponsorAccountOf } from './sponsor-sync-gate';
 import type { DbRunner } from '../utils/db-types';
 
 const { SELECT } = cds.ql;
-
-/**
- * How long startup waits for each sponsor wallet to sync to the chain tip; 0 means build only. Sponsors sync one at a time, because all wallets share one worker thread.
- */
-export function prewarmSyncBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
-    return configNumberFrom('NIGHTGATE_SPONSOR_PREWARM_SYNC_MS', env);
-}
 
 /** The statuses the table lists for the code. A fault of the server itself is no refusal of the sponsor. */
 type FeeSponsorStatus = (typeof ERROR_CODES)['FEE_SPONSOR_UNUSABLE']['statuses'][number];
@@ -131,7 +124,7 @@ interface PrewarmOptions {
     facadeConfig: Omit<WalletFacadeBuildArgs, 'seedHex' | 'syncStatePassphrase'>;
     log?: { info: (m: string) => void; warn: (m: string) => void };
     encryptionKey?: Buffer;
-    /** Defaults to `prewarmSyncBudgetMs()`. */
+    /** Wait per sponsor for the chain tip, 0 = build only. Defaults to `NIGHTGATE_SPONSOR_PREWARM_SYNC_MS`. */
     syncBudgetMs?: number;
 }
 
@@ -142,7 +135,7 @@ async function warmFeeSponsor(sponsorSessionId: string, opts: PrewarmOptions, la
         const sponsor = await resolveFeeSponsor({ db: opts.db, sponsorSessionId, config: opts.config, encryptionKey: opts.encryptionKey });
         await ensureFeeSponsorFacade(sponsor, opts.facadeConfig);
         opts.log?.info(`${label}: ${sponsorSessionId.slice(0, 8)} facade ready in ${Math.round((Date.now() - started) / 1000)}s`);
-        const syncBudget = opts.syncBudgetMs ?? prewarmSyncBudgetMs();
+        const syncBudget = opts.syncBudgetMs ?? configMs('NIGHTGATE_SPONSOR_PREWARM_SYNC_MS');
         if (syncBudget > 0) {
             try {
                 await walletWaitForSyncedState(sponsor.accountId, syncBudget);

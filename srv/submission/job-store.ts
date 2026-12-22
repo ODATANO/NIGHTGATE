@@ -110,12 +110,12 @@ export async function workflowWithCompletedStep(job: Pick<BackgroundJob, 'ID' | 
 
 /** Parks the pending workflows of these sessions that have a step done or on chain. The reconciler finishes them from their steps. */
 async function parkWorkflowsWithCompletedStep(db: DbRunner, sessionIds: string[]): Promise<void> {
-    const pending: Array<Pick<BackgroundJob, 'ID'>> = await db.run(
-        SELECT.from(BackgroundJobs).columns('ID').where({ status: 'pending', sessionId: { in: sessionIds } })
+    const pending: Array<Pick<BackgroundJob, 'ID' | 'kind'>> = await db.run(
+        SELECT.from(BackgroundJobs).columns('ID', 'kind').where({ status: 'pending', sessionId: { in: sessionIds } })
     ) ?? [];
     const withStep: string[] = [];
     for (const job of pending) {
-        if (job.ID && await hasCompletedChild(job.ID)) withStep.push(job.ID);
+        if (await workflowWithCompletedStep(job)) withStep.push(job.ID);
     }
     if (withStep.length === 0) return;
     await db.run(

@@ -21,7 +21,7 @@ import { effectiveModuleFormat, runtimeNodeModulesDir } from './artifact-digest'
 import { hasAllProverKeys } from './prover-keys';
 import { zkArtifactManifestProblem } from './zk-artifact-manifest';
 import { configString } from '../utils/config';
-import type { DbRunner } from '../utils/db-types';
+import { affectedRows, type DbRunner } from '../utils/db-types';
 import type { NightgateNetwork } from '../utils/nightgate-config';
 import { NightgateError, errorMessage } from '../utils/errors';
 import { ContractRegistrations, type ContractRegistration as ContractRegistrationRow } from '#cds-models/midnight';
@@ -260,7 +260,7 @@ export async function unregisterContractAtRuntime(
         throw new ContractRegistrationError(409, `'${name}' is registered from the config and cannot be removed at runtime`);
     }
     return withKeyedLock(registrationLockKey(name), async () => {
-        const deleted = Number(await db.run(DELETE.from(ContractRegistrations).where({ name }))) || 0;
+        const deleted = affectedRows(await db.run(DELETE.from(ContractRegistrations).where({ name })));
         const removed = unregisterContract(name) || deleted > 0;
         if (removed) log.info(`contract '${name}' unregistered at runtime`);
         return { removed };

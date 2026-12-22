@@ -36,9 +36,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Clean generated build artifacts
-        run: npm run clean
-
       # The SAME gate set the tag-release workflow runs (lint, typecheck, full
       # suite with coverage, schema-delta migration, browser bundle and types,
       # the client package). One definition, two consumers.

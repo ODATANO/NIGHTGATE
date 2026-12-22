@@ -182,6 +182,22 @@ describe('getEncryptionKey', () => {
         expect(getEncryptionKey().activeId).toBe('1');
     });
 
+    it('refuses the copied placeholder as the active key in production and still reads it as an older ring key', () => {
+        vi.stubEnv('ENCRYPTION_KEY', 'REPLACE_WITH_OUTPUT_OF_openssl_rand_hex_32');
+        vi.stubEnv('NODE_ENV', 'production');
+        expect(() => getEncryptionKey()).toThrow(/is a placeholder, not a secret/);
+        __resetKeyRingForTests();
+        vi.stubEnv('NODE_ENV', 'test');
+        const sealed = encrypt('seed', getEncryptionKey(), B);
+        __resetKeyRingForTests();
+        vi.stubEnv('ENCRYPTION_KEYS', 'k2=a-secret-of-thirty-two-character');
+        vi.stubEnv('ENCRYPTION_KEY_ACTIVE', 'k2');
+        vi.stubEnv('NODE_ENV', 'production');
+        const ring = getEncryptionKey();
+        expect(ring.activeId).toBe('k2');
+        expect(decrypt(sealed, ring, B)).toBe('seed');
+    });
+
     it('keeps whitespace around ENCRYPTION_KEY as part of the key and warns about it', () => {
         const secret = 'a-secret-of-thirty-two-character';
         vi.stubEnv('ENCRYPTION_KEY', secret);

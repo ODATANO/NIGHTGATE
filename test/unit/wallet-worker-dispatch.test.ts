@@ -4055,6 +4055,64 @@ describe('dust backing stays reserved until the wallet lists the spend', () => {
         }
     }, 15_000);
 
+    it('notes that fall short of the fee on every selection end with a code the pool retries on another sponsor', async () => {
+        const SESSION = 'session-sponsor-unbound-short1';
+        const facade = await initSession(SESSION);
+        stubIndexerTip();
+        const fromParts = ledgerTx.fromParts.getMockImplementation();
+        try {
+            facadeState.current = { dust: { progress: { appliedIndex: '95', isConnected: true } } };
+            wsTip.maxId = '100';
+            const notes = [1, 2, 3, 4].map(n => ({ token: { backingNight: `backing-S${n}`, nonce: `s${n}` }, generatedNow: 1_000n }));
+            facade.dust.state = {
+                subscribe(obs: any) {
+                    obs.next(dustStateOf(() => notes));
+                    return { unsubscribe() { /* noop */ } };
+                }
+            };
+            // Every dust spend adds as much to the fee as one note holds, so no selection ever covers it.
+            const feeWithSpends = () => 1_000n + 1_000n * BigInt(spendCoins.mock.calls.at(-1)![2].length);
+            mockUnboundCaller(() => ({ ...callerTx(), eraseProofs: () => ({ merge: () => ({ feesWithMargin: feeWithSpends }) }) }));
+            ledgerTx.fromParts.mockImplementation(() => ({ addIntent: (segment: any, intent: any) => ({ dustUnproven: true, segment, intent, eraseProofs: () => ({}) }) }));
+            spendCoins.mockClear();
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
+            expect(reply.ok).toBe(false);
+            expect(reply.error.nightgate).toMatchObject({ code: 'SPONSOR_DUST_UNAVAILABLE', status: 503 });
+            expect(reply.error.message).toMatch(/holds 4000 specks at the spend's block time, the fee needs 5000; 4 selections fell short/);
+        } finally {
+            vi.unstubAllGlobals();
+            ledgerTx.fromParts.mockImplementation(fromParts!);
+            await rpc('evict', { sessionId: SESSION });
+        }
+    }, 15_000);
+
+    it('a sponsor wallet that reports no protocol version ends with a code the pool retries on another sponsor', async () => {
+        const SESSION = 'session-sponsor-unbound-nover1';
+        const facade = await initSession(SESSION);
+        stubIndexerTip();
+        try {
+            facadeState.current = { activeProtocolVersion: undefined, dust: { progress: { appliedIndex: '95', isConnected: true } } };
+            wsTip.maxId = '100';
+            facade.dust.state = {
+                subscribe(obs: any) {
+                    obs.next(dustStateOf(() => [{ token: { backingNight: 'backing-NV', nonce: 'nv' }, generatedNow: 10n ** 9n }]));
+                    return { unsubscribe() { /* noop */ } };
+                }
+            };
+            mockUnboundCaller(callerTx);
+            facade.provingService.prove = vi.fn();
+            const reply = await rpc('sponsorUnboundTx', sponsorArgs(SESSION));
+            expect(reply.ok).toBe(false);
+            expect(reply.error.nightgate).toMatchObject({ code: 'FEE_SPONSOR_UNUSABLE', status: 412 });
+            expect(facade.provingService.prove).not.toHaveBeenCalled();
+            // Nothing went out, so the backing is free at once.
+            expect(workerExports.__noteLeaseForTests.held(`${SESSION}|backing-NV`)).toBeUndefined();
+        } finally {
+            vi.unstubAllGlobals();
+            await rpc('evict', { sessionId: SESSION });
+        }
+    }, 15_000);
+
     it("prices the fee with the tip block's ledger parameters and with the sponsor's own dust spend", async () => {
         const SESSION = 'session-sponsor-unbound-price1';
         const facade = await initSession(SESSION);

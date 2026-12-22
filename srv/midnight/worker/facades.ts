@@ -36,9 +36,12 @@ import { getWalletSdkVersion } from '../../utils/package-version';
 // Limit for the sync wait before building a tx, so a stuck indexer fails the job instead of hanging it.
 export const BALANCE_SYNC_TIMEOUT_MS = configMs('NIGHTGATE_BALANCE_SYNC_TIMEOUT_MS');
 
+/** The sync wait of one call: its own value when that is positive, else the configured limit. */
+export const syncWaitMs = (timeoutMs?: number): number => (timeoutMs && timeoutMs > 0 ? timeoutMs : BALANCE_SYNC_TIMEOUT_MS);
+
 /** `facade.waitForSyncedState()` never returns while the indexer lags, so it always gets a timeout. */
 export async function waitForSyncedStateBounded(entry: FacadeEntry, site: string, timeoutMs?: number): Promise<FacadeState> {
-    const bound = timeoutMs && timeoutMs > 0 ? timeoutMs : BALANCE_SYNC_TIMEOUT_MS;
+    const bound = syncWaitMs(timeoutMs);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const cancelled = rpcCancellation(`${site} sync wait`);
     try {

@@ -85,7 +85,7 @@ async function fillChainPositionOnPostgres(client, pending, lists) {
     }
     for (const c of pending) {
         const { n } = (await client.query(`SELECT count(*)::int AS n FROM ${c.table} WHERE ${c.column} IS NULL`)).rows[0];
-        if (n > 0) throw new Error(`${n} row(s) of ${c.table} got no ${c.column}: the row they belong to is missing, so they have no place in the chain. Remove them and run this again`);
+        if (n > 0) throw new DeltaRefusal(`${n} row(s) of ${c.table} got no ${c.column}: the row they belong to is missing, so they have no place in the chain. Remove them and run this again`);
         await client.query(`ALTER TABLE ${c.table} ALTER COLUMN ${c.column} SET NOT NULL`);
     }
     await client.query(SORT_MEMORY);
@@ -104,7 +104,7 @@ async function dropModelViewsOf(client, csn, views, tableName) {
     const dependents = (await client.query(DEPENDENT_VIEWS, [tableName.toLowerCase()])).rows;
     const foreign = dependents.filter(d => d.relkind !== 'v' || !views.has(d.relname));
     if (foreign.length > 0) {
-        throw new Error(`${foreign.map(d => d.relname).join(', ')} reads ${tableName} and is not part of the model: drop it, run this again, then create it again`);
+        throw new DeltaRefusal(`${foreign.map(d => d.relname).join(', ')} reads ${tableName} and is not part of the model: drop it, run this again, then create it again`);
     }
     for (const d of dependents) {
         await client.query(`DROP VIEW IF EXISTS "${d.relname}" CASCADE`);
@@ -198,7 +198,7 @@ async function prepareTablesOnPostgres() {
         const derived = pendingDerivedColumns(columnsOf);
         if (renames.length + keyChanges.length + toText.length + shorter.length + derived.length > 0) {
             const stored = columns.has('cds_model') ? (await client.query('SELECT csn FROM cds_model')).rows[0]?.csn : null;
-            if (!stored) throw new Error('the database has tables of an older version and no stored model (table cds_model), so `cds deploy` cannot bring it forward');
+            if (!stored) throw new DeltaRefusal('the database has tables of an older version and no stored model (table cds_model), so `cds deploy` cannot bring it forward');
             const csn = JSON.parse(stored);
             for (const r of renames) {
                 await client.query(`ALTER TABLE ${r.table} RENAME COLUMN ${r.from} TO ${r.to}`);

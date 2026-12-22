@@ -46,6 +46,11 @@ interface ReorgInfo {
 /** The lowest start of an empty index. Block 0 has no events and often no timestamp, so the first block that can be stored is block 1, the anchor. */
 const FIRST_START_HEIGHT = 2;
 
+/** The first height the crawler indexes into an empty index. */
+export function emptyIndexStartHeight(config: Pick<CrawlerConfig, 'startHeight'>): number {
+    return Math.max(config.startHeight ?? FIRST_START_HEIGHT, FIRST_START_HEIGHT);
+}
+
 /** stop() waits this long in total for the background passes and the in-flight batch or live block. */
 const STOP_DRAIN_MS = 30_000;
 /** Limit for each node or database call of stop(). A hung node must not hold up the process stop. */
@@ -62,7 +67,7 @@ export class MidnightCrawler {
     private ingestActive: boolean = false;
     private pendingRedrive: boolean = false;  // Set when a start request arrives while a pipeline is still running
     private processing: boolean = false;
-    private pendingHeights: number[] = [];  // Live heads that arrived while a block was being processed
+    private pendingHeights: number[] = [];  // Live heads that arrived while a block or a catch-up was running
     private ingestPromise: Promise<void> | null = null;
     private redriveTimer: NodeJS.Timeout | null = null;
     private liveProcessing: Promise<void> | null = null;
@@ -97,7 +102,7 @@ export class MidnightCrawler {
             requestTimeout: config.requestTimeout || 30000,
             fetchConcurrency: config.fetchConcurrency ?? 8,
             rpcBatchSize: config.rpcBatchSize ?? 32,
-            startHeight: Math.max(config.startHeight ?? FIRST_START_HEIGHT, FIRST_START_HEIGHT),
+            startHeight: emptyIndexStartHeight(config),
             maxBlocksPerSecond: config.maxBlocksPerSecond ?? 0,
             decodePayloads: config.decodePayloads ?? false,
             indexerSupplement: config.indexerSupplement ?? false,
@@ -453,7 +458,7 @@ export class MidnightCrawler {
                     if (!this.isRunning) break;
                     const h = prep.height;
                     const fetchMs = (fetchCompletedAt(prep) ?? Date.now()) - (prep.fetchStartedAt ?? Date.now());
-                    const fetchMsPerBlock = preps.length > 0 ? fetchMs / preps.length : fetchMs;
+                    const fetchMsPerBlock = fetchMs / preps.length;
 
                     const persistStart = Date.now();
                     await this.processor.persistPreparedBlock(prep);
@@ -491,7 +496,6 @@ export class MidnightCrawler {
                         await this.db.run(
                             UPDATE.entity(SyncState).set({
                                 // Progress against the whole chain, not this run, so it does not drop after a restart.
-                                // A chain with only genesis counts as 100%, because 0/0 would store null.
                                 syncProgress: Math.min(100, (h / tipHeight) * 100),
                                 blocksPerSecond: bps,
                                 consecutiveErrors: 0
@@ -625,7 +629,7 @@ export class MidnightCrawler {
 
         // After a reconnect, setOnReconnect in start() runs the pipeline again.
         this.subscriptionId = await this.nodeProvider.subscribeFinalizedHeads(async (header: BlockHeader) => {
-            if (!this.isRunning || this.isCatchingUp) return;
+            if (!this.isRunning) return;
 
             const height = MidnightNodeProvider.parseBlockNumber(header.number);
 
@@ -638,7 +642,13 @@ export class MidnightCrawler {
 
             this.liveProcessing = (async () => {
                 try {
-                    await this.processLiveBlock(header, height);
+                    if (this.isCatchingUp) {
+                        // The running catch-up read its tip before this head. One more after it fetches the head.
+                        await this.catchUpInFlight?.catch(() => undefined);
+                        this.pendingHeights.push(height);
+                    } else {
+                        await this.processLiveBlock(header, height);
+                    }
 
                     // Queued heads are not processed one by one. catchUp() fetches all missing blocks.
                     while (this.pendingHeights.length > 0 && this.isRunning) {

@@ -45,7 +45,6 @@ AGENTS.md
 **/*.local.md
 **/*.local.json
 presync
-db/enhancements.md
 scripts/probe-*.mjs
 !scripts/probe-indexer.mjs
 scripts/split-night-utxos.mjs

@@ -49,7 +49,7 @@ describe('client answer types', () => {
         // Hand-written declarations only: one next to its TypeScript source is build output.
         const files = ['src/sdk', 'src/browser', 'src/txbuilder'].flatMap(dir => readdirSync(dir).map(name => `${dir}/${name}`))
             .filter(file => /\.d\.m?ts$/.test(file) && !existsSync(file.replace(/\.d\.(m?)ts$/, '.$1ts')));
-        expect(files).toHaveLength(13);
+        expect(files).toHaveLength(12);
         for (const file of files) {
             const code = read(file).split('\n').filter(line => !/^\s*(\*|\/\*|\/\/)/.test(line)).map(line => line.split('//')[0].replace(/\/\*.*?\*\//g, ''));
             const typed = code.filter(line => /(:|<|\||=)\s*any\b|\bany\[\]|Record<string, any>/.test(line));

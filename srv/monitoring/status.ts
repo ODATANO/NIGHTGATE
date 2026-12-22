@@ -235,11 +235,11 @@ export async function buildReadiness(db: DbRunner): Promise<Readiness> {
 /** Turns the startup error into a short public reason. The raw error can contain the database path and SQL, and anyone can call getReadiness. */
 function summariseInitFailure(runtime: RuntimeState): string {
     if (runtime.mode === 'idle') {
-        return 'not initialized: Nightgate has not completed startup in this process';
+        return 'not initialized: NIGHTGATE has not completed startup in this process';
     }
     const raw = runtime.lastError ?? '';
     if (/schema is not deployed/i.test(raw)) {
-        return 'not initialized: database schema is not deployed or out of date, run scripts/apply-schema-delta.mjs';
+        return 'not initialized: database schema is not deployed or out of date, the server log names the steps';
     }
     if (/submission pipeline/i.test(raw)) {
         return 'not initialized: the submission pipeline did not start';
@@ -335,7 +335,7 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
     lines.push(`# TYPE ${metricPrefix}_runtime_topology_valid gauge`);
     lines.push(`${metricPrefix}_runtime_topology_valid ${topology.valid ? 1 : 0}`);
 
-    lines.push(`# HELP ${metricPrefix}_runtime_replicas Declared Nightgate process/replica count`);
+    lines.push(`# HELP ${metricPrefix}_runtime_replicas Declared NIGHTGATE process/replica count`);
     lines.push(`# TYPE ${metricPrefix}_runtime_replicas gauge`);
     lines.push(`${metricPrefix}_runtime_replicas ${topology.replicaCount}`);
     lines.push(`# HELP ${metricPrefix}_runtime_database_info Database kind in the label, the value is always 1`);
@@ -428,7 +428,7 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
 
 /** Version, network, proving mode, the crawler's node and a hash of each contract's compiled files.
  *  The hashes show why writes are refused after contract files changed on disk. */
-export async function buildRuntimeInfo(): Promise<NonNullable<Awaited<ReturnType<typeof getRuntimeInfo>>>> {
+export async function buildRuntimeInfo(): Promise<Answer<typeof getRuntimeInfo>> {
     const config = getNightgateConfig();
     const topology = getRuntimeTopology(config);
 

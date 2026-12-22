@@ -24,21 +24,17 @@ export interface ContractStatePolicy {
 
 export const DEFAULT_CONTRACT_STATE_POLICY: ContractStatePolicy = { history: 'none', watched: new Set() };
 
-function normalizeContractAddress(address: string): string {
-    return bareHex(address);
-}
-
 export function contractStatePolicy(history: string | undefined, watched: readonly string[] = []): ContractStatePolicy {
     const mode = (CONTRACT_STATE_HISTORY_MODES as readonly string[]).includes(history ?? '')
         ? history as ContractStateHistory
         : 'none';
-    return { history: mode, watched: new Set(watched.map(normalizeContractAddress).filter(Boolean)) };
+    return { history: mode, watched: new Set(watched.map(bareHex).filter(Boolean)) };
 }
 
 // A deploy's state is kept in every mode. Each call reads it, and there is one per contract.
 export function keepsStateHistory(policy: ContractStatePolicy, address: string | null | undefined, actionType: ContractAction['actionType'] | null | undefined): boolean {
     if (actionType === 'DEPLOY' || policy.history === 'all') return true;
-    if (policy.history === 'watched' && address) return policy.watched.has(normalizeContractAddress(address));
+    if (policy.history === 'watched' && address) return policy.watched.has(bareHex(address));
     return false;
 }
 
@@ -70,7 +66,7 @@ export interface CurrentStateInput {
 // A state from the same block is replaced, so the caller writes a block's states in the order of its actions.
 // Running it twice changes nothing.
 export async function upsertCurrentState(tx: DbRunner, row: CurrentStateInput): Promise<boolean> {
-    const address = normalizeContractAddress(row.contractAddress);
+    const address = bareHex(row.contractAddress);
     const existing: Pick<ContractState, 'height'> | null | undefined = await tx.run(
         SELECT.one.from(ContractStates).columns('height').where({ contractAddress: address })
     );
@@ -235,7 +231,7 @@ export async function contractStateAt(
     fetchState: ContractStateFetcher,
     fetchParameters: LedgerParametersFetcher
 ): Promise<ContractStateSnapshot | null> {
-    const address = normalizeContractAddress(rawAddress);
+    const address = bareHex(rawAddress);
     const current: ContractState | null | undefined = await db.run(
         SELECT.one.from(ContractStates)
             .columns('contractAddress', 'height', 'state', 'zswapState', 'stateHash', 'zswapStateHash', 'contractAction_ID')

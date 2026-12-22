@@ -150,7 +150,7 @@ Declared in `srv/utils/config-table.ts`. The table is generated with `npm run co
 | `NIGHTGATE_DEPLOY_RATE_LIMIT` | `deployRateLimit` | int (min 1) | `5` | Rate class `deploy`, `deployContract` calls per hour per session; default `5`. |
 | `NIGHTGATE_SPONSOR_RATE_LIMIT` | `sponsorRateLimit` | int (min 1) | `120` | Rate class `sponsor`, calls per hour per principal that the pool or a pinned sponsor pays for: `sponsorFinalized`, `sponsorUnbound`, `sponsorSwap`, `sponsorTransfer`, `mintFactoryToken`; default `120`. |
 | `NIGHTGATE_COMPUTE_RATE_LIMIT` | `computeRateLimit` | int (min 1) | `120` | Rate class `compute`, calls per hour per principal that compute or write without a transaction: `prepareDocumentProof`, `prepareMembershipSet`, `claimDisclosure`, `grantDisclosureToHolders`, `revokeHolderDisclosure`, `postSwapOffer`, `retireSwapOffer`, `reindexDisclosures` (per contract); default `120`. |
-| `NIGHTGATE_READ_RATE_LIMIT` | `readRateLimit` | int (min 1) | `60` | Rate class `read`, calls per minute per principal: `listSwapOffers`, `getSwapOffer`, `getBoardStatus`, `getReceiptKey`, `deriveTokenType`, `verifyDocument`, `verifyPredicateAttestation`, `getRuntimeInfo`, `getWalletBalance`, `getWalletSyncProgress`, `getSponsorPoolStatus`, `estimateSendTokenFee`, `getGrantUsage`, and the open probes `getHealth` and `getSyncStatus` per client address; default `60`. |
+| `NIGHTGATE_READ_RATE_LIMIT` | `readRateLimit` | int (min 1) | `60` | Rate class `read`, calls per minute per principal: `listSwapOffers`, `getSwapOffer`, `deriveTokenType`, `verifyDocument`, `verifyPredicateAttestation`, `getRuntimeInfo`, `getReorgHistory`, `getWalletBalance`, `getWalletSyncProgress`, `getSponsorPoolStatus`, `estimateSendTokenFee`, `getGrantUsage`, and the open probes `getHealth`, `getSyncStatus`, `getBoardStatus` and `getReceiptKey` per client address; default `60`. |
 | `NIGHTGATE_QUERY_RATE_LIMIT` | `queryRateLimit` | int (min 1) | `600` | Rate class `query`, reads per minute per principal: every entity read, the bound read functions, `getJobStatus` and the analytics functions. Each part of a `$batch` counts on its own; default `600`. |
 | `NIGHTGATE_QUERY_TIMEOUT_MS` | `queryTimeoutMs` | ms (min 0) | `15000` | PostgreSQL stops a statement of an entity read or a read function after this time, and the read answers 504 `QUERY_TIMEOUT`; default `15000`, `0` = no limit. SQLite has no such limit. |
 | `NIGHTGATE_QUERY_CONCURRENCY` | `queryConcurrency` | int (min 1) | `4` | Most entity reads and read functions one principal may run at the same time; one more answers 429. `getJobStatus` does not count. Default `4`. |
@@ -292,7 +292,7 @@ Every error response carries `error.code`. It is a specific code where a client 
 | `QUERY_NOT_INDEXED` | 400 |  | no | A read of a chain table filters or sorts by a column without an index; the message names the columns that have one. |
 | `PURE_CIRCUITS_UNAVAILABLE` | 404 |  | no | The artifact does not export the pure circuits this operation needs. |
 | `TOKEN_FACTORY_UNAVAILABLE` | 404 |  | no | No token-factory lineage is registered, or the artifact is not one. |
-| `RUNTIME_UNAVAILABLE` | 503 |  | yes | The runtime did not start (schema, network or worker); see getRuntimeInfo. |
+| `RUNTIME_UNAVAILABLE` | 503 |  | yes | Write actions are refused while the server starts, after a failed start, or after it lost the instance lease; see getReadiness. |
 | `SCHEMA_NOT_DEPLOYED` | 503 |  | no | The database schema is missing tables or columns; run the schema delta. |
 | `SESSION_NOT_FOUND` | 404 | yes | no | The wallet session does not exist, is inactive or belongs to another user. |
 | `SIGNING_KEY_EXPORT_REJECTED` | 400, 404, 409, 500 |  | no | The signing-key export was refused. The status says why: 400 a bad parameter, 404 no signing key for the contract, 409 the session or account holds no key yet, 500 a stored key does not decrypt. |
@@ -360,7 +360,7 @@ The CAP configuration chooses the database. SQLite runs one instance. The image 
 
 - Inject credentials through a CAP service binding or `cds_requires_db_credentials_*`.
 - The image uses pool `{ max: 20, acquireTimeoutMillis: 30000, destroyTimeoutMillis: 5000 }` and client `{ connectionTimeoutMillis: 10000 }`.
-- Run `cds deploy --profile production` before the first start. Back up before each upgrade.
+- Run `CDS_ENV=production node scripts/deploy-schema.mjs` before the first start. It deploys the model like `cds deploy` and prints no credentials. Back up before each upgrade.
 - SQLite to PostgreSQL: [docker.md#postgresql](docker.md#postgresql).
 - Delete `db/midnight.db*` when switching networks.
 

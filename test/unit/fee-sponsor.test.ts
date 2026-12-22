@@ -24,7 +24,6 @@ import {
     resolveFeeSponsor,
     ensureFeeSponsorFacade,
     prewarmFeeSponsorPool,
-    prewarmSyncBudgetMs,
     rewarmSponsorsAfterWorkerExit,
     FeeSponsorError
 } from '../../srv/submission/fee-sponsor';
@@ -270,14 +269,6 @@ describe('prewarmFeeSponsorPool (boot)', () => {
         expect(seen).toEqual([true]);
         expect(readPrewarmState()).toMatchObject({ running: false, total: 1, warmed: 1, failed: 0 });
         expect(readPrewarmState().finishedAt).toBeTruthy();
-    });
-
-    it('prewarmSyncBudgetMs: default 30 min, env override, invalid values fall back', () => {
-        expect(prewarmSyncBudgetMs({})).toBe(30 * 60 * 1000);
-        expect(prewarmSyncBudgetMs({ NIGHTGATE_SPONSOR_PREWARM_SYNC_MS: '0' })).toBe(0);
-        expect(prewarmSyncBudgetMs({ NIGHTGATE_SPONSOR_PREWARM_SYNC_MS: '600000' })).toBe(600000);
-        expect(prewarmSyncBudgetMs({ NIGHTGATE_SPONSOR_PREWARM_SYNC_MS: 'abc' })).toBe(30 * 60 * 1000);
-        expect(prewarmSyncBudgetMs({ NIGHTGATE_SPONSOR_PREWARM_SYNC_MS: '-5' })).toBe(30 * 60 * 1000);
     });
 
     it('is a no-op without a configured pool', async () => {

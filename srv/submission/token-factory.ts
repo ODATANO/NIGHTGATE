@@ -5,7 +5,7 @@ import { importRegisteredArtifact, getContractRegistration } from './contract-re
 import { deriveTokenFactoryIssuerSecret } from './contract-witnesses';
 import { derivedForSession, type SessionSeedOptions } from './wallet-material-factory';
 import { NightgateError } from '../utils/errors';
-import { HEX64_RE } from '../utils/hex';
+import { HEX64_RE } from '../utils/hex-patterns';
 
 export const TOKEN_FACTORY_REF = 'token-factory';
 export const TOKEN_FACTORY_MINT_CIRCUIT = 'mint';

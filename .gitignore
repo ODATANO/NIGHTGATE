@@ -74,8 +74,6 @@ CLAUDE.md
 AGENTS.md
 
 # Internal planning notes, kept local only
-VEILCORE-REVIEW.md
-db/enhancements.md
 docs/feature-requests/
 scripts/probe-dust-sync-rate.mjs
 scripts/zz-make-api-sponsors.mjs
@@ -112,8 +110,6 @@ db/walletstate-*.json
 # procedure. Deliberately untracked, this repo is public.
 OPERATIONS.local.md
 
-
-*review* 
 # Review records stay local
 REVIEW-*.md
 review-*.md

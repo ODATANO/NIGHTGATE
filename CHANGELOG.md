@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.50.1 - 2026-12-22
+
+`@odatano/nightgate-tx` 0.29.1 ships with it. No schema change.
+
+### Fixes
+
+- A production server refuses to start when its active `ENCRYPTION_KEY` is
+  the placeholder of `.env.example`. Elsewhere it warns. The file no longer
+  sets the key.
+- Sponsoring refuses an unshielded transfer whose coins belong to more than
+  one owner. Such a transfer could be read as one to another recipient.
+- `reindexFromHeight` without `height` answers 400. A missing height read
+  as 0, which rolls back the whole index. `effectiveStartHeight` names the
+  crawler's start height when no block is left.
+- `mintFactoryToken` and `burnFactoryToken` without `contractAddress`
+  answer 403 for a grant whose `allowedContracts` leave out the server's
+  factory.
+- `registerGranteeIdentity.scope` takes 500 characters and
+  `grantDisclosureToHolders.contentType` 100, and `$metadata` names both
+  lengths. A longer value answers 400. It was cut before.
+- Sponsoring an unbound transaction: a job fails with `FEE_SPONSOR_UNUSABLE`
+  when the sponsor wallet was unloaded or did not report its state, and with
+  `SPONSOR_DUST_UNAVAILABLE` when its dust selections fall short. Both had
+  no code.
+- A sponsor wallet paused after a failed unbound transaction stays held by
+  the bound job that uses it.
+- A workflow job parked before its first step runs again. It stayed without
+  an outcome.
+- The crawler indexes a block announced during a catch-up when the catch-up
+  ends. It waited for the next block before.
+- nightgate-tx: the parameters of a function call are URL-encoded, so a
+  value with `&`, `#` or `+` arrives as sent.
+- Operator tools refuse a SQLite file given together with
+  `NIGHTGATE_DB_URL`. `scripts/migrate-sqlite-to-postgres.mjs` reads the
+  source in one transaction and stops when a server still holds it.
+  `scripts/presync-wallets.mjs --only` with an unknown label exits 2.
+  `scripts/check-server.mjs` reads `dustAvailableCount`.
+
+### Changes
+
+- `scripts/derive-keys.mjs` is removed. `deriveWalletInfo` on a running
+  server answers the same, see `docs/quickstart.md`.
+- `RUNTIME_UNAVAILABLE` names `resumeCrawler` when only the crawler did not
+  start.
+- `integration:postgres` covers two requests with one idempotency key. The
+  script `test:pg-idempotency` is removed.
+- `check:release` builds first and generates the model types once.
+
 ## 0.50.0 - 2026-12-21
 
 `@odatano/nightgate-tx` 0.29.0 ships with it. BREAKING for readers of

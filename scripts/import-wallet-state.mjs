@@ -7,9 +7,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-// The server's package (its node_modules and compiled srv/) is the current directory, or the directory this script sits in.
-const packageRoot = fs.existsSync(path.join(process.cwd(), 'srv/submission/wallet-sync-state-store.js')) ? process.cwd() : scriptRoot;
+// The server's package, with its node_modules and compiled srv/.
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const hostRequire = createRequire(path.join(packageRoot, 'package.json'));
 const fromServer = (file) => hostRequire(path.join(packageRoot, file));
 

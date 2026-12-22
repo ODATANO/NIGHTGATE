@@ -452,6 +452,25 @@ describe('mintFactoryToken', () => {
         expect(tokenFactory.issuerKeyForSession).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: 'mint-f1', expectedUserId: 'test-user' }));
     });
 
+    test('a grant with a contract list is checked against the instance default when the call names no factory', async () => {
+        const { srv, tokenFactory } = setup();
+        vi.stubEnv('NIGHTGATE_TOKEN_FACTORY_CONTRACT', FACTORY);
+        const other = '5f'.repeat(32);
+        for (const action of ['mintFactoryToken', 'burnFactoryToken']) {
+            const outside = fakeRequest({ ...valid, contractAddress: undefined });
+            outside.agentGrant = requestGrant({ allowedContracts: [other] });
+            await srv.handlers[action](outside);
+            expect(outside.reject, action).toHaveBeenCalledWith(403, `contract '${FACTORY.slice(0, 16)}' is not in this agent grant's allowedContracts`);
+        }
+        expect(tokenFactory.issuerKeyForSession).not.toHaveBeenCalled();
+        expect(mockStartJob).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'mintFactoryToken' }));
+
+        const listed = fakeRequest({ ...valid, contractAddress: undefined });
+        listed.agentGrant = requestGrant({ allowedContracts: [other, FACTORY.toUpperCase()] });
+        await srv.handlers['mintFactoryToken'](listed);
+        expect(listed.reject).not.toHaveBeenCalled();
+    });
+
     test('the executor records the landed type as learned and on the grant, and returns it with the call result', async () => {
         const submitter = makeSuccessfulSubmitter();
         setup({ submitterFactory: vi.fn(() => submitter) });
