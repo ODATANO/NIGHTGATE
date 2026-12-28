@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.50.2 - 2026-12-28
+
+Development tooling only. The server and `@odatano/nightgate-tx` 0.29.1 are
+unchanged, no schema change.
+
+### Changes
+
+- `@sap/cds-dk` 10.2.2 brings the fixed tar and ws. `npm run check:audit`
+  has no exception left.
+
 ## 0.50.1 - 2026-12-22
 
 `@odatano/nightgate-tx` 0.29.1 ships with it. No schema change.
