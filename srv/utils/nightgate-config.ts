@@ -1,7 +1,7 @@
 import cds from '@sap/cds';
 import { deriveIndexerWsUrl } from './indexer-url';
 import { configBool, configEnum, configInt, configList, configString, setConfigOverrideSource, setConfigWarnSink } from './config';
-import { VALID_GRANTEE_BINDINGS, VALID_NIGHTGATE_NETWORKS, camelConfigKey, capConfigValue, formerCapKeys, formerEnvKeys, type EnumConfigValue } from './config-table';
+import { VALID_GRANTEE_BINDINGS, VALID_NIGHTGATE_NETWORKS, type EnumConfigValue } from './config-table';
 import type { CrawlerConfig } from '../crawler/Crawler';
 
 // Lets the getters in `./config` also read `cds.requires.nightgate`, and log through cds.
@@ -196,46 +196,6 @@ export function resolveOverrideIndexerEndpoints(
         indexerHttpUrl: http || defaults?.http || '',
         indexerWsUrl: perNetwork.indexerWsUrl || (http ? deriveIndexerWsUrl(http) : defaults?.ws || '')
     };
-}
-
-export const RETIRED_DEPLOY_SWITCH = 'is no longer a setting of the server: a grant with allowDeploy and budget left decides, and a caller without a token may deploy; remove it';
-
-/** Variables an older version read, each with what holds now. */
-export const RETIRED_SETTINGS: Readonly<Record<string, string>> = {
-    NIGHTGATE_SPONSOR_ALLOW_DEPLOY: RETIRED_DEPLOY_SWITCH,
-    NIGHTGATE_ALLOW_PRODUCTION_SQLITE: 'is no longer a setting: SQLite with one instance is a supported way to run; remove it',
-    NIGHTGATE_BATCH_SEGMENT_MODE: 'is no longer a setting: a batch is always ordered and checked before proving; remove it',
-    NIGHTGATE_PRIVATE_STATE_BACKEND: 'is no longer a setting: private contract state is stored encrypted in the database; remove it',
-    NIGHTGATE_ZK_CONFIG_BASE: 'is no longer a setting: nothing read it, and a relative contract path counts from the working directory; remove it',
-    NIGHTGATE_ACCEPT_UNBOUND_ENVELOPES: 'is no longer a setting: every stored secret is bound to its column and row; remove it',
-    NIGHTGATE_ASSUME_DB_NETWORK: 'is no longer a setting: a database records its network; remove it'
-};
-
-/** The key a retired variable had under `cds.requires.nightgate`. */
-const RETIRED_CAP_KEYS: Readonly<Record<string, string>> = { NIGHTGATE_ZK_CONFIG_BASE: 'zkConfigBasePath' };
-
-/** Warns for every retired setting that is still set, as a variable or in the CDS configuration. Returns how many are. */
-export function warnIfRetiredSettingsSet(config?: NightgateConfig, warn: (msg: string) => void = (m) => cds.log('nightgate:config').warn(m)): number {
-    let found = 0;
-    for (const [name, now] of Object.entries(RETIRED_SETTINGS)) {
-        const capKey = RETIRED_CAP_KEYS[name] ?? camelConfigKey(name);
-        const set = [
-            String(process.env[name] ?? '').trim() !== '' && name,
-            capConfigValue(config as Record<string, unknown> | undefined, capKey) !== undefined && `cds.requires.nightgate.${capKey}`
-        ].filter((spelling): spelling is string => typeof spelling === 'string');
-        for (const spelling of set) warn(`${spelling} ${now}`);
-        found += set.length;
-    }
-    return found;
-}
-
-/** Warns for every setting written under a key the server does not read, and names the key it reads. */
-export function warnIfFormerConfigKeys(config?: NightgateConfig, warn: (msg: string) => void = (m) => cds.log('nightgate:config').warn(m)): number {
-    const former = formerCapKeys(config as Record<string, unknown> | undefined);
-    for (const { former: key, now } of former) warn(`cds.requires.nightgate.${key} is not read; the setting is ${now}`);
-    const renamed = formerEnvKeys(process.env);
-    for (const { former: key, now } of renamed) warn(`${key} is not read; the setting is ${now}`);
-    return former.length + renamed.length;
 }
 
 export function resolveNightgateRuntimeConfig(config: NightgateConfig = {}): {

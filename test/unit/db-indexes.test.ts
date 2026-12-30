@@ -2,7 +2,7 @@
  *  A renamed column fails here, not at the start. */
 
 import cds from '@sap/cds';
-import { NIGHTGATE_INDEXES, ensureIndexes, indexStatement } from '../../srv/utils/db-indexes';
+import { NIGHTGATE_INDEXES, ensureIndexes, indexStatement, tableColumns } from '../../srv/utils/db-indexes';
 
 cds.test(__dirname + '/../..');
 
@@ -86,6 +86,14 @@ describe('db-indexes', () => {
         expect(indexStatement(spec, 'postgres')).toBe('CREATE INDEX IF NOT EXISTS x ON t (a DESC NULLS LAST)');
         expect(indexStatement(spec, 'sqlite')).toBe('CREATE INDEX IF NOT EXISTS x ON t (a DESC)');
         expect(indexStatement(spec)).toBe('CREATE INDEX IF NOT EXISTS x ON t (a DESC)');
+    });
+
+    it('the columns of a table are read from the database, in lowercase; a missing table has none', async () => {
+        const columns = await tableColumns(db, 'sqlite', 'midnight_WalletSessions');
+        expect(columns).toContain('sessionid');
+        expect(columns).not.toContain('id');
+        expect(await tableColumns(db, 'sqlite', 'midnight_NoSuchTable')).toEqual([]);
+        expect(await tableColumns(db, 'hana', 'midnight_WalletSessions')).toEqual([]);
     });
 
     it('passes the db kind through to every statement', async () => {

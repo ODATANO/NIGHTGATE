@@ -133,24 +133,6 @@ vi.mock('../../srv/utils/sync-state', () => ({
     SyncStateNetworkMismatchError: class SyncStateNetworkMismatchError extends Error {}
 }));
 
-// The retirement has its own test against a real database (swap-offers.test.ts).
-const mockRetireOffers = vi.hoisted(() => (vi.fn(async (..._args: unknown[]) => 0)));
-vi.mock('../../srv/submission/swap-offers', () => ({
-    retireOffersForOneTaker: mockRetireOffers
-}));
-
-// Both steps have their own tests against a real database (nightgate-service.test.ts, column-renames.test.ts).
-const mockBackfillOwners = vi.hoisted(() => (vi.fn(async (..._args: unknown[]) => 0)));
-const mockSortTxValues = vi.hoisted(() => (vi.fn(async (..._args: unknown[]) => 0)));
-const mockRenameActions = vi.hoisted(() => (vi.fn(async (..._args: unknown[]) => 0)));
-vi.mock('../../srv/submission/job-store', () => ({
-    backfillRowOwners: mockBackfillOwners,
-    sortStoredTxValues: mockSortTxValues,
-    renameStoredActions: mockRenameActions,
-    renameStoredErrorCodes: vi.fn(async () => 0),
-    moveStoredDiffCounts: vi.fn(async () => 0)
-}));
-
 // The lease has its own tests against a real database (instance-lease.test.ts).
 const mockAcquireLease = vi.hoisted(() => (vi.fn(async (..._args: unknown[]) => undefined)));
 const mockReleaseLease = vi.hoisted(() => (vi.fn(async () => undefined)));
@@ -410,17 +392,6 @@ describe('runtime initialize', () => {
         expect(mockStartCrawler).not.toHaveBeenCalled();
     });
 
-    it('refuses to start on a database whose wallet sessions still have their former key column', async () => {
-        const { SchemaNotDeployedError } = await import('../../src/index.js');
-        mockDbRun.mockImplementation(async (query: unknown) => catalog(query, { midnight_Blocks: ['ID', 'height'], midnight_WalletSessions: ['ID', 'sessionId', 'label'] }) ?? {});
-
-        const err = await initialize().catch(e => e);
-        expect(err).toBeInstanceOf(SchemaNotDeployedError);
-        expect(err.missingTable).toBe('midnight.WalletSessions (its key is sessionId)');
-        expect(err.message).toContain('the former key column ID is still there');
-        expect(mockStartCrawler).not.toHaveBeenCalled();
-    });
-
     it('fails closed before schema or worker startup when multiple replicas are declared', async () => {
         vi.stubEnv('NIGHTGATE_REPLICA_COUNT', '2');
 
@@ -444,7 +415,7 @@ describe('runtime initialize', () => {
         mockDbRun.mockImplementation(async () => []);
 
         const err = await initialize().catch(e => e);
-        expect(err.message).toMatch(/apply-schema-delta\.mjs --postgres`, then `node scripts\/deploy-schema\.mjs/);
+        expect(err.message).toMatch(/Fix: `node scripts\/deploy-schema\.mjs`/);
         expect(err.message).not.toMatch(/npm run deploy|NIGHTGATE_DB_PATH/);
     });
 
@@ -526,18 +497,6 @@ describe('runtime initialize', () => {
         // A process that does not hold the lease only reads: no index is created, no row deleted.
         const writes = mockDbRun.mock.calls.map(([q]) => q).filter((q) => (typeof q === 'string' && /^\s*(CREATE|DROP)/i.test(q)) || q?.DELETE || q?.INSERT || q?.UPDATE);
         expect(writes).toEqual([]);
-        expect(mockRetireOffers).not.toHaveBeenCalled();
-        expect(mockBackfillOwners).not.toHaveBeenCalled();
-        expect(mockSortTxValues).not.toHaveBeenCalled();
-        expect(mockRenameActions).not.toHaveBeenCalled();
-    });
-
-    it('retires the offers posted for one taker, sorts stored transaction values and records row owners only after it holds the lease', async () => {
-        await initialize();
-        for (const step of [mockRetireOffers, mockRenameActions, mockSortTxValues, mockBackfillOwners]) {
-            expect(step).toHaveBeenCalledTimes(1);
-            expect(mockAcquireLease.mock.invocationCallOrder[0]).toBeLessThan(step.mock.invocationCallOrder[0]);
-        }
     });
 
     it('creates the indexes only after it holds the lease', async () => {
@@ -552,15 +511,5 @@ describe('runtime initialize', () => {
         await expect(initialize()).rejects.toThrow(/NIGHTGATE_RECEIPT_SIGNING_KEY must be 64 hex characters/);
         expect(mockStartCrawler).not.toHaveBeenCalled();
         expect(getStatus()).toEqual(expect.objectContaining({ initialized: false, mode: 'offline' }));
-    });
-
-    it('stays offline when the database cannot be prepared', async () => {
-        mockRenameActions.mockRejectedValueOnce(new Error('database is locked'));
-
-        await expect(initialize()).rejects.toThrow(/database is locked/);
-        expect(mockRecoverJobs).not.toHaveBeenCalled();
-        expect(mockStartJobProcessor).not.toHaveBeenCalled();
-        expect(mockStartCrawler).not.toHaveBeenCalled();
-        expect(getStatus()).toEqual(expect.objectContaining({ initialized: false, mode: 'offline', lastError: 'database is locked' }));
     });
 });

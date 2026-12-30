@@ -3,7 +3,6 @@
 import fs from 'node:fs';
 import cds from '@sap/cds';
 import { configList, configFlag, configString, configIsSet } from '../utils/config';
-import { RETIRED_DEPLOY_SWITCH } from '../utils/nightgate-config';
 import { NightgateError, errorMessage } from '../utils/errors';
 import { HEX64_RE, bareHex } from '../utils/hex-patterns';
 import { sharedLearnedTokenTypes } from './learned-token-types';
@@ -192,7 +191,7 @@ function readPolicyFile(filePath: string): SponsorPolicy {
     for (const flag of ['allowDeploy', 'allowContractMints', 'allowSwaps', 'allowTransfers', 'shareMintedTokenTypes', 'allowUnshieldedOffers']) {
         if (parsed[flag] !== undefined && typeof parsed[flag] !== 'boolean') throw new Error(`${flag} must be a boolean`);
     }
-    if (parsed.allowDeploy !== undefined) log.warn(`${filePath}: allowDeploy ${RETIRED_DEPLOY_SWITCH}`);
+    if (parsed.allowDeploy !== undefined) log.warn(`${filePath}: allowDeploy is no longer a setting of the server: a grant with allowDeploy and budget left decides, and a caller without a token may deploy; remove it`);
     const rateLimits = readRateLimits(parsed.rateLimits);
     const contractCircuits = validateContractCircuits('contractCircuits', parsed.contractCircuits);
     const allowedContracts = contractAddresses(validatePolicyList('allowedContracts', parsed.allowedContracts));

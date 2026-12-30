@@ -1,9 +1,8 @@
 /** One viewing key is one account. An account stored under another spelling of the key moves to the lowercase spelling.
  *  Runs over real rows with the real encryption. */
 
-import assert from 'node:assert/strict';
 import cds from '@sap/cds';
-import { KeyRing, decrypt, encrypt, hashViewingKey, setKeyRing, getEncryptionKey, __resetKeyRingForTests } from '../../srv/utils/crypto';
+import { KeyRing, encrypt, hashViewingKey, setKeyRing, getEncryptionKey, __resetKeyRingForTests } from '../../srv/utils/crypto';
 import { walletSessionViewingKeyBinding } from '../../srv/utils/envelope-bindings';
 import {
     deriveAccountId, deriveStoragePassword, moveAccountOfSpelling, adoptFormerSpellings, otherSpellings
@@ -11,9 +10,8 @@ import {
 import { CapDbPrivateStateProvider } from '../../srv/midnight/CapDbPrivateStateProvider';
 import { loadSyncState, saveSyncState, __resetDbHandleForTests, __resetEncryptionCacheForTests } from '../../srv/submission/wallet-sync-state-store';
 import { resolveAccountDek, privateStatePasswordFromDek, clearAllAccountDeks } from '../../srv/submission/account-keys';
-import { adoptStoredSpellings } from '../../srv/sessions/wallet-session-sweep';
 import { recordsOf, type DbRunner } from '../../srv/utils/db-types';
-import { AccountKeys, PrivateStates, WalletSessions, WalletSyncStates } from '#cds-models/midnight';
+import { PrivateStates, WalletSessions, WalletSyncStates } from '#cds-models/midnight';
 
 cds.test(__dirname + '/../..');
 
@@ -189,7 +187,7 @@ describe('one account per viewing key', () => {
         expect(await (await providerFor(upper)).forContract(CONTRACT).get('ps-1')).toEqual({ v: 1 });
     });
 
-    describe('stored sessions at start', () => {
+    describe('a connect next to stored sessions', () => {
         async function openSession(sessionId: string, viewingKey: string): Promise<void> {
             const now = new Date().toISOString();
             await db.run(INSERT.into(WalletSessions).entries({
@@ -198,52 +196,6 @@ describe('one account per viewing key', () => {
                 connectedAt: now, expiresAt: new Date(Date.now() + 3_600_000).toISOString(), isActive: true
             }));
         }
-        const sessionOf = async (sessionId: string) => db.run(SELECT.one.from(WalletSessions).where({ sessionId }));
-        const keyOf = async (sessionId: string) => {
-            const sealed = (await sessionOf(sessionId))?.encryptedViewingKey;
-            assert(sealed);
-            return decrypt(sealed, RING, walletSessionViewingKeyBinding(sessionId));
-        };
-
-        test('a session with another spelling gets the lowercase key and its account moves', async () => {
-            const lower = freshKey();
-            const upper = lower.toUpperCase();
-            const other = freshKey();
-            await openSession('00000000-0000-4000-8000-0000000000a1', upper);
-            await openSession('00000000-0000-4000-8000-0000000000a2', upper);
-            await openSession('00000000-0000-4000-8000-0000000000a3', other);
-            const untouched = (await sessionOf('00000000-0000-4000-8000-0000000000a3'))?.encryptedViewingKey;
-            assert(untouched);
-            await (await providerFor(upper)).forContract(CONTRACT).set('ps-1', { v: 1 });
-
-            expect(await adoptStoredSpellings(db)).toBe(1);
-            clearAllAccountDeks();
-
-            for (const id of ['00000000-0000-4000-8000-0000000000a1', '00000000-0000-4000-8000-0000000000a2']) {
-                expect(await keyOf(id)).toBe(lower);
-                expect((await sessionOf(id))?.viewingKeyHash).toBe(hashViewingKey(lower));
-            }
-            expect((await sessionOf('00000000-0000-4000-8000-0000000000a3'))?.encryptedViewingKey).toBe(untouched);
-            expect(await (await providerFor(lower)).forContract(CONTRACT).get('ps-1')).toEqual({ v: 1 });
-            expect(await storedUnder(upper)).toEqual(NOTHING);
-            expect(await adoptStoredSpellings(db)).toBe(0);
-        });
-
-        test('a session whose account cannot be moved keeps its key and its account', async () => {
-            const lower = freshKey();
-            const upper = lower.toUpperCase();
-            await openSession('00000000-0000-4000-8000-0000000000b1', upper);
-            await (await providerFor(upper)).forContract(CONTRACT).set('ps-1', { v: 1 });
-            await db.run(UPDATE.entity(AccountKeys).set({ wrappedDek: 'broken', wrappedDekByViewingKey: 'broken' }).where({ accountId: deriveAccountId(upper) }));
-            clearAllAccountDeks();
-
-            expect(await adoptStoredSpellings(db)).toBe(0);
-
-            expect(await keyOf('00000000-0000-4000-8000-0000000000b1')).toBe(upper);
-            expect(await storedUnder(upper)).toMatchObject({ AccountKeys: 1, PrivateStates: 1 });
-            expect(await storedUnder(lower)).toEqual(NOTHING);
-        });
-
         test('a connect is refused while an open session holds the other spelling, and moves the account once it is closed', async () => {
             const lower = freshKey();
             const upper = lower.toUpperCase();

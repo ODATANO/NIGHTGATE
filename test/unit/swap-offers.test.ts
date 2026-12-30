@@ -271,25 +271,6 @@ describe('offer board over HTTP', () => {
         expect(take.status).toBe(400);
     });
 
-    it('at start an open offer that was posted for one taker is retired; other offers keep their status', async () => {
-        const db = await cds.connect.to('db');
-        const posts: string[] = [];
-        for (const seed of [63, 64, 65]) {
-            describeAs({ gives: [T_CERT, '1'], wants: [T_CREDIT, String(seed)], nullifiers: [nullifier(seed)] });
-            posts.push((await post('postSwapOffer', { offer: halfText(seed) }, asA)).data.offerId);
-        }
-        const [forOne, forAll, filledForOne] = posts;
-        await db.run(cds.ql.UPDATE.entity(SwapOffers).set({ takerSecretHash: 'cd'.repeat(32) }).where({ ID: [forOne, filledForOne] }));
-        await offersModule.closeSwapOffersByNullifiers(db, [nullifier(65)], 'ef'.repeat(32));
-
-        expect(await offersModule.retireOffersForOneTaker(db)).toBe(1);
-        expect((await getOffer(forOne, asB)).data).toMatchObject({ status: 'retired' });
-        expect((await getOffer(forOne, asB)).data.closedAt).toBeTruthy();
-        expect((await getOffer(forAll, asB)).data.status).toBe('open');
-        expect((await getOffer(filledForOne, asB)).data.status).toBe('filled');
-        expect(await offersModule.retireOffersForOneTaker(db)).toBe(0);
-    });
-
     it("getSwapOffer reads one offer by id in the board's shape, open or closed, for every token", async () => {
         describeAs({ gives: [T_CERT, '1'], wants: [T_CREDIT, '70'], nullifiers: [nullifier(71)] });
         const posted = await post('postSwapOffer', { offer: halfText(31), tags: ['single'] }, asA);

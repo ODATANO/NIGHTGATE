@@ -123,11 +123,6 @@ export type JobErrorCode = { [K in keyof Specs]: Specs[K] extends { job: true } 
 /** A reject of the node, by the node's own number: `1010`, `1010/<ledger error>`, `1014` or `1016`. */
 export type NodeRejectCode = '1010' | '1014' | '1016' | `1010/${number}`;
 
-/** Any code of the table. A job keeps such a code, also one without the `job` mark. */
-export function isTableErrorCode(code: unknown): code is keyof Specs {
-    return typeof code === 'string' && Object.prototype.hasOwnProperty.call(ERROR_CODES, code);
-}
-
 export function isJobErrorCode(code: unknown): code is JobErrorCode {
     return typeof code === 'string' && (ERROR_CODES as Record<string, ErrorCodeSpec>)[code]?.job === true;
 }

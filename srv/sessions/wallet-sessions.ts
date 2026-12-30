@@ -28,7 +28,7 @@ import { receiverKind, RECEIVER_PREFIXES } from '../utils/midnight-address';
 import { withTimeout } from '../utils/timeout';
 import { rejectIfMainnetBlocked } from '../submission/actions/common';
 
-export { closeSessionsFromPreviousProcess, startSessionCleanup, adoptStoredSpellings } from './wallet-session-sweep';
+export { closeSessionsFromPreviousProcess, startSessionCleanup } from './wallet-session-sweep';
 
 const { SELECT, INSERT, UPDATE } = cds.ql;
 

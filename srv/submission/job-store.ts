@@ -2,15 +2,13 @@
 import { afterLockAttempts, withLockContentionRetry } from './db-write-retry';
 import cds from '@sap/cds';
 import { AsyncResource } from 'async_hooks';
-import { AgentGrants, BackgroundJobs, PendingSubmissions, TransactionIdentifiers, PredicateAttestations, DisclosureGrants, type AgentGrant, type BackgroundJob, type PredicateAttestation } from '#cds-models/midnight';
+import { BackgroundJobs, PendingSubmissions, type BackgroundJob } from '#cds-models/midnight';
 import { type SubmissionErrorClassification } from './TransactionSubmitter';
 import { runtimeInstanceId } from '../utils/runtime-topology';
-import { affectedRows, textsOf, type DbRunner } from '../utils/db-types';
-import { JOB_ADMISSION_RETRY_AFTER_S, NightgateError, errorMessage, isNodeRejectCode, isTableErrorCode, type JobErrorCode } from '../utils/errors';
-import { parseJsonStringList } from '../utils/json-list';
-import { RENAMED_JOB_KINDS, currentActionName } from './job-kinds';
-import { jobKindTraits, storedCommand } from './job-registry';
-import { isJobObject, parseJobJson, safeStringify } from './job-json';
+import { affectedRows, type DbRunner } from '../utils/db-types';
+import { JOB_ADMISSION_RETRY_AFTER_S, NightgateError, errorMessage, type JobErrorCode } from '../utils/errors';
+import { jobKindTraits } from './job-registry';
+import { safeStringify } from './job-json';
 import type { SubmitIntentCoordinates } from './submit-intent';
 
 const { SELECT, UPDATE } = cds.ql;
@@ -158,166 +156,6 @@ export async function dropPendingJobsForClosedSessions(sessionIds: string[]): Pr
         }
     });
     return dropped;
-}
-
-const OWNED_ROW_SOURCES = [
-    {
-        entity: PredicateAttestations,
-        kinds: ['proveFieldPredicate', 'proveFieldEquality', 'proveFieldMembership',
-            'proveDocumentIntegrity', 'proveDocumentDiff', 'proveClaims'],
-        rowIds: (r: Record<string, unknown>) => {
-            const claims: unknown[] = Array.isArray(r.claims) ? r.claims : [];
-            return [r.predicateAttestationId, ...claims.map(c => (isJobObject(c) ? c.predicateAttestationId : undefined))];
-        }
-    },
-    { entity: DisclosureGrants, kinds: ['grantDisclosure'], rowIds: (r: Record<string, unknown>) => [r.disclosureGrantId] }
-] as const;
-
-// A job is stored right after its rows, so a job much newer than the newest row without an owner cannot name one.
-const OWNER_BACKFILL_SLACK_MS = 60 * 60 * 1000;
-
-/** Rows without an owner get the user and session of the job that wrote them. Returns how many rows it filled. */
-export async function backfillRowOwners(db: DbRunner): Promise<number> {
-    let filled = 0;
-    for (const source of OWNED_ROW_SOURCES) {
-        const unowned: Array<{ ID: string; createdAt?: string | null; modifiedAt?: string | null }> =
-            (await db.run(SELECT.from(source.entity).columns('ID', 'createdAt', 'modifiedAt').where({ userId: null }))) ?? [];
-        if (unowned.length === 0) continue;
-        const open = new Map(unowned.map(r => [r.ID, r.modifiedAt ?? null]));
-        const newestMs = unowned.reduce((max, r) => Math.max(max, Date.parse(r.createdAt ?? '') || 0), 0);
-        const jobsOf = SELECT.from(BackgroundJobs).columns('ID', 'requestedBy', 'sessionId', 'request', 'command', 'commandEncoding')
-            .where({ kind: { in: [...source.kinds] } });
-        if (newestMs > 0) jobsOf.and({ createdAt: { '<=': new Date(newestMs + OWNER_BACKFILL_SLACK_MS).toISOString() } });
-        const jobs: BackgroundJob[] = (await db.run(jobsOf)) ?? [];
-        for (const job of jobs) {
-            // A single proof names its row only in the command.
-            const named = new Set<unknown>();
-            for (const read of [() => parseJobJson(job.request), () => storedCommand(job)]) {
-                let fields: unknown = null;
-                try { fields = read(); } catch { /* unreadable: nothing to take from it */ }
-                for (const id of source.rowIds(isJobObject(fields) ? fields : {})) named.add(id);
-            }
-            for (const id of named) {
-                if (typeof id !== 'string' || !open.has(id)) continue;
-                // The row keeps its change time: writing the owner is no change a reader should see.
-                const set = { userId: job.requestedBy, sessionId: job.sessionId, modifiedAt: open.get(id) };
-                open.delete(id);
-                filled += affectedRows(await db.run(UPDATE.entity(source.entity).set(set).where({ ID: id, userId: null })));
-            }
-        }
-    }
-    return filled;
-}
-
-/** A document diff of an older version kept its `k` in `threshold`. Moves it to `k`. Returns the rows changed. */
-export async function moveStoredDiffCounts(db: DbRunner): Promise<number> {
-    const rows: Array<Pick<PredicateAttestation, 'ID' | 'threshold'>> = (await db.run(
-        SELECT.from(PredicateAttestations).columns('ID', 'threshold').where({ predicate: 'documentDiff', threshold: { '!=': null } })
-    )) ?? [];
-    let moved = 0;
-    for (const row of rows) {
-        const set = { k: Number(row.threshold), threshold: null, modifiedAt: UNCHANGED_AT };
-        moved += affectedRows(await db.run(UPDATE.entity(PredicateAttestations).set(set).where({ ID: row.ID, predicate: 'documentDiff' })));
-    }
-    return moved;
-}
-
-// A ledger hash has 64 hex characters. A ledger identifier has 66 and starts with 00.
-const HASH_SHAPED = '_'.repeat(64);
-const ID_SHAPED = `00${'_'.repeat(64)}`;
-const UNCHANGED_AT = { xpr: [{ ref: ['modifiedAt'] }] };
-
-/** Tables that record the ledger hash of the transaction that settled a row. Named by entity, because the column differs per table. */
-const EVIDENCE_COLUMNS = [
-    ['midnight.Documents', 'anchoredTxHash'], ['midnight.PredicateAttestations', 'provenTxHash'],
-    ['midnight.DisclosureGrants', 'grantedTxHash'], ['midnight.DisclosureGrants', 'revokedTxHash'], ['midnight.SwapOffers', 'filledTxHash'],
-    ['midnight.LearnedTokenTypes', 'txHash']
-] as const;
-
-/** Sorts what an older version stored under one name: a ledger hash kept as the identifier moves to `txHash`,
- *  and an identifier kept as a row's evidence becomes the ledger hash where a job or the index knows it. Returns the rows changed. */
-export async function sortStoredTxValues(db: DbRunner): Promise<number> {
-    let changed = 0;
-    const hashFirst = { xpr: [{ func: 'coalesce', args: [{ ref: ['txHash'] }, { ref: ['txId'] }] }] };
-    for (const entity of ['midnight.BackgroundJobs', 'midnight.PendingSubmissions']) {
-        changed += affectedRows(await db.run(
-            UPDATE.entity(entity).set({ txHash: hashFirst, txId: null, modifiedAt: UNCHANGED_AT }).where({ txId: { like: HASH_SHAPED } })
-        ));
-    }
-    for (const [entity, column] of EVIDENCE_COLUMNS) {
-        const ids = await textsOf(db, SELECT.distinct.from(entity).columns(column).where({ [column]: { like: ID_SHAPED } }), column);
-        for (let i = 0; i < ids.length; i += 200) {
-            const chunk = ids.slice(i, i + 200);
-            const hashOf = new Map<string, string>();
-            const indexed = await db.run(
-                SELECT.from(TransactionIdentifiers).columns(i => { i.txId, i.transaction(t => { t.txHash }) }).where({ txId: { in: chunk } })
-            );
-            const jobs: Array<Pick<BackgroundJob, 'txId' | 'txHash'>> = await db.run(
-                SELECT.from(BackgroundJobs).columns('txId', 'txHash').where({ txId: { in: chunk }, txHash: { '!=': null } })
-            );
-            for (const known of indexed ?? []) if (known.txId && known.transaction?.txHash) hashOf.set(known.txId, known.transaction.txHash);
-            for (const known of jobs ?? []) if (known.txId && known.txHash) hashOf.set(known.txId, known.txHash);
-            for (const [txId, txHash] of hashOf) {
-                changed += affectedRows(await db.run(UPDATE.entity(entity).set({ [column]: txHash, modifiedAt: UNCHANGED_AT }).where({ [column]: txId })));
-            }
-        }
-    }
-    return changed;
-}
-
-/** The job codes of an older version and what each is called now. */
-export const RENAMED_JOB_CODES: Readonly<Record<string, JobErrorCode>> = {
-    TxFailed: 'TX_FAILED', NetworkOrTimeout: 'NETWORK_OR_TIMEOUT', SubmitAmbiguous: 'SUBMIT_AMBIGUOUS', PoolInvalid: 'POOL_INVALID',
-    SubmitIntentRejected: 'SUBMIT_INTENT_REJECTED', SubmitIntentTimeout: 'SUBMIT_INTENT_TIMEOUT', SponsorPolicyRefused: 'SPONSOR_REFUSED',
-    BatchCausalityViolation: 'BATCH_CAUSALITY_VIOLATION', BatchGasBudgetExceeded: 'BATCH_GAS_BUDGET_EXCEEDED', MalformedResult: 'MALFORMED_RESULT',
-    WalletSigningNotAvailable: 'PRECONDITION_FAILED', WALLET_SIGNING_NOT_AVAILABLE: 'PRECONDITION_FAILED',
-    UnknownError: 'UNKNOWN_ERROR', ContractTypeError: 'CONTRACT_CONFIG_INVALID',
-    IncompleteCallTxPrivateStateConfig: 'CONTRACT_CONFIG_INVALID', IncompleteFindContractPrivateStateConfig: 'CONTRACT_CONFIG_INVALID'
-};
-
-/** Gives stored jobs and attempts the current error codes. A code outside the table becomes UNKNOWN_ERROR
- *  and moves to the front of the message. Returns the rows changed. */
-export async function renameStoredErrorCodes(db: DbRunner): Promise<number> {
-    let changed = 0;
-    for (const entity of ['midnight.BackgroundJobs', 'midnight.PendingSubmissions']) {
-        const stored = await textsOf(db, SELECT.distinct.from(entity).columns('errorCode').where({ errorCode: { '!=': null } }), 'errorCode');
-        for (const code of stored) {
-            if (isTableErrorCode(code) || isNodeRejectCode(code)) continue;
-            const renamed = RENAMED_JOB_CODES[code] ?? (code.startsWith('OnChainStatus:') ? 'TX_FAILED' : null);
-            const named = { xpr: [{ val: `${code}: ` }, '||', { func: 'coalesce', args: [{ ref: ['errorMessage'] }, { val: '' }] }] };
-            const set = renamed ? { errorCode: renamed, modifiedAt: UNCHANGED_AT } : { errorCode: 'UNKNOWN_ERROR', errorMessage: named, modifiedAt: UNCHANGED_AT };
-            changed += affectedRows(await db.run(UPDATE.entity(entity).set(set).where({ errorCode: code })));
-        }
-    }
-    return changed;
-}
-
-/** Brings stored jobs and grants to the current action names. A job of the former kind `retract` takes the name of the action its mode says. Returns the rows changed. */
-export async function renameStoredActions(db: DbRunner): Promise<number> {
-    let changed = 0;
-    for (const [from, to] of Object.entries(RENAMED_JOB_KINDS)) {
-        changed += affectedRows(await db.run(UPDATE.entity('midnight.BackgroundJobs').set({ kind: to, modifiedAt: UNCHANGED_AT }).where({ kind: from })));
-    }
-    const retracts: Array<Pick<BackgroundJob, 'ID' | 'request'>> = (await db.run(SELECT.from(BackgroundJobs).columns('ID', 'request').where({ kind: 'retract' }))) ?? [];
-    for (const job of retracts) {
-        let mode: unknown = 0;
-        try {
-            const request = parseJobJson(job.request);
-            if (isJobObject(request)) mode = request.mode;
-        } catch { /* the default is the common action */ }
-        const kind = Number(mode) === 1 ? 'purgeExpired' : 'retractAttestation';
-        changed += affectedRows(await db.run(UPDATE.entity('midnight.BackgroundJobs').set({ kind, modifiedAt: UNCHANGED_AT }).where({ ID: job.ID, kind: 'retract' })));
-    }
-    const grants: Array<Pick<AgentGrant, 'ID' | 'allowedActions'>> = (await db.run(SELECT.from(AgentGrants).columns('ID', 'allowedActions'))) ?? [];
-    for (const grant of grants) {
-        const actions = parseJsonStringList(grant.allowedActions);
-        const current = [...new Set(actions.map(currentActionName))];
-        if (current.join('\n') === actions.join('\n')) continue;
-        changed += affectedRows(await db.run(
-            UPDATE.entity('midnight.AgentGrants').set({ allowedActions: JSON.stringify(current), modifiedAt: UNCHANGED_AT }).where({ ID: grant.ID })
-        ));
-    }
-    return changed;
 }
 
 export async function findLatestJob(kind: string, sessionId: string): Promise<Pick<BackgroundJob, 'ID' | 'status'> | null> {

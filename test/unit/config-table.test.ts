@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import {
-    CONFIG_TABLE, camelConfigKey, capConfigKey, capConfigValue, formerCapKeys, formerEnvKeys, parseConfigValue, configSpec, configTableMarkdownRows, enumConfigValue, resolveConfigTable
+    CONFIG_TABLE, camelConfigKey, capConfigKey, capConfigValue, parseConfigValue, configSpec, configTableMarkdownRows, enumConfigValue, resolveConfigTable
 } from '../../srv/utils/config-table';
 import {
     __resetConfigForTests, configMs, configNumber, configInt, configBool, configFlag, configString, configEnum, configList,
@@ -154,27 +154,6 @@ describe('config table: CAP mapping', () => {
         expect(capConfigValue(null, 'crawler.enabled')).toBeUndefined();
     });
 
-    it('a renamed variable is not read under its former name, and a start can name it', () => {
-        const renamed = CONFIG_TABLE.filter(spec => spec.formerKey !== undefined);
-        expect(renamed.map(spec => [spec.formerKey, spec.key])).toEqual([
-            ['NIGHTGATE_FETCH_CONCURRENCY', 'NIGHTGATE_CRAWLER_FETCH_CONCURRENCY'], ['NIGHTGATE_RPC_BATCH_SIZE', 'NIGHTGATE_CRAWLER_RPC_BATCH_SIZE'],
-            ['NIGHTGATE_SPONSOR_INDEXER_VISIBLE_MS', 'NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS'], ['NIGHTGATE_SPONSOR_WAIT', 'NIGHTGATE_SUBMIT_WAIT'],
-            ['NIGHTGATE_FEE_SPONSOR_SESSION', 'NIGHTGATE_FEE_SPONSOR_SESSIONS'], ['NIGHTGATE_SPONSOR_SWAP_MAX_INPUTS', 'NIGHTGATE_SPONSOR_MAX_INPUTS'],
-            ['NIGHTGATE_SIGNING_KEY_RATE_LIMIT', 'NIGHTGATE_SIGNING_RATE_LIMIT']
-        ].sort((a, b) => CONFIG_TABLE.findIndex(s => s.key === a[1]) - CONFIG_TABLE.findIndex(s => s.key === b[1])));
-        // No former name is a current name of another setting.
-        expect(renamed.filter(spec => CONFIG_TABLE.some(other => other.key === spec.formerKey))).toEqual([]);
-
-        const read = (env: Record<string, string>, overrides?: Record<string, unknown>) => resolveConfigTable(env, overrides).values;
-        expect(read({ NIGHTGATE_FEE_SPONSOR_SESSION: 's1,s2' }).NIGHTGATE_FEE_SPONSOR_SESSIONS).toBeUndefined();
-        expect(read({ NIGHTGATE_FEE_SPONSOR_SESSION: 'old', NIGHTGATE_FEE_SPONSOR_SESSIONS: 'new' }).NIGHTGATE_FEE_SPONSOR_SESSIONS).toEqual(['new']);
-        expect(read({ NIGHTGATE_SPONSOR_WAIT: 'finalized' }).NIGHTGATE_SUBMIT_WAIT).toBe('inblock');
-        expect(read({}, { sponsorWait: 'finalized' }).NIGHTGATE_SUBMIT_WAIT).toBe('inblock');
-        expect(formerCapKeys({ sponsorWait: 'finalized' })).toEqual([{ former: 'sponsorWait', now: 'submitWait' }]);
-        expect(formerEnvKeys({ NIGHTGATE_SPONSOR_WAIT: 'finalized', NIGHTGATE_SUBMIT_WAIT: 'inblock', NIGHTGATE_FETCH_CONCURRENCY: ' ' }))
-            .toEqual([{ former: 'NIGHTGATE_SPONSOR_WAIT', now: 'NIGHTGATE_SUBMIT_WAIT' }]);
-    });
-
     it('the lifetime of a wallet session is a checked number, whatever form the configuration gives it', () => {
         const ttl = (env: Record<string, string>, overrides?: Record<string, unknown>) => resolveConfigTable(env, overrides).values.NIGHTGATE_SESSION_TTL_MS;
         expect(ttl({})).toBe(86_400_000);
@@ -184,18 +163,6 @@ describe('config table: CAP mapping', () => {
         // Below the minimum of one minute the default applies, with a warning.
         expect(ttl({}, { sessionTtlMs: 5 })).toBe(86_400_000);
         expect(ttl({}, { sessionTtlMs: 'soon' })).toBe(86_400_000);
-    });
-
-    it('names a setting written under a spelling the server does not read', () => {
-        expect(formerCapKeys({ crawlerEnabled: false, fetchConcurrency: 7, workerRpcTimeoutMs: 1, crawler: { enabled: true } })).toEqual([
-            { former: 'crawlerEnabled', now: 'crawler.enabled' }, { former: 'fetchConcurrency', now: 'crawler.fetchConcurrency' }
-        ]);
-        // The camel case of the renamed variable is no key of a setting that has its own key either.
-        expect(formerCapKeys({ crawlerFetchConcurrency: 7, feeSponsorSession: 's1' })).toEqual([
-            { former: 'crawlerFetchConcurrency', now: 'crawler.fetchConcurrency' }, { former: 'feeSponsorSession', now: 'feeSponsorSessions' }
-        ]);
-        expect(formerCapKeys({ crawler: { enabled: false }, feeSponsorSessions: 's1' })).toEqual([]);
-        expect(formerCapKeys(undefined)).toEqual([]);
     });
 
     it('the CAP block sets a knob; the env variable wins; secrets are env only', () => {

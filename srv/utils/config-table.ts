@@ -8,8 +8,6 @@ export interface ConfigSpec {
     key: string;
     /** The key under `cds.requires.nightgate` when it is not the camel case of `key`. Dots name a nested key. */
     capKey?: string;
-    /** The name of the variable in an older version. It is not read, and a start warns when it is set. */
-    formerKey?: string;
     /** Only to track down a fault. The setting is no promise: it can change or go without notice. */
     diagnostic?: true;
     kind: ConfigKind;
@@ -77,8 +75,8 @@ const TABLE = [
     { key: 'NIGHTGATE_TRUST_PROXY', kind: 'int', default: 0, min: 0, doc: 'Number of reverse proxies in front of the server. The caller address for rate limits and the login throttle is then read from `X-Forwarded-For`, that many entries from the right; default `0` uses the address of the connection. Set it only when every request passes exactly these proxies, because a caller that reaches the server directly could name any address.' },
     { key: 'NIGHTGATE_DEBUG_WALLET_SYNC', kind: 'bool', default: false, doc: '`true` logs wallet sync-state persistence at debug level' },
     { key: 'NIGHTGATE_CRAWLER_ENABLED', capKey: 'crawler.enabled', kind: 'bool', doc: 'Override `crawler.enabled`: `false` / `0` / `no` / `off` disables the crawler at boot' },
-    { key: 'NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', formerKey: 'NIGHTGATE_FETCH_CONCURRENCY', capKey: 'crawler.fetchConcurrency', kind: 'int', min: 1, doc: 'Override `crawler.fetchConcurrency`.' },
-    { key: 'NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', formerKey: 'NIGHTGATE_RPC_BATCH_SIZE', capKey: 'crawler.rpcBatchSize', kind: 'int', min: 1, doc: 'Override `crawler.rpcBatchSize`.' },
+    { key: 'NIGHTGATE_CRAWLER_FETCH_CONCURRENCY', capKey: 'crawler.fetchConcurrency', kind: 'int', min: 1, doc: 'Override `crawler.fetchConcurrency`.' },
+    { key: 'NIGHTGATE_CRAWLER_RPC_BATCH_SIZE', capKey: 'crawler.rpcBatchSize', kind: 'int', min: 1, doc: 'Override `crawler.rpcBatchSize`.' },
     { key: 'NIGHTGATE_CRAWLER_START_HEIGHT', capKey: 'crawler.startHeight', kind: 'int', min: 2, doc: 'Override `crawler.startHeight`: first height to index while the index is EMPTY (the block below it is indexed as the parentless anchor). Unset means 2: block 0 has no events and cannot be stored, so block 1 is the first one. Ignored once the index holds blocks, so a restart resumes at the cursor.' },
     { key: 'NIGHTGATE_CRAWLER_MAX_BPS', capKey: 'crawler.maxBlocksPerSecond', kind: 'int', min: 1, doc: 'Override `crawler.maxBlocksPerSecond`: catch-up rate cap, so block ingestion can share a host with the submission side. Unset = unlimited.' },
     { key: 'NIGHTGATE_CRAWLER_FAULT_GUARD', kind: 'bool', doc: '`false` lets a node transport fault shut the server down again, as CAP does by default. On by default: the crawler retries such a fault on its own, and taking the process down costs every sponsor facade its warm-up. Absorbed faults are counted in `getMetrics()`.' },
@@ -141,14 +139,14 @@ const TABLE = [
     { key: 'NIGHTGATE_VERIFY_RATE_LIMIT', kind: 'int', default: 600, min: 1, doc: 'Rate class `verify`, calls per minute per principal: `verifyAttestation`, `verifyPredicate`, `verifyDisclosure` on the service that needs credentials; default `600`.' },
     { key: 'NIGHTGATE_STATE_DECODE_CACHE_MB', kind: 'int', default: 64, min: 0, max: 4096, doc: 'Decoded contract states kept for the state readers, as megabytes of their serialized form. A state is decoded once and reused until the indexer returns other bytes; `0` decodes on every read. Default `64`.' },
     { key: 'NIGHTGATE_WALLET_RATE_LIMIT', kind: 'int', default: 10, min: 1, doc: 'Rate class `wallet`, calls per minute per principal: `connectWallet`, `sendToken`, `registerForDustGeneration`, `deregisterFromDustGeneration`; default `10`.' },
-    { key: 'NIGHTGATE_SIGNING_RATE_LIMIT', formerKey: 'NIGHTGATE_SIGNING_KEY_RATE_LIMIT', kind: 'int', default: 10, min: 1, doc: 'Rate class `signing`, `connectWalletForSigning` and `deriveWalletInfo` attempts per hour per principal; default `10`.' },
+    { key: 'NIGHTGATE_SIGNING_RATE_LIMIT', kind: 'int', default: 10, min: 1, doc: 'Rate class `signing`, `connectWalletForSigning` and `deriveWalletInfo` attempts per hour per principal; default `10`.' },
     { key: 'NIGHTGATE_ADMIN_RATE_LIMIT', kind: 'int', default: 10, min: 1, doc: 'Rate class `admin`, grant administration calls (`createAgentGrant`, `createAgentGrants`, `updateAgentGrant`, `rotateAgentGrantToken`, `revokeAgentGrant`) per hour per principal; default `10`.' },
     { key: 'NIGHTGATE_GRANT_DEFAULT_JOBS_PER_HOUR', kind: 'int', min: 1, doc: '`maxJobsPerHour` of a grant whose creation does not name it. Unset = no hourly budget.' },
     { key: 'NIGHTGATE_GRANT_DEFAULT_JOBS_PER_DAY', kind: 'int', min: 1, doc: '`maxJobsPerDay` of a grant whose creation does not name it. Unset = no daily budget.' },
     { key: 'NIGHTGATE_PUBLIC_VERIFY', kind: 'bool', default: false, doc: 'Serve `verifyAttestation`, `verifyPredicate` and `verifyDisclosure` without credentials under `/odata/v4/midnight-verify` (the image admits the path unauthenticated and answers CORS preflight with `*`); default off, the functions answer `404 PUBLIC_VERIFY_DISABLED`.' },
     { key: 'NIGHTGATE_PUBLIC_VERIFY_RATE_LIMIT', kind: 'int', default: 60, min: 1, doc: 'Rate class `public-verify`, public verify calls per minute per client address; default `60`.' },
     { key: 'NIGHTGATE_CLAIM_LIFETIME_S', kind: 'int', default: 31536000, min: 60, doc: 'Default claim lifetime in seconds for the `prove*` actions when the caller passes no `validUntil`; default one year, the vault caps a claim at five years ahead.' },
-    { key: 'NIGHTGATE_FEE_SPONSOR_SESSIONS', formerKey: 'NIGHTGATE_FEE_SPONSOR_SESSION', capKey: 'feeSponsorSessions', kind: 'list', doc: 'Comma list of platform fee-sponsor session ids (the pool); overrides `feeSponsorSessions`. A listed wallet only pays fees: as the acting session of an action that signs, moves coins or registers it answers 403.' },
+    { key: 'NIGHTGATE_FEE_SPONSOR_SESSIONS', capKey: 'feeSponsorSessions', kind: 'list', doc: 'Comma list of platform fee-sponsor session ids (the pool); overrides `feeSponsorSessions`. A listed wallet only pays fees: as the acting session of an action that signs, moves coins or registers it answers 403.' },
     { key: 'NIGHTGATE_SUBMIT_TRANSPORT_RETRIES', kind: 'int', default: 2, min: 0, worker: true, doc: 'Resends of the SAME finalized transaction when nothing reached the node (connect phase failed) or the send itself died (websocket closed mid-send, `ECONNRESET`; the indexer is probed for the identifier first, and a resend the node refuses is looked up there too); never a node reject, never a reply-less wait. Default `2`, `0` disables. No rebuild, no re-proving. Applies to every submit: deploy/call/batch, sends, dust registration, bound and unbound sponsoring.' },
     { key: 'NIGHTGATE_SUBMIT_TRANSPORT_BACKOFF_MS', kind: 'ms', default: 5000, min: 0, worker: true, doc: 'Pause before such a resend; default `5000`.' },
     { key: 'NIGHTGATE_SUBMIT_LANDED_PROBE_MS', kind: 'ms', default: 30000, min: 0, worker: true, doc: 'How long the worker polls the indexer for the transaction identifier before a resend, and after a resend was rejected (a reply lost on the first send may still have reached the node); default `30000`. A landed transaction is reported as submitted only with ledger result `SUCCESS`; in a block but not applied fails as `TxFailedError` with the block height (fee spent).' },
@@ -172,12 +170,12 @@ const TABLE = [
     { key: 'NIGHTGATE_SPONSOR_ALLOW_UNSHIELDED_OFFERS', kind: 'bool', default: false, doc: 'Lets a sponsored call move unshielded tokens: the caller\'s own into the contract it calls, and the payouts the called contract requires: `true`/`1`/`yes`. Off by default. A token caller additionally needs `allowUnshieldedOffers` on its grant. The intent\'s unshielded offer must sit next to a sponsorable call, balance per token type on the ledger (inputs and contract payouts = outputs + what the called circuit takes in), send every output to a sponsorable contract, back to an input owner, or to a recipient the call\'s proven result pays (`claimedUnshieldedSpends`), and move only NIGHT or a type in `NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES`; caller dust actions stay refused. The contract decides who is paid; the sponsor adds dust only, never value. Together with `NIGHTGATE_SPONSOR_ALLOW_TRANSFERS` it also opens `sponsorTransfer` for a plain unshielded transfer to one address. Also `allowUnshieldedOffers` in the policy file.' },
     { key: 'NIGHTGATE_SPONSOR_ALLOWED_UNSHIELDED_TOKEN_TYPES', kind: 'list', doc: 'Comma list of raw unshielded token types (64 hex) a sponsored unshielded offer may move besides NIGHT, which is always allowed. Unset = NIGHT only. Also `allowedUnshieldedTokenTypes` in the policy file and on a grant (the grant only narrows). An invalid entry fails closed (`503 SPONSOR_POLICY_UNAVAILABLE`).' },
     { key: 'NIGHTGATE_TOKEN_FACTORY_CONTRACT', kind: 'string', doc: 'Address (64 hex) of the token-factory deployment `mintFactoryToken` and `burnFactoryToken` use when the call names no `contractAddress`. Unset: the call must name the factory.' },
-    { key: 'NIGHTGATE_SPONSOR_MAX_INPUTS', formerKey: 'NIGHTGATE_SPONSOR_SWAP_MAX_INPUTS', kind: 'int', default: 4, min: 1, worker: true, doc: 'Most zswap inputs one half of a sponsored swap, or a sponsored transfer, may carry; default `4`. Either carries at most two outputs (the coin it pays, its change). Every coin adds about 5 kB to the transaction: two halves with 4 inputs and 2 outputs each merge to about 60 kB, with 5 inputs each to about 70 kB, so a higher value also needs a higher `NIGHTGATE_SPONSOR_MAX_TX_BYTES`.' },
+    { key: 'NIGHTGATE_SPONSOR_MAX_INPUTS', kind: 'int', default: 4, min: 1, worker: true, doc: 'Most zswap inputs one half of a sponsored swap, or a sponsored transfer, may carry; default `4`. Either carries at most two outputs (the coin it pays, its change). Every coin adds about 5 kB to the transaction: two halves with 4 inputs and 2 outputs each merge to about 60 kB, with 5 inputs each to about 70 kB, so a higher value also needs a higher `NIGHTGATE_SPONSOR_MAX_TX_BYTES`.' },
     { key: 'NIGHTGATE_SPONSOR_MAX_TX_BYTES', kind: 'int', default: 65536, min: 1, worker: true, doc: 'Byte ceiling of a sponsored call transaction or unshielded transfer the worker accepts; default `65536`.' },
     { key: 'NIGHTGATE_SPONSOR_MAX_DEPLOY_BYTES', kind: 'int', default: 40960, min: 1, worker: true, doc: 'Byte ceiling of a sponsored DEPLOY transaction (a deploy writes verifier keys on chain and costs a multiple of a call); default `40960`.' },
     { key: 'NIGHTGATE_SPONSOR_MAX_MAINTENANCE_BYTES', kind: 'int', default: 40960, min: 1, worker: true, doc: 'Byte ceiling of a sponsored maintenance update transaction (an update that inserts verifier keys writes them on chain like a deploy); default `40960`.' },
-    { key: 'NIGHTGATE_SUBMIT_WAIT', formerKey: 'NIGHTGATE_SPONSOR_WAIT', kind: 'enum', default: 'inblock', values: ['inblock', 'finalized'], worker: true, doc: 'Submission stage every submit waits for on its dedicated node client: `inblock` (default) or `finalized`. The indexer confirmer records the final inclusion on the job either way.' },
-    { key: 'NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS', formerKey: 'NIGHTGATE_SPONSOR_INDEXER_VISIBLE_MS', kind: 'ms', default: 30000, min: 0, worker: true, doc: 'After the awaited status (InBlock or Finalized), bounded wait until the indexer shows the transaction and check its ledger result there (in a block but not applied fails as `TxFailedError`); `0` skips the wait and the check, the indexer confirmer still records the outcome on the job; default `30000`.' },
+    { key: 'NIGHTGATE_SUBMIT_WAIT', kind: 'enum', default: 'inblock', values: ['inblock', 'finalized'], worker: true, doc: 'Submission stage every submit waits for on its dedicated node client: `inblock` (default) or `finalized`. The indexer confirmer records the final inclusion on the job either way.' },
+    { key: 'NIGHTGATE_SUBMIT_INDEXER_VISIBLE_MS', kind: 'ms', default: 30000, min: 0, worker: true, doc: 'After the awaited status (InBlock or Finalized), bounded wait until the indexer shows the transaction and check its ledger result there (in a block but not applied fails as `TxFailedError`); `0` skips the wait and the check, the indexer confirmer still records the outcome on the job; default `30000`.' },
     { key: 'NIGHTGATE_SPONSORED_CALLER_SYNC', kind: 'enum', default: 'wait', values: ['wait', 'skip'], worker: true, doc: '`skip` omits the caller-side wallet sync when balancing a sponsored transaction (vault calls move no caller value).' },
     { key: 'NIGHTGATE_NOTE_LEASE_MS', kind: 'ms', default: 300000, min: 1, worker: true, doc: 'Lease on a dust note backing a sponsored transaction (parallel sponsoring from one wallet); a non-positive or non-numeric value falls back to the default `300000`.' },
     { key: 'NIGHTGATE_BACKING_WAIT_MS', kind: 'ms', default: 300000, min: 0, worker: true, doc: 'How long an unbound sponsoring waits for a free dust backing before it refuses; default `300000`.' },
@@ -193,7 +191,7 @@ const TABLE = [
     { key: 'ENCRYPTION_KEY', kind: 'secret', doc: 'At-rest secret (at least 32 characters) for viewing keys, seed keys and encrypted job commands; key id `1` of the ring. Without any key a random per-process dev key is used (rows do not survive a restart); **required** in production. Env only, no CAP mapping.' },
     { key: 'ENCRYPTION_KEYS', kind: 'secret', doc: 'Key ring `id=secret,id=secret` (ids `[A-Za-z0-9_-]{1,16}`); `ENCRYPTION_KEY` joins it as id `1`. Every secret is HKDF-stretched; new ciphertexts are `v3:<keyId>:...` envelopes (per-row data key wrapped by the ring key; key id, column and row bound as AAD). Env only, no CAP mapping.' },
     { key: 'NIGHTGATE_RECEIPT_SIGNING_KEY', kind: 'secret', doc: 'Ed25519 seed (64 hex) the instance signs job receipts with (`getJobStatus.receipt`, public key under `getReceiptKey`). Unset: derived from the active encryption key, so it changes with a key rotation. Env only, no CAP mapping.' },
-    { key: 'ENCRYPTION_KEY_ACTIVE', kind: 'string', doc: 'Id of the ring key new ciphertexts are written under (required with more than one key). Startup refuses a database whose ciphertexts name a key id outside the ring; `scripts/rewrap-encryption-keys.mjs` moves rows to the active key (see docs/operations.md, key rotation). Env only, no CAP mapping.' }
+    { key: 'ENCRYPTION_KEY_ACTIVE', kind: 'string', doc: 'Id of the ring key new ciphertexts are written under (required with more than one key). Startup refuses a database whose ciphertexts name a key id outside the ring. It leaves the job commands out: a queued job under such a key fails and names the key id. `scripts/rewrap-encryption-keys.mjs` checks every column and moves rows to the active key (see docs/operations.md, key rotation). Env only, no CAP mapping.' }
 ] as const satisfies readonly ConfigSpec[];
 
 export const CONFIG_TABLE: readonly ConfigSpec[] = TABLE;
@@ -334,29 +332,5 @@ export function configTableMarkdownRows(): string[] {
     // A secret has no CDS key: it is read from the environment only.
     const fmtCapKey = (spec: ConfigSpec): string => (isEnvOnlyKey(spec.key) ? '' : '`' + capConfigKey(spec) + '`');
     return CONFIG_TABLE.map(spec =>
-        `| \`${spec.key}\` | ${fmtCapKey(spec)} | ${fmtKind(spec)} | ${fmtDefault(spec)} | ${spec.doc}${spec.worker ? ' Read in the wallet worker.' : ''}${spec.formerKey ? ` Its former name \`${spec.formerKey}\` is not read.` : ''}${spec.diagnostic ? ' Diagnostic: it can change or go without notice.' : ''} |`);
-}
-
-/** A setting written under a CDS key that is not its one key: the camel case of its variable where the key is another,
- *  or the camel case of the variable's former name. Neither is read. */
-export function formerCapKeys(overrides: Record<string, unknown> | null | undefined): Array<{ former: string; now: string }> {
-    if (!overrides) return [];
-    const found: Array<{ former: string; now: string }> = [];
-    for (const spec of CONFIG_TABLE) {
-        const now = capConfigKey(spec);
-        const names = new Set([camelConfigKey(spec.key), ...(spec.formerKey ? [camelConfigKey(spec.formerKey)] : [])]);
-        for (const former of names) {
-            const value = overrides[former];
-            if (former === now || value === undefined || value === null || value === '') continue;
-            found.push({ former, now });
-        }
-    }
-    return found;
-}
-
-/** The variables set under the name an older version gave them. They are not read. */
-export function formerEnvKeys(env: Record<string, string | undefined>): Array<{ former: string; now: string }> {
-    return CONFIG_TABLE
-        .filter(spec => spec.formerKey !== undefined && String(env[spec.formerKey] ?? '').trim() !== '')
-        .map(spec => ({ former: spec.formerKey!, now: spec.key }));
+        `| \`${spec.key}\` | ${fmtCapKey(spec)} | ${fmtKind(spec)} | ${fmtDefault(spec)} | ${spec.doc}${spec.worker ? ' Read in the wallet worker.' : ''}${spec.diagnostic ? ' Diagnostic: it can change or go without notice.' : ''} |`);
 }

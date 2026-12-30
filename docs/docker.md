@@ -63,11 +63,11 @@ docker compose -f docker/docker-compose.yml run --rm --no-deps --entrypoint node
 docker compose -f docker/docker-compose.yml start nightgate
 ```
 
-The script reads `NIGHTGATE_DB_PATH`, renames columns, adds tables, columns and indexes, rebuilds a table whose key or constraints changed. Manual steps: [operations.md#schema-upgrades](operations.md#schema-upgrades).
+The script reads `NIGHTGATE_DB_PATH`, adds tables, columns and indexes, rebuilds a table whose key or constraints changed. Manual steps: [operations.md#schema-upgrades](operations.md#schema-upgrades).
 
 ## PostgreSQL
 
-`NIGHTGATE_DB_URL=postgres://user:pw@host:5432/db` selects PostgreSQL. On every boot the entrypoint brings an older database to the current columns and keys (`scripts/apply-schema-delta.mjs --postgres`), then deploys the schema (`scripts/deploy-schema.mjs`). `NIGHTGATE_DB_DEPLOY=never` skips both. Compose bundles `postgres:16-alpine` under `--profile postgres` with the password in `NIGHTGATE_PG_PASSWORD`.
+`NIGHTGATE_DB_URL=postgres://user:pw@host:5432/db` selects PostgreSQL. On every boot the entrypoint deploys the schema (`scripts/deploy-schema.mjs`). `NIGHTGATE_DB_DEPLOY=never` skips it. Compose bundles `postgres:16-alpine` under `--profile postgres` with the password in `NIGHTGATE_PG_PASSWORD`.
 
 - TLS through `sslmode`: `disable` or unset, `require` without certificate check, `verify-full` against system CAs or `sslrootcert=<pem file>`. Other values are refused.
 - Pool defaults: max 20, acquire timeout 30 s, connect timeout 10 s. CAP env vars override them, for example `cds_requires_db_pool_max=30`.

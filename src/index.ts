@@ -9,8 +9,6 @@ import {
     resolveNightgateRuntimeConfig,
     crawlerStartConfig,
     missingEndpointsMessage,
-    warnIfRetiredSettingsSet,
-    warnIfFormerConfigKeys,
     resolveEffectiveProvingMode,
     VALID_NIGHTGATE_NETWORKS,
     getNightgateConfig,
@@ -20,12 +18,10 @@ import {
 import { loadRegistryFromConfig, listRegisteredContracts } from '../srv/submission/contract-registry';
 import { loadPersistedRegistrations } from '../srv/submission/contract-registrations';
 import { refreshLearnedTokenTypes } from '../srv/submission/learned-token-types';
-import { retireOffersForOneTaker } from '../srv/submission/swap-offers';
-import { backfillRowOwners, moveStoredDiffCounts, renameStoredActions, renameStoredErrorCodes, sortStoredTxValues } from '../srv/submission/job-store';
 import { redactUrlCredentials } from '../srv/utils/redact-url';
 import { publishRuntimeState } from '../srv/utils/runtime-state';
 import { ensureSyncStateSingleton } from '../srv/utils/sync-state';
-import { closeSessionsFromPreviousProcess, adoptStoredSpellings } from '../srv/sessions/wallet-sessions';
+import { closeSessionsFromPreviousProcess } from '../srv/sessions/wallet-sessions';
 import { prewarmFeeSponsorPool, rewarmSponsorsAfterWorkerExit } from '../srv/submission/fee-sponsor';
 import { getConfiguredFeeSponsorSessions } from '../srv/utils/session-expiry';
 import { isNodeTransportError } from '../srv/utils/retry';
@@ -33,8 +29,7 @@ import { startWalletWorker, stopWalletWorker } from '../srv/midnight/wallet-work
 import { stopDecodeWorker } from '../srv/midnight/decode-worker-client';
 import { wireWorkerStateSaveSink } from '../srv/submission/wallet-facade-builder';
 import { clearAllEncryptionKeys } from '../srv/submission/wallet-sync-state-store';
-import { ensureIndexes, modelTables, tableColumns, KEY_CHANGES } from '../srv/utils/db-indexes';
-import { describeOldStoredFormats, findOldStoredFormats } from '../srv/utils/old-stored-formats';
+import { ensureIndexes, modelTables, tableColumns } from '../srv/utils/db-indexes';
 import { installPostgresOrderNulls } from '../srv/utils/pg-order-nulls';
 import { assertStoredKeyIdsKnown } from '../srv/utils/encryption-rewrap';
 import { recoverInterruptedJobs, dropPendingJobsForClosedSessions, startBackgroundJobProcessor, stopBackgroundJobProcessor, registerChainOutcomeConfirmer } from '../srv/submission/background-jobs';
@@ -102,7 +97,7 @@ function logStartupState(state: 'stopped' | 'syncing' | 'offline', detail?: stri
 function schemaFix(): string {
     const kind = String(cds.env.requires?.db?.kind ?? '');
     if (/postgres/i.test(kind)) {
-        return '`node scripts/apply-schema-delta.mjs --postgres`, then `node scripts/deploy-schema.mjs` (the image runs both at every start unless NIGHTGATE_DB_DEPLOY=never)';
+        return '`node scripts/deploy-schema.mjs` (the image runs it at every start unless NIGHTGATE_DB_DEPLOY=never)';
     }
     if (kind && !/sqlite/i.test(kind)) return 'deploy the current model to this database';
     return 'fresh install `npm run deploy`; EXISTING database `node scripts/apply-schema-delta.mjs` (additive, keeps data; pass the db path or set NIGHTGATE_DB_PATH)';
@@ -150,15 +145,6 @@ async function ensureSchemaDeployed(): Promise<void> {
         const what = present.size === 0 ? entity : `${entity} (needs columns: ${missing.join(', ')})`;
         throw new SchemaNotDeployedError(what, resolveDbPath(), new Error(present.size === 0 ? 'the table is missing' : 'the columns are missing'));
     }
-    for (const change of KEY_CHANGES) {
-        if (!(await tableColumns(db, kind, change.table)).includes(change.from.toLowerCase())) continue;
-        throw new SchemaNotDeployedError(`${change.entity} (its key is ${change.to})`, resolveDbPath(), new Error(`the former key column ${change.from} is still there`));
-    }
-    const old = await findOldStoredFormats(db, kind);
-    if (old.length > 0) {
-        throw new NightgateError('SCHEMA_NOT_DEPLOYED', describeOldStoredFormats(old));
-    }
-
     // Lets PostgreSQL use the secondary indexes for sorted queries. See srv/utils/pg-order-nulls.ts.
     if (/postgres/i.test(kind)) installPostgresOrderNulls();
 
@@ -166,29 +152,11 @@ async function ensureSchemaDeployed(): Promise<void> {
     await assertStoredKeyIdsKnown(db);
 }
 
-/** The start-up steps that write. They run once this process holds the instance lease, so a second process that only waits changes nothing. */
+/** Creates the secondary indexes. Runs once this process holds the instance lease, so a second process that only waits changes nothing. */
 async function prepareDatabase(): Promise<void> {
     const db = await cds.connect.to('db');
     const created = await ensureIndexes(db, String(cds.env.requires?.db?.kind ?? ''), msg => log.warn(msg));
     log.debug(`ensured ${created} secondary index(es)`);
-
-    const renamed = await renameStoredActions(db);
-    if (renamed > 0) log.info(`Gave ${renamed} stored job(s) and grant(s) the current action names`);
-
-    const recoded = await renameStoredErrorCodes(db);
-    if (recoded > 0) log.info(`Gave ${recoded} stored job(s) and attempt(s) the current error codes`);
-
-    const sorted = await sortStoredTxValues(db);
-    if (sorted > 0) log.info(`Sorted the transaction identifier and hash of ${sorted} row(s) stored by an older version`);
-
-    const diffCounts = await moveStoredDiffCounts(db);
-    if (diffCounts > 0) log.info(`Moved the k of ${diffCounts} stored document diff(s) from threshold to its own column`);
-
-    const owned = await backfillRowOwners(db);
-    if (owned > 0) log.info(`Recorded the owner of ${owned} proof and disclosure grant row(s) from the jobs that wrote them`);
-
-    const retiredOffers = await retireOffersForOneTaker(db);
-    if (retiredOffers > 0) log.warn(`Retired ${retiredOffers} swap offer(s) posted for one taker; the board lists only offers anyone can take`);
 }
 
 /** Starts NIGHTGATE once. Status is "offline" after a failed startup step and "idle" with block indexing off. */
@@ -304,14 +272,6 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         throw err;
     }
 
-    // Before any job or wallet opens an account: the stored viewing keys get one spelling, so one key is one account.
-    try {
-        const adopted = await adoptStoredSpellings(await cds.connect.to('db'));
-        if (adopted > 0) log.info(`Rewrote ${adopted} stored viewing key(s) to lowercase and moved their accounts`);
-    } catch (err) {
-        log.error(`Stored viewing keys were not checked for their spelling: ${errorMessage(err)}`);
-    }
-
     // Jobs stopped before they sent anything are queued again. The others are checked against the chain.
     try {
         const recovered = await recoverInterruptedJobs();
@@ -372,8 +332,6 @@ export async function initialize(): Promise<NightgateIndexerStatus> {
         await startBackgroundJobProcessor();
         // The only way submitted jobs learn whether they landed on chain.
         registerChainOutcomeConfirmer(createHttpTxConfirmer({ indexerHttpUrl: submissionEndpoints.indexerHttpUrl }));
-        warnIfRetiredSettingsSet(nightgateConfig);
-        warnIfFormerConfigKeys(nightgateConfig);
         log.info(`Indexer chain-outcome confirmation enabled${crawlerEnabled ? ' (alongside the crawler)' : ' (crawler off)'}`);
         log.info('Wallet worker thread ready');
         const pool = getConfiguredFeeSponsorSessions(nightgateConfig);

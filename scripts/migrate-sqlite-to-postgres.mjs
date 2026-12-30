@@ -75,16 +75,6 @@ if (leftBehind.length && !IGNORE_UNKNOWN) {
     console.error(`source holds values in column(s) the loaded model does not define: ${leftBehind.map(c => `${c.table}.${c.column}`).join(', ')}. Bring the source to the schema of this version first, or pass --ignore-unknown to leave them behind.`);
     process.exit(1);
 }
-// The target refuses such rows on a NOT NULL, and this version would not start on them.
-const { describeOldStoredFormats, findOldStoredFormats } = require('../srv/utils/old-stored-formats.js');
-let old;
-try {
-    old = await findOldStoredFormats({ run: async (sql) => src.prepare(sql).all() }, 'sqlite');
-} catch (err) {
-    console.error(`could not read the source in the formats of this version (${err.message}). Bring it to the schema of this version with scripts/apply-schema-delta.mjs first.`);
-    process.exit(1);
-}
-if (old.length > 0) { console.error(describeOldStoredFormats(old)); process.exit(1); }
 const lease = srcTables.has('midnight_InstanceLeases')
     ? src.prepare("select instanceId, heartbeatAt from midnight_InstanceLeases where role = 'background'").get()
     : undefined;

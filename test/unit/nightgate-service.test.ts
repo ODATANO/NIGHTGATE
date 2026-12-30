@@ -17,8 +17,6 @@ import cds from '@sap/cds';
 import { clearChainTables, inTransaction, seedBlock, seedTransaction } from '../fixtures/chain-rows';
 import { compact, unsignedExtrinsicBytes } from '../fixtures/node-encoding';
 import { capBinaryInput } from '../../srv/crawler/cap-binary';
-import { encrypt, getEncryptionKey } from '../../srv/utils/crypto';
-import { jobCommandBinding } from '../../srv/utils/envelope-bindings';
 import { jobRows } from '../fixtures/job-rows';
 import { watchHolds, type Hold } from '../fixtures/long-poll-holds';
 import { PLATFORM_POOL_SENTINEL } from '../../srv/submission/sponsor-pool';
@@ -1243,56 +1241,6 @@ describe('owner-scoped entity reads', () => {
         }
         await db.run(cds.ql.DELETE.from(PredicateAttestations));
         await db.run(cds.ql.DELETE.from(DisclosureGrants));
-    });
-
-    it('rows without an owner get the user and session of the job that wrote them, and keep their change time', async () => {
-        const { backfillRowOwners }: typeof import('../../srv/submission/job-store') = require('../../srv/submission/job-store');
-        // The required job store holds its own key ring; without a set key each copy would draw its own random one.
-        vi.stubEnv('ENCRYPTION_KEY', '7'.repeat(64));
-        const old = '2026-01-10T10:00:00.000Z';
-        const id = (n: number) => `b0000000-0000-4000-8000-00000000000${n}`;
-        await db.run(cds.ql.DELETE.from(PredicateAttestations));
-        await db.run(cds.ql.DELETE.from(DisclosureGrants));
-        await db.run(cds.ql.DELETE.from(BackgroundJobs));
-        await db.run(cds.ql.INSERT.into(PredicateAttestations).entries([
-            proofRow(id(1), null, null, old), proofRow(id(2), null, null, old), proofRow(id(3), null, null, old),
-            proofRow(id(4), 'carol', null, old), proofRow(id(5), null, null, old), proofRow(id(8), null, null, old), proofRow(id(9), null, null, old)
-        ]));
-        await db.run(cds.ql.INSERT.into(DisclosureGrants).entries([
-            grantRow(id(6), null, null, old), grantRow(id(7), null, null, old, 'ff'.repeat(32))
-        ]));
-        const job = (n: number, kind: string, requestedBy: string, sessionId: string, request: unknown, at = old): Partial<BackgroundJob> => ({
-            ID: `c0000000-0000-4000-8000-00000000000${n}`, kind, status: 'succeeded', requestedBy, sessionId,
-            request: typeof request === 'string' ? request : JSON.stringify(request), createdAt: at, modifiedAt: at
-        });
-        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(jobRows([
-            job(1, 'proveFieldPredicate', 'alice', ALICE_SESSION, { predicateAttestationId: id(1) }),
-            job(2, 'proveClaims', 'bob', BOB_SESSION, { claims: [{ predicateAttestationId: id(2) }, null, { predicateAttestationId: id(3) }] }),
-            job(3, 'proveFieldEquality', 'bob', BOB_SESSION, { predicateAttestationId: id(4) }),
-            job(4, 'proveFieldEquality', 'bob', BOB_SESSION, 'not json'),
-            job(6, 'grantDisclosure', 'alice', ALICE_SESSION, { disclosureGrantId: id(6) }),
-            job(7, 'grantDisclosure', 'bob', BOB_SESSION, { disclosureGrantId: id(7) }, '2026-01-11T10:00:00.000Z'),
-            // A single proof names its row only in the command, in plain JSON or encrypted.
-            { ...job(8, 'proveFieldPredicate', 'alice', ALICE_SESSION, { payloadHash: 'ab' }), commandVersion: 1, commandEncoding: 'json-v1',
-                command: JSON.stringify({ op: 'fieldPredicateWorkflow', predicateAttestationId: id(8) }) },
-            { ...job(9, 'proveFieldPredicate', 'bob', BOB_SESSION, { payloadHash: 'ab' }), commandVersion: 1, commandEncoding: 'aes-gcm-v1',
-                command: encrypt(JSON.stringify({ op: 'fieldPredicateWorkflow', predicateAttestationId: id(9) }), getEncryptionKey(), jobCommandBinding('c0000000-0000-4000-8000-000000000009')) }
-        ])));
-
-        expect(await backfillRowOwners(db)).toBe(6);
-        const owners = async (entity: typeof PredicateAttestations | typeof DisclosureGrants) => Object.fromEntries((await db.run(cds.ql.SELECT.from(entity).columns('ID', 'userId', 'sessionId', 'modifiedAt')))
-            .map(r => [r.ID.slice(-1), [r.userId, r.sessionId, r.modifiedAt]]));
-        expect(await owners(PredicateAttestations)).toEqual({
-            1: ['alice', ALICE_SESSION, old], 2: ['bob', BOB_SESSION, old], 3: ['bob', BOB_SESSION, old],
-            4: ['carol', null, old], 5: [null, null, old], 8: ['alice', ALICE_SESSION, old], 9: ['bob', BOB_SESSION, old]
-        });
-        // The grant job stored a day after the newest row without an owner cannot have written it.
-        expect(await owners(DisclosureGrants)).toEqual({ 6: ['alice', ALICE_SESSION, old], 7: [null, null, old] });
-        expect(await backfillRowOwners(db)).toBe(0);
-
-        await db.run(cds.ql.DELETE.from(PredicateAttestations));
-        await db.run(cds.ql.DELETE.from(DisclosureGrants));
-        await db.run(cds.ql.DELETE.from(BackgroundJobs));
     });
 
     it('GranteeIdentities READ is limited to the requesting user\'s bindings', async () => {

@@ -38,7 +38,7 @@ Before 1.0, a minor release may change or remove an action, and a patch release 
 
 ### Former action names
 
-A request under a former name answers 404. The first start renames stored jobs and grants that still carry one.
+A request under a former name answers 404.
 
 | Former name | Current name |
 |---|---|

@@ -65,7 +65,6 @@ import type { DbRunner } from '../../srv/utils/db-types';
 import { __resetRateLimitersForTests } from '../../srv/utils/rate-classes';
 import { computeRecordKey } from '../../srv/submission/predicate-state';
 import { JobAdmissionBusyError } from '../../srv/submission/background-jobs';
-import { currentCommand } from '../../srv/submission/job-registry';
 import {
     SubmissionError,
     classifySubmissionError,
@@ -1035,21 +1034,6 @@ describe('anchorDocument', () => {
         expect(result).toMatchObject({ anchorId: 'doc-reconciled', txHash: '0xanchor' });
     });
 
-    test('a command stored by an older version names the anchor documentId and is settled the same way', async () => {
-        const { db } = setupHandlersWithDb();
-        db.run.mockClear();
-        const finalizer = finalizerOf('anchorDocument');
-        const result = await runFinalizer(finalizer, currentCommand({
-            op: 'anchorDocument', documentId: 'doc-stored', payloadHash: VALID_SHA256,
-            metadataHash: 'b'.repeat(64), contractAddress: '0xVAULT', compiledArtifactRef: 'attestation-vault',
-            artifactDigest: getArtifactGenerationDigest('attestation-vault')
-        }), jobRow('job-anchor', { kind: 'anchorDocument' }), evidenceOf({ txHash: '0xanchor', finalizedAt: '2026-07-22T10:00:00Z' }), db);
-
-        expect(JSON.stringify(db.run.mock.calls[0][0])).toContain('doc-stored');
-        expect(result).toMatchObject({ anchorId: 'doc-stored' });
-        expect(result).not.toHaveProperty('documentId');
-    });
-
     test('defaults contractName to attestation-vault when omitted', async () => {
         const submitter = makeSuccessfulSubmitter();
         const { srv } = setupHandlersWithDb({ submitterFactory: () => submitter });
@@ -1696,20 +1680,6 @@ describe('registerDocument: the registrar assigns a document id to an owner', ()
             contractAddress: '0xVAULT', contractName: 'attestation-vault',
             artifactDigest: getArtifactGenerationDigest('attestation-vault')
         }, jobRow('job-register', { kind: 'registerDocument' }), evidenceOf({ txHash: '0xregister' }), db);
-
-        expect(result).toEqual({
-            documentId: VALID_PASSPORT, ownerId: VALID_OWNER, mode: 0,
-            contractAddress: '0xVAULT', txId: null, txHash: '0xregister'
-        });
-    });
-
-    test('a command stored by an older version names the id passportId and gives the same result', async () => {
-        const { db } = setupHandlersWithDb();
-        const result = await runFinalizer(finalizerOf('registerDocument'), currentCommand({
-            op: 'registerPassport', passportId: VALID_PASSPORT, ownerId: VALID_OWNER,
-            contractAddress: '0xVAULT', compiledArtifactRef: 'attestation-vault',
-            artifactDigest: getArtifactGenerationDigest('attestation-vault')
-        }), jobRow('job-register', { kind: 'registerDocument' }), evidenceOf({ txHash: '0xregister' }), db);
 
         expect(result).toEqual({
             documentId: VALID_PASSPORT, ownerId: VALID_OWNER, mode: 0,

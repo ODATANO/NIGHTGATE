@@ -6,7 +6,7 @@ import cds from '@sap/cds';
 import nodeCrypto from 'node:crypto';
 import { KeyRing, encrypt, decrypt, inspectCiphertext, setKeyRing, __resetKeyRingForTests } from '../../srv/utils/crypto';
 import { StorageEncryption, extractEncryptedComponents } from '../../srv/utils/storage-encryption';
-import { scanStoredKeyIds, assertStoredKeyIdsKnown, rewrapStoredCiphertexts, keyIdFromPrefix } from '../../srv/utils/encryption-rewrap';
+import { ENVELOPE_COLUMNS, scanStoredKeyIds, assertStoredKeyIdsKnown, rewrapStoredCiphertexts, keyIdFromPrefix } from '../../srv/utils/encryption-rewrap';
 import { deriveAccountId, deriveStoragePassword } from '../../srv/submission/wallet-material-factory';
 import { privateStateStableSalt } from '../../srv/midnight/CapDbPrivateStateProvider';
 import { loadSyncState, saveSyncState, __resetDbHandleForTests, __resetEncryptionCacheForTests } from '../../srv/submission/wallet-sync-state-store';
@@ -125,6 +125,15 @@ describe('encryption key rewrap', () => {
             wrappedDekByViewingKey: encrypt('sealed', foreign, accountDekViewingKeySealBinding('acct-foreign')), createdAt: new Date().toISOString()
         }));
         await expect(assertStoredKeyIdsKnown(db, BOTH)).rejects.toThrow(/'x' \(midnight\.AccountKeys\.wrappedDek, midnight\.AccountKeys\.wrappedDekByViewingKey\)/);
+    });
+
+    it('the start check leaves job commands out, the check of the tool reads them', async () => {
+        const foreign = new KeyRing({ activeId: 'x', keys: [{ id: 'x', secret: 'foreign-secret-of-32-characters!' }] });
+        await db.run(INSERT.into(BackgroundJobs).entries(jobRows([
+            { ID: 'job-foreign', kind: 'contractCall', status: 'succeeded', commandVersion: 1, commandEncoding: 'aes-gcm-v1', command: encrypt('{}', foreign, jobCommandBinding('job-foreign')), createdAt: new Date().toISOString() }
+        ])));
+        await expect(assertStoredKeyIdsKnown(db, BOTH)).resolves.toBeUndefined();
+        await expect(assertStoredKeyIdsKnown(db, BOTH, ENVELOPE_COLUMNS)).rejects.toThrow(/'x' \(midnight\.BackgroundJobs\.command\)/);
     });
 
     it('the account key is sealed both ways: the ring opens it, the viewing key opens it, a wrong viewing key is refused', async () => {

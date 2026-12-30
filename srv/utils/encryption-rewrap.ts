@@ -38,10 +38,13 @@ export function keyIdFromPrefix(prefix: string): string | null {
     return end > head.length ? prefix.slice(head.length, end) : prefix.slice(head.length);
 }
 
+/** The columns a start checks. Job commands are left out: they are the largest table, and a job whose key is gone fails with that key's id. */
+const KEY_COLUMNS = ENVELOPE_COLUMNS.filter(column => column.entity !== 'midnight.BackgroundJobs');
+
 /** The key ids used in each encrypted column. Only the first characters of each value are read. */
-export async function scanStoredKeyIds(db: DbService): Promise<Array<{ column: CiphertextColumn; keyIds: string[] }>> {
+export async function scanStoredKeyIds(db: DbService, columns: readonly CiphertextColumn[] = ENVELOPE_COLUMNS): Promise<Array<{ column: CiphertextColumn; keyIds: string[] }>> {
     const out: Array<{ column: CiphertextColumn; keyIds: string[] }> = [];
-    for (const column of ENVELOPE_COLUMNS) {
+    for (const column of columns) {
         const where = [`${column.column} IS NOT NULL`, column.whereSql].filter(Boolean).join(' AND ');
         const rows: Array<Record<string, unknown>> = await db.run(
             `SELECT DISTINCT substr(${column.column}, 1, 24) AS prefix FROM ${column.table} WHERE ${where}`
@@ -59,9 +62,9 @@ export async function scanStoredKeyIds(db: DbService): Promise<Array<{ column: C
 
 /** Fails when a stored value uses a key id that is not in the ring.
  *  Otherwise a seed that cannot be decrypted would look like a missing seed. */
-export async function assertStoredKeyIdsKnown(db: DbService, ring: KeyRing = getEncryptionKey()): Promise<void> {
+export async function assertStoredKeyIdsKnown(db: DbService, ring: KeyRing = getEncryptionKey(), columns: readonly CiphertextColumn[] = KEY_COLUMNS): Promise<void> {
     const unknown = new Map<string, string[]>();
-    for (const { column, keyIds } of await scanStoredKeyIds(db)) {
+    for (const { column, keyIds } of await scanStoredKeyIds(db, columns)) {
         for (const id of keyIds) {
             if (!ring.has(id)) unknown.set(id, [...(unknown.get(id) ?? []), `${column.entity}.${column.column}`]);
         }
@@ -91,7 +94,7 @@ export async function rewrapStoredCiphertexts(db: DbService, opts: RewrapOptions
     const dryRun = opts.dryRun === true;
     const batchSize = Math.max(1, opts.batchSize ?? 200);
     const say = opts.log ?? (() => undefined);
-    await assertStoredKeyIdsKnown(db, ring);
+    await assertStoredKeyIdsKnown(db, ring, ENVELOPE_COLUMNS);
 
     const { SELECT, UPDATE } = cds.ql;
     const report: RewrapReport = { activeId: ring.activeId, dryRun, envelope: [] };

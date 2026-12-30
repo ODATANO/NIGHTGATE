@@ -95,9 +95,14 @@ With `NIGHTGATE_ZK_ASSET_URL=none` nothing is fetched and a missing key fails th
 
 ## Schema upgrades
 
-A release that adds or renames columns, changes a key, or adds tables or views needs the migration once, with the server stopped. Without it the startup check names the missing objects and NIGHTGATE stays offline.
+A release that adds columns, tables or views changes the schema. Until the database has it, the startup check names the missing objects and NIGHTGATE stays offline.
 
-The tool takes the lease a running server holds, in both modes. A lease that a stopped server left behind expires after `NIGHTGATE_INSTANCE_LEASE_TTL_MS`, and the tool waits for that. While a server still renews it, the tool changes nothing and exits with 1.
+On PostgreSQL the image deploys the schema on every boot (`scripts/deploy-schema.mjs`). An installation that deploys by other means runs that script with the server stopped. Two changes need a manual step first, and the changelog names them:
+
+- A column that becomes `NOT NULL`: fix the rows that hold NULL in it.
+- A removed column: remove the element from the stored model in `cds_model.csn` before the first boot, then `ALTER TABLE ... DROP COLUMN`.
+
+On SQLite run the tool once, with the server stopped:
 
 ```bash
 node scripts/apply-schema-delta.mjs   # in a clone
@@ -106,43 +111,11 @@ docker compose -f docker/docker-compose.yml run --rm --no-deps --entrypoint node
 docker compose -f docker/docker-compose.yml start nightgate
 ```
 
-The image deploys the schema to PostgreSQL on every boot. Before it, the image runs `scripts/apply-schema-delta.mjs --postgres`. That step gives the columns and keys of an older database their current names, turns a number column that became text into text, shortens a text column the model holds shorter and adds and fills the chain position columns, in the tables and in the model CAP stored in `cds_model`, in one transaction. It works on the schema `cds deploy` works on. An installation that deploys by other means runs it before its own deploy. A value longer than the shorter column stops the step with the table and the count. Where a key moves or a column changes its type, the step drops the views of the model that read the table, and the deploy creates them again. A view of your own on such a table stops the step: drop the view, start again, then create it again.
+The tool adds tables and columns, gives NULL rows of a column that became `NOT NULL` its default, builds a table again whose key or unique constraint changed, and leaves a removed column in place. It takes the lease a running server holds. A lease that a stopped server left behind expires after `NIGHTGATE_INSTANCE_LEASE_TTL_MS`, and the tool waits for that. While a server still renews it, the tool changes nothing and exits with 1.
 
-Two other changes need a manual step first, and the changelog names them:
+### From a version before 0.50
 
-- A column that becomes `NOT NULL`: fix the rows that hold NULL in it.
-- A removed column: remove the element from the stored model in `cds_model.csn` before the first boot, then `ALTER TABLE ... DROP COLUMN`.
-
-On SQLite `scripts/apply-schema-delta.mjs` sets NULL rows of a `NOT NULL` column to the default, builds a table again whose number column became text, fills the chain position columns it adds, and leaves a removed column in place.
-
-### From 0.46
-
-This version updates a database of 0.46.x. An older database is updated to 0.46.x first, or indexed again from an empty one.
-
-The start refuses a database that still holds rows in a format this version does not read, and names each with its fix. On PostgreSQL the step before the deploy refuses the same rows with the same text, before it changes anything:
-
-- Rows encrypted before the per-account data key, or without the bound `v3` envelope: run `nightgate-rewrap-keys` of 0.46.x until it reports no legacy rows, then update.
-- Contract states stored on every `ContractActions` row: `node scripts/compact-contract-state.mjs --dry-run`, then without the flag, with the server stopped. Reclaim the space with `VACUUM FULL midnight_contractactions`, or `VACUUM` on SQLite.
-- Contract addresses of `PrivateStates` and `ContractSigningKeys` with capital letters or `0x`: write them in lowercase without `0x` in both tables.
-- Jobs that releases before 0.9 stored without a command, session or caller: delete them, none of them can run. The message gives the `DELETE` statement.
-- PostgreSQL binary columns that hold base64 text: `ContractStates.state` and `zswapState`, `ContractActions.state` and `zswapState`, `Blocks.ledgerParameters`. Repair each column once: `UPDATE <table> SET <col> = decode(convert_from(<col>, 'UTF8'), 'base64') WHERE substring(<col> from 1 for 12) = convert_to('bWlkbmlnaHQ6', 'UTF8');`
-
-The rows of 0.46 have no chain position. `scripts/apply-schema-delta.mjs` adds `blockHeight` and `indexInBlock` to `Transactions`, `ContractActions` and `UnshieldedUtxos` and fills them, on PostgreSQL in the step before the deploy and in one transaction. It writes every row of the three tables once. PostgreSQL drops all their indexes and constraints first and builds them again at the end, without the indexes on `createdAt`, which the position indexes replace. Before the update:
-
-- Take a backup.
-- Keep free disk space of about the size of the three tables. On PostgreSQL they grow by about half and keep that size. The WAL comes on top.
-- On PostgreSQL the database user must own the tables. They are locked until the commit.
-- The image's start runs the step itself, under `docker/watchdog.sh`. The watchdog restarts a container that does not listen after `NIGHTGATE_WATCHDOG_START_GRACE` seconds (default 900), and a restart discards the work. Run it as its own step with the server stopped instead, then start the server; its own run then finds nothing to do:
-
-  ```bash
-  docker compose -f docker/docker-compose.yml run --rm --no-deps --entrypoint node nightgate scripts/apply-schema-delta.mjs --postgres
-  ```
-
-  Without `--postgres` the tool looks for a SQLite file and stops without a change.
-- A row whose transaction or block is missing gets no position and stops the step with the table and the count. Remove such rows and run it again.
-- Duration on a copy of the preprod index (11.6 million transactions, PostgreSQL 16): 1,002 s, of which filling the positions took 489 s and the index build about 510 s. The three tables grew from 19.9 to 29.0 GB. A restored copy holds no dead rows, so a long-running database can grow more. Measure it on a copy of your own database.
-- Afterwards on PostgreSQL, optional: the indexes built in that transaction also hold the old row versions. `REINDEX TABLE CONCURRENTLY` on the three tables returns that space while the server runs.
-- Variables and `cds.requires.nightgate` keys under a former name are not read. The start names each one with its current name.
+This version updates a database of 0.50.x. Start an older database once with 0.50.2 first: that version brings the columns, keys and stored rows of 0.46.x and later to the current form, and its `docs/operations.md` describes the step. A database older than 0.46 is updated to 0.46.x before that, or indexed again from an empty one.
 
 ## Monitoring
 

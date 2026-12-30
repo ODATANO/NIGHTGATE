@@ -8,7 +8,6 @@ import {
     registerBackgroundJobProcessor, declareJobKind, jobKindTraits, kindsWithTrait,
     kindsWithoutProcessor, __workflowParentKindsForTests, __resetForTests
 } from '../../srv/submission/background-jobs';
-import { currentCommand, executePersistedCommand } from '../../srv/submission/job-registry';
 
 const noop = async () => ({});
 
@@ -112,38 +111,5 @@ describe('job definitions', () => {
             const expected = d.executor === 'wallet' ? 'wallet' : d.executor === 'contract' ? 'contract' : 'sponsored';
             expect(d.finalizer, kind).toBe(expected);
         }
-    });
-});
-
-describe('a command stored by an older version', () => {
-    it('takes the operation and field names of today', () => {
-        expect(currentCommand({ op: 'sendNight', receiverAddress: 'mn_addr_x', amount: '1', tokenTypeHex: 'ab' }))
-            .toEqual({ op: 'sendToken', receiverAddress: 'mn_addr_x', amount: '1', tokenType: 'ab' });
-        expect(currentCommand({ op: 'registerPassport', passportId: 'p1', ownerId: 'o1', compiledArtifactRef: 'attestation-vault' }))
-            .toEqual({ op: 'registerDocument', documentId: 'p1', ownerId: 'o1', contractName: 'attestation-vault' });
-        expect(currentCommand({ op: 'anchorDocument', documentId: 'row-1', compiledArtifactRef: 'attestation-vault' }))
-            .toEqual({ op: 'anchorDocument', anchorId: 'row-1', contractName: 'attestation-vault' });
-    });
-
-    it('leaves a command of today as it is', () => {
-        const anchor = { op: 'anchorDocument', anchorId: 'row-1', contractName: 'attestation-vault' };
-        expect(currentCommand(anchor)).toEqual(anchor);
-        const register = { op: 'registerDocument', documentId: 'd1', ownerId: 'o1', contractName: 'attestation-vault' };
-        expect(currentCommand(register)).toEqual(register);
-        const call = { op: 'call', contractAddress: 'ab', circuit: 'mint', contractName: 'counter', args: [{ tokenTypeHex: 'kept' }] };
-        expect(currentCommand(call)).toEqual(call);
-    });
-
-    it('keeps a field whose current name the command already carries', () => {
-        const both = { op: 'anchorDocument', anchorId: 'row-1', documentId: 'other' };
-        expect(currentCommand(both)).toEqual(both);
-    });
-
-    it('reaches its processor under the names of today', async () => {
-        const seen: unknown[] = [];
-        registerBackgroundJobProcessor('sendToken', 1, HEAVY_KIND, async (command) => { seen.push(command); return {}; });
-        const row = { ID: 'job-1', kind: 'sendToken', commandVersion: 1, command: JSON.stringify({ op: 'sendNight', amount: '1', tokenTypeHex: 'ab' }) };
-        await executePersistedCommand(row as Parameters<typeof executePersistedCommand>[0]);
-        expect(seen).toEqual([{ op: 'sendToken', amount: '1', tokenType: 'ab' }]);
     });
 });

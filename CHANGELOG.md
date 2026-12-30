@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.51.0 - 2026-12-30
+
+`@odatano/nightgate-tx` stays at 0.29.1. No change to the API, no schema
+change. An upgrade from a version before 0.50 goes through 0.50.2, see
+Upgrade.
+
+### Changes
+
+- The start no longer brings the columns, keys and stored rows of 0.46.x
+  to 0.49.x to the current form, and it no longer looks for rows in older
+  formats. It reads fewer stored rows.
+- The start checks the key ids of the stored ciphertexts without the job
+  commands. A queued job under a key outside the ring fails and names the
+  key id. `scripts/rewrap-encryption-keys.mjs` checks every column.
+- On PostgreSQL the image runs `scripts/deploy-schema.mjs` alone on a
+  start. `scripts/apply-schema-delta.mjs` is the SQLite tool, its
+  `--postgres` mode is removed.
+- The start no longer warns for a variable or a `cds.requires.nightgate`
+  key under a former name, or for a variable an older version read. None
+  of them is read.
+- `pg` is a development dependency. The image has it through
+  `@cap-js/postgres`.
+- `integration:schema-delta` builds its older database from the current
+  model. `integration:postgres` no longer upgrades a database of 0.46.3.
+
+### Upgrade
+
+- A database of 0.46.x to 0.49.x starts once with 0.50.2 first. This
+  version neither updates such a database nor checks for it.
+- Let jobs stored before 0.47.0 finish on 0.50.2. This version reads a
+  stored command under its current names only.
+
 ## 0.50.2 - 2026-12-28
 
 Development tooling only. The server and `@odatano/nightgate-tx` 0.29.1 are

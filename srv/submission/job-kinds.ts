@@ -113,29 +113,3 @@ export function declaredJobKindTraits(kind: string): JobKindTraits {
     if (!traits) throw new Error(`job kind '${kind}' is not declared in srv/submission/job-kinds.ts`);
     return traits;
 }
-
-/** Names an action had before. The start renames stored grants and jobs that still carry one. */
-export const RENAMED_ACTIONS: Readonly<Record<string, string>> = {
-    issueFieldPredicateAttestation: 'proveFieldPredicate',
-    issueFieldEqualityAttestation: 'proveFieldEquality',
-    issueFieldMembershipAttestation: 'proveFieldMembership',
-    issueDocumentIntegrityAttestation: 'proveDocumentIntegrity',
-    issueDocumentDiffAttestation: 'proveDocumentDiff',
-    issueFieldPredicateAttestationBatch: 'proveClaims',
-    verifyAttestationState: 'verifyAttestation',
-    verifyPredicateState: 'verifyPredicate',
-    verifyDisclosureState: 'verifyDisclosure',
-    sponsorFinalizedTransaction: 'sponsorFinalized',
-    sponsorUnboundTransaction: 'sponsorUnbound',
-    registerPassport: 'registerDocument',
-    sendNight: 'sendToken',
-    estimateSendNightFee: 'estimateSendTokenFee'
-};
-
-/** Names a job kind had before: those of the renamed actions and one that was never an action name. */
-export const RENAMED_JOB_KINDS: Readonly<Record<string, string>> = { ...RENAMED_ACTIONS, buildSponsorableTx: 'buildSponsorable' };
-
-/** The current name of an action that had another one before, else the name as given. */
-export function currentActionName(name: string): string {
-    return Object.hasOwn(RENAMED_ACTIONS, name) ? RENAMED_ACTIONS[name] : name;
-}

@@ -47,13 +47,6 @@ export async function requireOpenSwapOffer(runner: DbRunner, offerId: string): P
     throw new NightgateError('GONE', `swap offer ${offerId} is ${row ? effectiveSwapOfferStatus(row) : 'unknown'}, so the swap was not sent`);
 }
 
-/** Retires the open offers that were posted for one taker. The board lists only offers anyone can take. */
-export async function retireOffersForOneTaker(db: DbRunner, now: Date = new Date()): Promise<number> {
-    return affectedRows(await runWithoutAmbientTx(() => db.run(
-        UPDATE.entity(SwapOffers).set({ status: 'retired', closedAt: now.toISOString() }).where({ status: 'open', takerSecretHash: { '!=': null } })
-    )));
-}
-
 async function moveSwapOffer(db: DbRunner, offerId: string, from: SwapOfferStatus[], status: Exclude<SwapOfferStatus, 'open'>, txHash?: string | null): Promise<boolean> {
     const update = status === 'expired'
         ? expiryUpdate()

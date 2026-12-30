@@ -36,14 +36,6 @@ export async function recordsOf(db: DbRunner, query: cds.ConstructedQuery<unknow
     return Array.isArray(rows) ? rows.filter((row: unknown): row is Record<string, unknown> => typeof row === 'object' && row !== null) : [];
 }
 
-/** The non-empty text values of one column of such a query. */
-export async function textsOf(db: DbRunner, query: cds.ConstructedQuery<unknown>, column: string): Promise<string[]> {
-    return (await recordsOf(db, query)).flatMap(row => {
-        const value = row[column];
-        return typeof value === 'string' && value ? [value] : [];
-    });
-}
-
 /** Rows an UPDATE or DELETE changed. Drivers answer with a count or with `{ changes }`. */
 export function affectedRows(result: unknown): number {
     if (typeof result === 'number') return result;

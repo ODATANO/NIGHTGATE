@@ -11,10 +11,7 @@ import {
     normalizeNightgateNetwork,
     resolveNightgateRuntimeConfig,
     resolveOverrideIndexerEndpoints,
-    warnIfRetiredSettingsSet,
-    RETIRED_SETTINGS,
     VALID_NIGHTGATE_NETWORKS,
-    warnIfFormerConfigKeys,
     isCloseSessionsOnRestartEnabled,
     resolveSubmissionEndpoints,
     resolveEffectiveProvingMode,
@@ -23,7 +20,6 @@ import {
     missingEndpointsMessage,
     type NightgateConfig
 } from '../../srv/utils/nightgate-config';
-import { CONFIG_TABLE } from '../../srv/utils/config-table';
 import { configNumber } from '../../srv/utils/config';
 
 const ENV_KEYS = [
@@ -169,51 +165,6 @@ describe('isCloseSessionsOnRestartEnabled', () => {
         }
         vi.stubEnv('NIGHTGATE_CLOSE_SESSIONS_ON_RESTART', 'true');
         expect(isCloseSessionsOnRestartEnabled({ closeSessionsOnRestart: false })).toBe(true);
-    });
-});
-
-describe('warnIfRetiredSettingsSet', () => {
-    const RETIRED = ['NIGHTGATE_SPONSOR_ALLOW_DEPLOY', 'NIGHTGATE_ALLOW_PRODUCTION_SQLITE', 'NIGHTGATE_BATCH_SEGMENT_MODE', 'NIGHTGATE_PRIVATE_STATE_BACKEND', 'NIGHTGATE_ZK_CONFIG_BASE', 'NIGHTGATE_ACCEPT_UNBOUND_ENVELOPES', 'NIGHTGATE_ASSUME_DB_NETWORK'];
-    afterEach(() => { for (const name of RETIRED) vi.stubEnv(name, undefined); });
-
-    it('is silent without a retired variable and names each that is still set, whatever its value', () => {
-        const warn = vi.fn();
-        for (const name of RETIRED) vi.stubEnv(name, undefined);
-        expect(warnIfRetiredSettingsSet({}, warn)).toBe(0);
-        expect(warn).not.toHaveBeenCalled();
-        for (const value of ['true', 'false']) {
-            vi.stubEnv('NIGHTGATE_SPONSOR_ALLOW_DEPLOY', value);
-            expect(warnIfRetiredSettingsSet(undefined, warn)).toBe(1);
-        }
-        expect(warn).toHaveBeenCalledTimes(2);
-        expect(warn.mock.calls[0][0]).toMatch(/^NIGHTGATE_SPONSOR_ALLOW_DEPLOY is no longer a setting of the server: a grant with allowDeploy/);
-        vi.stubEnv('NIGHTGATE_ALLOW_PRODUCTION_SQLITE', 'true');
-        vi.stubEnv('NIGHTGATE_BATCH_SEGMENT_MODE', 'observe');
-        vi.stubEnv('NIGHTGATE_PRIVATE_STATE_BACKEND', 'level');
-        vi.stubEnv('NIGHTGATE_ZK_CONFIG_BASE', './contracts');
-        vi.stubEnv('NIGHTGATE_ACCEPT_UNBOUND_ENVELOPES', 'true');
-        vi.stubEnv('NIGHTGATE_ASSUME_DB_NETWORK', 'preprod');
-        warn.mockClear();
-        expect(warnIfRetiredSettingsSet({}, warn)).toBe(7);
-        expect(warn.mock.calls.map(c => String(c[0]).split(' ')[0])).toEqual(RETIRED);
-    });
-
-    it('names a retired setting that is still in the CDS configuration, under the key it had', () => {
-        const warned: string[] = [];
-        const config = { privateStateBackend: 'level', zkConfigBasePath: './contracts', allowProductionSqlite: false, batchSegmentMode: 'observe' };
-        expect(warnIfRetiredSettingsSet(config as never, m => warned.push(m))).toBe(4);
-        expect(warned.map(m => m.split(' ')[0])).toEqual([
-            'cds.requires.nightgate.allowProductionSqlite', 'cds.requires.nightgate.batchSegmentMode',
-            'cds.requires.nightgate.privateStateBackend', 'cds.requires.nightgate.zkConfigBasePath'
-        ]);
-        expect(warned[2]).toBe('cds.requires.nightgate.privateStateBackend is no longer a setting: private contract state is stored encrypted in the database; remove it');
-        // The camel case of the variable is not the key the path setting had.
-        expect(warnIfRetiredSettingsSet({ zkConfigBase: './x' } as never, m => warned.push(m))).toBe(0);
-    });
-
-    it('no retired variable is a setting of the table any more', () => {
-        expect(Object.keys(RETIRED_SETTINGS)).toEqual(RETIRED);
-        expect(CONFIG_TABLE.filter(spec => RETIRED.includes(spec.key) || RETIRED.includes(spec.formerKey ?? ''))).toEqual([]);
     });
 });
 
@@ -434,30 +385,6 @@ describe('resolveOverrideIndexerEndpoints (cross-network verify indexer endpoint
         // mainnet has no built-in indexer: nothing configured for it means no indexer, not the configured network's
         expect(eps.indexerHttpUrl).toBe('');
         expect(eps.indexerWsUrl).toBe('');
-    });
-});
-
-describe('warnIfFormerConfigKeys', () => {
-    it('warns once for each setting written under a key the server does not read', () => {
-        const warned: string[] = [];
-        const count = warnIfFormerConfigKeys({ crawlerEnabled: false, feeSponsorSession: 's1', crawler: { enabled: true } } as never, m => warned.push(m));
-        expect(count).toBe(2);
-        expect(warned).toEqual([
-            'cds.requires.nightgate.crawlerEnabled is not read; the setting is crawler.enabled',
-            'cds.requires.nightgate.feeSponsorSession is not read; the setting is feeSponsorSessions'
-        ]);
-        expect(warnIfFormerConfigKeys({ crawler: { enabled: false } }, m => warned.push(m))).toBe(0);
-        expect(warned).toHaveLength(2);
-    });
-
-    it('warns for a variable and a CDS key under their former name, which are not read', () => {
-        const warned: string[] = [];
-        vi.stubEnv('NIGHTGATE_SPONSOR_WAIT', 'finalized');
-        expect(warnIfFormerConfigKeys({ sponsorSwapMaxInputs: 3 } as never, m => warned.push(m))).toBe(2);
-        expect(warned).toEqual([
-            'cds.requires.nightgate.sponsorSwapMaxInputs is not read; the setting is sponsorMaxInputs',
-            'NIGHTGATE_SPONSOR_WAIT is not read; the setting is NIGHTGATE_SUBMIT_WAIT'
-        ]);
     });
 });
 
