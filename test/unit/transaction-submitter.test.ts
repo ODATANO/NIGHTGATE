@@ -337,6 +337,30 @@ describe('TransactionSubmitter.call', () => {
     });
 });
 
+describe('TransactionSubmitter.buildSponsorable', () => {
+    const CALL = { contractAddress: '0xCONTRACT', circuit: 'increment', args: [1], contractName: 'counter', registration: REGISTRATION, sessionId: 'session-1' };
+
+    test('builds through the worker under a private-state proxy, writes no attempt row and releases the proxy', async () => {
+        const build = vi.fn(async (_args: unknown) => ({ finalizedTxB64: 'dHg=', serializedBytes: 2 }));
+        const { submitter, db } = newSubmitter({ walletBuildSponsorableTxImpl: build as never });
+
+        expect(await submitter.buildSponsorable(CALL)).toEqual({ finalizedTxB64: 'dHg=', serializedBytes: 2 });
+        expect(db.tables['midnight.PendingSubmissions']).toEqual([]);
+        const [proxyId] = registerPrivateStateProvider.mock.calls[0];
+        expect(build.mock.calls[0][0]).toMatchObject({
+            sessionId: wallet.accountId, proxyId, contractAddress: '0xCONTRACT', circuit: 'increment', args: [1], contractName: 'counter', registration: REGISTRATION
+        });
+        expect(unregisterPrivateStateProvider).toHaveBeenCalledWith(proxyId);
+    });
+
+    test('a failed build passes its error on as it is and still releases the proxy', async () => {
+        const failure = new Error('Circuit \'increment\' not found on contract at 0xCONTRACT');
+        const { submitter } = newSubmitter({ walletBuildSponsorableTxImpl: (async () => { throw failure; }) as never });
+        await expect(submitter.buildSponsorable(CALL)).rejects.toBe(failure);
+        expect(unregisterPrivateStateProvider).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe('TransactionSubmitter.callBatch', () => {
     const CALLS = [
         { circuit: 'attest', args: ['0xPH', '0xMH'] },

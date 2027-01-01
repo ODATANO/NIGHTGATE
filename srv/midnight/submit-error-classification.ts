@@ -109,8 +109,6 @@ export function classifySubmitFailure(err: unknown, sent: { announced?: boolean 
     if (/TransactionInvalidError|Transaction is invalid and was rejected by the node/i.test(haystack)) {
         return { code: 'dust-race', ledgerCode: 'pool-invalid' };
     }
-    // We sent on a socket we were closing ourselves, so nothing was sent.
-    if (/closing socket/i.test(haystack)) return { code: 'transport', ledgerCode: 'closing-socket' };
     if (LOW_PRIORITY_TEXT_RE.test(haystack)) return { code: 'pre-mempool-reject', ledgerCode: '1014' };
     if (INVALID_TX_RE.test(haystack)) {
         const custom = ledgerErrorCode(haystack);

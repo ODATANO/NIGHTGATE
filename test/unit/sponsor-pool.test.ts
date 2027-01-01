@@ -170,7 +170,6 @@ describe('submit outcome classification', () => {
         const rejects = [
             '1010: Invalid Transaction: Custom error: 196',
             'Transaction submission error <- SubmissionError: Transaction submission failed <- TransactionInvalidError: Transaction is invalid and was rejected by the node',
-            "submit request died on the client's own closing socket (SDK disconnect lag)",
             'submit-intent rejected by the main thread: db down',
             'submit-intent was not acknowledged by the main thread within 30s; not broadcasting'
         ];
@@ -200,7 +199,9 @@ describe('decideSponsorFailure (one table for both sponsoring channels)', () => 
         expect(decideSponsorFailure(codedSubmitError('dust-race', { ledgerCode: 'pool-invalid' }))).toEqual({ decision: 'dust-rebuild', generic: true, preInclusion: true });
         expect(decideSponsorFailure(codedSubmitError('pre-mempool-reject', { ledgerCode: '1010/188' }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
         expect(decideSponsorFailure(codedSubmitError('transport'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
-        expect(decideSponsorFailure(codedSubmitError('transport', { ledgerCode: 'closing-socket' }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
+        expect(decideSponsorFailure(codedSubmitError('transport', { ledgerCode: 'not-sent' }))).toEqual({ decision: 'fail', generic: false, preInclusion: true });
+        // A send that ended on a closing socket names no ledger code: the request may have left.
+        expect(isPreInclusionReject(new Error('disconnected from wss://x: 1000:: Normal Closure'))).toBe(false);
         expect(decideSponsorFailure(codedSubmitError('causality'))).toEqual({ decision: 'fail', generic: false, preInclusion: false });
     });
 

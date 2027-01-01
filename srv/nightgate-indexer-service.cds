@@ -65,7 +65,7 @@ service NightgateIndexerService {
     function getLiveness()                        returns {
         status     : String;
         timestamp  : Timestamp;
-        uptime     : Integer;
+        uptime     : Integer; // seconds; time since the process started
         instanceId : String;
     };
 
@@ -124,7 +124,7 @@ service NightgateIndexerService {
         instanceId   : String;
         runtimeMode  : String;
         databaseKind : String;
-        uptime       : Integer;
+        uptime       : Integer; // seconds; time since the process started
         node         : { // null = no crawler runs
             version            : String;
             specName           : String;

@@ -191,7 +191,7 @@ describe('attestAgentOutput handler', () => {
         vi.clearAllMocks();
         Object.keys(handlers).forEach(k => delete handlers[k]);
         registerDocumentProofHandlers(srv, { loadPure: vi.fn(), findProducedAt: findSpy });
-        sendSpy.mockResolvedValue({ jobId: 'job-1', status: 'pending', anchorId: 'doc-1' });
+        sendSpy.mockResolvedValue({ jobId: 'job-1', status: 'pending', deduplicated: false, anchorId: 'doc-1', attesterId: '9e'.repeat(32) });
     });
 
     const VALID = {
@@ -233,8 +233,9 @@ describe('attestAgentOutput handler', () => {
         });
         expect(result.envelopeJson).toBe(canonicalize(envelope)); // canonical form
         expect(result.payloadHash).toBe(blake2b256Hex(result.envelopeJson));
-        expect(result.jobId).toBe('job-1');
-        expect(result.anchorId).toBe('doc-1');
+        // The answer is the anchor action's answer plus the envelope, field for field as the model declares it.
+        expect(Object.keys(result).sort()).toEqual(['anchorId', 'attesterId', 'deduplicated', 'envelopeJson', 'jobId', 'payloadHash', 'status']);
+        expect(result).toMatchObject({ jobId: 'job-1', deduplicated: false, anchorId: 'doc-1', attesterId: '9e'.repeat(32) });
 
         const sent = sendSpy.mock.calls[0][0];
         expect(sent.event).toBe('anchorDocument');

@@ -181,7 +181,8 @@ describe('connectWalletForSigning: state transitions', () => {
             sessionId:      'sess-1',
             signingEnabled: true,
             jobId:   'job-prewarm-test',
-            status:  'pending'
+            status:  'pending',
+            deduplicated: false
         });
         const row = db.tables['midnight.WalletSessions'][0];
         expect(row.encryptedSeedKey).toBeDefined();
@@ -213,7 +214,8 @@ describe('connectWalletForSigning: state transitions', () => {
             sessionId:      'sess-1',
             signingEnabled: true,
             jobId:   null,
-            status:  null
+            status:  null,
+            deduplicated: null
         });
         // Seed still encrypted + persisted; only the sync job was skipped.
         const row = db.tables['midnight.WalletSessions'][0];

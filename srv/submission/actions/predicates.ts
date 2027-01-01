@@ -6,7 +6,7 @@ import { vaultRef, vaultDims, parsePredicate, coerceMask, liveProviderConfigured
 import type { SetPureCircuits } from '../set-root';
 import { PredicateAttestations, type PredicateAttestation } from '#cds-models/midnight';
 import {
-    startJobWithRows, parseValidUntil, resolveClaimValidUntil, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, landedOnChain,
+    startJobWithRows, jobAnswer, parseValidUntil, resolveClaimValidUntil, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, landedOnChain,
     invalidArgument, readRequestInput, type ContractCommandV1, type BatchClaimTerms, type BatchClaimCommand, type FieldClaim
 } from './common';
 import {
@@ -134,7 +134,7 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
                 encryptCommand: true,
                 command
             }));
-            return { jobId: job.jobId, status: job.status, predicateAttestationId: job.originalRequest?.predicateAttestationId ?? row.ID };
+            return { ...jobAnswer(job), predicateAttestationId: job.originalRequest?.predicateAttestationId ?? row.ID };
         });
     }
 
@@ -438,11 +438,7 @@ export function registerPredicateActions(ctx: Pick<SubmissionContext, 'srv' | 'd
             const stableClaims = job.deduplicated
                 ? (job.originalRequest?.claims ?? publicClaims)
                 : publicClaims;
-            return {
-                jobId: job.jobId, status: job.status,
-                claims: stableClaims,
-                droppedDuplicates
-            };
+            return { ...jobAnswer(job), claims: stableClaims, droppedDuplicates };
         });
     });
 

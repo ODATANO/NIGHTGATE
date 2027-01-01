@@ -389,17 +389,17 @@ export async function settleRejectedSponsorAttempts(existingDb?: DbService): Pro
                         .set({
                             status: 'failed', txId: null, txHash: null, chainStatus: null, finishedAt: now,
                             errorCode: 'SPONSOR_ATTEMPT_REJECTED',
-                            errorMessage: `The sponsoring attempt was rejected before inclusion (nothing is on chain) and its bookkeeping was settled by the reconciler. ${String(job.errorMessage ?? '').slice(0, 1500)}`
+                            errorMessage: `The attempt was rejected before inclusion (nothing is on chain) and its bookkeeping was settled by the reconciler. ${String(job.errorMessage ?? '').slice(0, 1500)}`
                         })
                         .where({ ID: job.ID, status: 'reconciliation_required', errorCode: REJECTED_ATTEMPT_BOOKKEEPING_PENDING })
                 ));
             }));
             if (affected === 1) {
                 settled++;
-                cds.log('nightgate').info(`settled the rejected sponsoring attempt of job ${job.ID}${reservation ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${reservation.grantId.slice(0, 8)}…)` : ''}`);
+                cds.log('nightgate').info(`settled the rejected attempt of job ${job.ID}${reservation ? ` (refunded ${reservation.count} deploy reservation(s) on grant ${reservation.grantId.slice(0, 8)}…)` : ''}`);
             }
         } catch (err) {
-            cds.log('nightgate').warn(`could not settle the rejected sponsoring attempt of job ${job.ID} this tick: ${errorMessage(err)}`);
+            cds.log('nightgate').warn(`could not settle the rejected attempt of job ${job.ID} this tick: ${errorMessage(err)}`);
         }
     }
     return settled;

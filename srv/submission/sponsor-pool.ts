@@ -98,7 +98,7 @@ export function isPreInclusionReject(err: unknown): boolean {
     if (info.code === 'pre-mempool-reject' || info.code === 'dust-race') return true;
     // The request never left the client.
     return info.code === 'transport'
-        && (info.ledgerCode === 'closing-socket' || info.ledgerCode === 'not-sent' || info.ledgerCode === 'wallet-not-synced');
+        && (info.ledgerCode === 'not-sent' || info.ledgerCode === 'wallet-not-synced');
 }
 
 /** What to do after a failed sponsoring attempt. Used for both bound and unbound transactions. */

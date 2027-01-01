@@ -109,10 +109,10 @@ describe('NightgateError', () => {
     });
 
     it('round-trips through a structured clone (the worker boundary)', () => {
-        const e = new NightgateError('SUBMIT_PHASE_FAILED', 'request failed', { info: { phase: 'request' } });
+        const e = new NightgateError('BAD_GATEWAY', 'request failed', { info: { phase: 'request' } });
         const back = nightgateErrorFromPayload(structuredClone(e.toPayload()));
         expect(isNightgateError(back)).toBe(true);
-        expect([back.code, back.status, back.retryable, back.message, back.info]).toEqual(['SUBMIT_PHASE_FAILED', 502, false, 'request failed', { phase: 'request' }]);
+        expect([back.code, back.status, back.retryable, back.message, back.info]).toEqual(['BAD_GATEWAY', 502, true, 'request failed', { phase: 'request' }]);
     });
 
     it('an error that crossed a thread keeps its own name and message; the text around it becomes its cause', () => {

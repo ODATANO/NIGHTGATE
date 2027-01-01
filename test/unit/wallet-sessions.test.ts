@@ -725,7 +725,8 @@ describe('wallet session handlers', () => {
                 sessionId:      's1',
                 signingEnabled: true,
                 jobId:   'job-connectWalletForSigning-test',
-                status:  'pending'
+                status:  'pending',
+                deduplicated: false
             });
 
             // startJob was called with the right kind + a seed-less request.
@@ -843,7 +844,8 @@ describe('wallet session handlers', () => {
 
             expect(result).toEqual({
                 jobId:  'job-registerForDustGeneration-test',
-                status: 'pending'
+                status: 'pending',
+                deduplicated: false
             });
             expect(mockWalletRegisterDustGeneration).not.toHaveBeenCalled();
 
@@ -958,7 +960,8 @@ describe('wallet session handlers', () => {
 
             expect(result).toEqual({
                 jobId:  'job-deregisterFromDustGeneration-test',
-                status: 'pending'
+                status: 'pending',
+                deduplicated: false
             });
             expect(mockWalletDeregisterDustGeneration).not.toHaveBeenCalled();
 
@@ -1061,7 +1064,7 @@ describe('wallet session handlers', () => {
             expect(args.request.tokenType).toBe('ab'.repeat(32));
         });
 
-        it('returns { jobId, status } and defers sendToken to the job runner', async () => {
+        it('returns { jobId, status, deduplicated } and defers sendToken to the job runner', async () => {
             mockDbRun.mockResolvedValueOnce(activeSessionRow());
             const req = createMockRequest({
                 sessionId: 's1',
@@ -1070,7 +1073,7 @@ describe('wallet session handlers', () => {
             });
             const result = await registeredHandlers['sendToken'](req);
 
-            expect(result).toEqual({ jobId: 'job-sendToken-test', status: 'pending' });
+            expect(result).toEqual({ jobId: 'job-sendToken-test', status: 'pending', deduplicated: false });
             expect(mockWalletTransferToken).not.toHaveBeenCalled();
             // Funds-moving command: must persist encrypted.
             expect(mockStartJob.mock.calls[0][0].encryptCommand).toBe(true);

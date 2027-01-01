@@ -36,7 +36,9 @@ vi.mock('../../srv/midnight/worker/dust-verify', () => ({ verifyCollapsedDustInH
 vi.mock('../../srv/submission/contract-witnesses', () => ({
     deriveAttestationSecret: vi.fn(() => new Uint8Array(32).fill(9)),
     deriveTokenFactoryIssuerSecret: vi.fn(() => new Uint8Array(32).fill(8)),
-    getContractWitnessFactory: vi.fn()
+    getContractWitnessFactory: vi.fn(),
+    // The fake artifact is no vault, so a deploy gets no constructor arguments.
+    isVaultLineage: () => false
 }));
 
 const zswapClear = vi.hoisted(() => (vi.fn()));
@@ -135,7 +137,14 @@ vi.mock('@midnightntwrk/wallet-sdk-address-format', () => ({
 // Contract-path SDK seams (loadContractsSdk + buildWorkerContractProviders).
 const findDeployedContract = vi.hoisted(() => (vi.fn()));
 const ContractTypeError = vi.hoisted(() => class ContractTypeError extends Error {});
-vi.mock('@midnightntwrk/midnight-js-contracts', () => ({ findDeployedContract, ContractTypeError }));
+const deployContractSdk = vi.hoisted(() => (vi.fn()));
+vi.mock('@midnightntwrk/midnight-js-contracts', () => ({ findDeployedContract, deployContract: deployContractSdk, ContractTypeError }));
+// The scope of a batch has its own tests. Here the worker's part around it is the subject.
+const runBatchInScopeMock = vi.hoisted(() => (vi.fn()));
+vi.mock('../../src/shared/batch-call-scope.mjs', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../src/shared/batch-call-scope.mjs')>()),
+    runBatchInScope: runBatchInScopeMock
+}));
 // Query methods findDeployedContract hits per call; tracked so the
 // withFindContractQueryCache tests can count underlying indexer fetches.
 const publicDataMethods = vi.hoisted(() => ({
@@ -3624,6 +3633,143 @@ describe('submitContractCall private-state seeding', () => {
         expect(lines[0]).toMatch(/stateProbe=\d+ms/);
         expect(lines[0]).not.toMatch(/findContract=/);
         expect(lines[0]).not.toMatch(/callTotal=/);
+    });
+});
+
+// ---- deployContract and submitContractCallBatch ------------------------------
+
+const CONTRACT_ENDPOINTS = {
+    proxyId: 'proxy-contract-test', contractName: 'fake-artifact', registration: FAKE_REGISTRATION,
+    indexerHttpUrl: 'http://indexer.contract-test/api/v4/graphql', indexerWsUrl: 'ws://indexer.contract-test/api/v4/graphql/ws',
+    proofServerUrl: 'http://proof.contract-test:6300', networkId: 'preprod'
+};
+
+describe('deployContract', () => {
+    const deployArgs = (sessionId: string, extra: Record<string, unknown> = {}) => ({ ...CONTRACT_ENDPOINTS, sessionId, initialPrivateState: { counter: 0 }, ...extra });
+    beforeEach(() => { deployContractSdk.mockReset(); findDeployedContract.mockReset(); });
+
+    it('deploys with the wallet of the session and returns what the SDK reports about the landed transaction', async () => {
+        await initSession('session-deploy-aaaaaaaa');
+        deployContractSdk.mockResolvedValue({ deployTxData: { public: { txId: 'id-deploy', txHash: 'tx-deploy', contractAddress: 'c0'.repeat(32), status: 'SucceedEntirely' } } });
+        const reply = await rpc('deployContract', deployArgs('session-deploy-aaaaaaaa'));
+        expect(reply).toEqual({ ok: true, result: { txId: 'id-deploy', txHash: 'tx-deploy', contractAddress: 'c0'.repeat(32), onChainStatus: 'SucceedEntirely' } });
+
+        const [providers, options] = deployContractSdk.mock.calls[0];
+        // A contract without constructor arguments gets an empty list, never `undefined`.
+        expect(options).toMatchObject({ privateStateId: 'fakePrivateState', initialPrivateState: { counter: 0 }, args: [] });
+        expect(options.compiledContract).toBeDefined();
+        expect(providers.config).toEqual({ networkId: 'preprod', ttlSeconds: 3600 });
+        expect(providers.walletProvider).toBeDefined();
+        expect(providers.midnightProvider).toBeDefined();
+        // A deploy has no contract to find.
+        expect(findDeployedContract).not.toHaveBeenCalled();
+        const logs = fakeParentPort.posted.filter(m => m.kind === 'log').map(m => m.message);
+        expect(logs).toContain('deployContract: starting fake-artifact sess=session-deploy-a');
+        expect(logs).toContain(`deployContract: done addr=${'c0'.repeat(8)} status=SucceedEntirely`);
+    });
+
+    it('answers empty fields when the SDK reports nothing about the transaction', async () => {
+        await initSession('session-deploy-bbbbbbbb');
+        deployContractSdk.mockResolvedValue({});
+        const reply = await rpc('deployContract', deployArgs('session-deploy-bbbbbbbb'));
+        expect(reply).toEqual({ ok: true, result: { txId: '', txHash: '', contractAddress: '', onChainStatus: '' } });
+    });
+
+    it('refuses a sponsor without a wallet in this worker, and passes on a failed deploy', async () => {
+        await initSession('session-deploy-cccccccc');
+        const ghost = await rpc('deployContract', deployArgs('session-deploy-cccccccc', { sponsorSessionId: 'ghost-sponsor-xxxxxxxxxxxxxx' }));
+        expect(ghost.ok).toBe(false);
+        expect(ghost.error.message).toMatch(/No facade for sponsorSessionId=ghost-sponsor-xx/);
+        expect(deployContractSdk).not.toHaveBeenCalled();
+
+        deployContractSdk.mockRejectedValue(new Error('constructor argument 0 is not Bytes<32>'));
+        const failed = await rpc('deployContract', deployArgs('session-deploy-cccccccc'));
+        expect(failed.ok).toBe(false);
+        expect(failed.error.message).toMatch(/constructor argument 0 is not Bytes<32>/);
+    });
+});
+
+describe('submitContractCallBatch', () => {
+    const CALLS = [{ circuit: 'attest', args: [1] }, { circuit: 'bindDocument', args: [] }];
+    const LANDED = { txId: 'id-batch', txHash: 'tx-batch', onChainStatus: 'SucceedEntirely', blockHeight: 42, circuits: ['attest', 'bindDocument'] };
+    const batchArgs = (sessionId: string, extra: Record<string, unknown> = {}) => ({ ...CONTRACT_ENDPOINTS, sessionId, contractAddress: 'ab'.repeat(32), calls: CALLS, ...extra });
+    const batchLogs = () => fakeParentPort.posted.filter(m => m.kind === 'log' && /^submitContractCallBatch: /.test(m.message)).map(m => m.message);
+
+    beforeEach(() => {
+        fakeParentPort.answerPrivateState = answerFromStore({ fakePrivateState: { existing: 'state' } });
+        findDeployedContract.mockReset();
+        findDeployedContract.mockResolvedValue({ callTx: { attest: vi.fn(), bindDocument: vi.fn() } });
+        runBatchInScopeMock.mockReset();
+        runBatchInScopeMock.mockResolvedValue(LANDED);
+    });
+
+    it('refuses an empty list of calls, and a proof for the batch next to a proof of one call', async () => {
+        await initSession('session-batch-aaaaaaaaa');
+        const empty = await rpc('submitContractCallBatch', batchArgs('session-batch-aaaaaaaaa', { calls: [] }));
+        expect(empty.error.message).toMatch(/calls must be a non-empty array/);
+        const proof = { siblings: [], dirs: [] };
+        const both = await rpc('submitContractCallBatch', batchArgs('session-batch-aaaaaaaaa', { merkleProof: proof, calls: [{ circuit: 'attest', args: [], merkleProof: proof }] }));
+        expect(both.error.message).toMatch(/mutually exclusive/);
+        expect(runBatchInScopeMock).not.toHaveBeenCalled();
+    });
+
+    it('hands the calls in order to one scope on the found contract and returns the landed transaction', async () => {
+        await initSession('session-batch-bbbbbbbbb');
+        const reply = await rpc('submitContractCallBatch', batchArgs('session-batch-bbbbbbbbb', { independentCalls: true, orderedPrefix: 1 }));
+        expect(reply).toEqual({ ok: true, result: LANDED });
+
+        const [, providers, found, calls, address, order] = runBatchInScopeMock.mock.calls[0];
+        expect(calls).toEqual(CALLS);
+        expect(address).toBe('ab'.repeat(32));
+        expect(order).toEqual({ independentCalls: true, orderedPrefix: 1, report: expect.any(Function) });
+        expect(Object.keys(found.callTx)).toEqual(['attest', 'bindDocument']);
+        expect(providers.config).toEqual({ networkId: 'preprod', ttlSeconds: 3600 });
+        // The wallet has private state for the contract, so nothing is seeded over it.
+        expect('initialPrivateState' in findDeployedContract.mock.calls[0][1]).toBe(false);
+        expect(batchLogs()).toEqual([
+            `submitContractCallBatch: fake-artifact.[attest+bindDocument]@${'ab'.repeat(6)}`,
+            'submitContractCallBatch: done txHash=tx-batch status=SucceedEntirely calls=2'
+        ]);
+    });
+
+    it('with a proof per call, every call gets a step that sets the shared proof before it runs', async () => {
+        await initSession('session-batch-ccccccccc');
+        const proof = { fieldSalt: 'a'.repeat(64), siblings: [], dirs: [] };
+        const calls = [{ circuit: 'attest', args: [] }, { circuit: 'bindDocument', args: [], merkleProof: proof }];
+        const reply = await rpc('submitContractCallBatch', batchArgs('session-batch-ccccccccc', { calls }));
+        expect(reply.ok).toBe(true);
+        const scopeCalls: Array<{ circuit: string; args: unknown[]; before?: () => void; merkleProof?: unknown }> = runBatchInScopeMock.mock.calls[0][3];
+        expect(scopeCalls.map(c => [c.circuit, typeof c.before, 'merkleProof' in c])).toEqual([['attest', 'function', false], ['bindDocument', 'function', false]]);
+        for (const c of scopeCalls) expect(() => c.before!()).not.toThrow();
+    });
+
+    it('logs the segment order and a gas check that did not run, as the scope reports them', async () => {
+        await initSession('session-batch-ddddddddd');
+        runBatchInScopeMock.mockImplementation(async (...scope: any[]) => {
+            const { report } = scope[5];
+            report({ step: 'ordered', stageGrouped: true, before: '[7,3]', after: '[1,2]' });
+            report({ step: 'ordered', stageGrouped: false, before: '[7,3]', after: '[1,2]' });
+            report({ step: 'gas-check', outcome: 'skipped', detail: 'no ledger parameters' });
+            report({ step: 'gas-check', outcome: 'other-failure', detail: 'state read failed' });
+            return LANDED;
+        });
+        await rpc('submitContractCallBatch', batchArgs('session-batch-ddddddddd'));
+        expect(batchLogs().slice(1, 5)).toEqual([
+            'submitContractCallBatch: segments (stage-grouped) [7,3] -> [1,2]',
+            'submitContractCallBatch: segments [7,3] -> [1,2]',
+            'submitContractCallBatch: gas check skipped for [attest+bindDocument]: no ledger parameters',
+            'submitContractCallBatch: gas check saw another failure and went on for [attest+bindDocument]: state read failed'
+        ]);
+    });
+
+    it('a failed scope is the reply, and the timing line is still written', async () => {
+        await initSession('session-batch-eeeeeeeee');
+        runBatchInScopeMock.mockRejectedValue(new Error("Circuit 'bindDocument' not found on contract"));
+        const reply = await rpc('submitContractCallBatch', batchArgs('session-batch-eeeeeeeee'));
+        expect(reply.ok).toBe(false);
+        expect(reply.error.message).toMatch(/Circuit 'bindDocument' not found/);
+        const timing = fakeParentPort.posted.filter(m => m.kind === 'log' && m.level === 'debug' && /submitContractCallBatch timing:/.test(m.message));
+        expect(timing).toHaveLength(1);
     });
 });
 

@@ -115,7 +115,7 @@ describe('classifySubmitFailure', () => {
         expect(classifySubmitFailure(new Error('1010: Invalid Transaction: Custom error: 1700'))).toEqual({ code: 'pre-mempool-reject', ledgerCode: '1010/1700' });
     });
 
-    it('transport: socket failures and the client\'s own closing socket', () => {
+    it('transport: socket failures, also on a socket the client was closing', () => {
         expect(classifySubmitFailure(new Error('connect ECONNRESET 10.0.0.1:9944'))).toEqual({ code: 'transport' });
         expect(classifySubmitFailure(new Error('disconnected from wss://x: 1000:: Normal Closure'))).toEqual({ code: 'transport' });
         // Close codes 1010, 1014 and 1016 share their numbers with refusals of the node. The tx may have been sent.
@@ -124,7 +124,6 @@ describe('classifySubmitFailure', () => {
             expect(info, close).toEqual({ code: 'transport' });
             expect(isPreMempoolFailure(info), close).toBe(false);
         }
-        expect(classifySubmitFailure(new Error("submit request died on the client's own closing socket (SDK disconnect lag)"))).toEqual({ code: 'transport', ledgerCode: 'closing-socket' });
     });
 
     it('an unresolved earlier send makes the whole submit ambiguous, whatever the later attempt said', () => {

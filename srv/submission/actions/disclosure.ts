@@ -6,7 +6,7 @@ import { vaultRef, liveProviderConfigured } from '../verify-state';
 import { deriveGranteeId } from '../grantee-identity';
 import { DisclosureGrants, GranteeIdentities, type DisclosureGrant, type GranteeIdentity } from '#cds-models/midnight';
 import { grantDisclosure, revokeDisclosure, reindexDisclosures, registerGranteeIdentity } from '#cds-models/NightgateService';
-import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, type ContractCommandV1 } from './common';
+import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, jobAnswer, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import { errorMessage } from '../../utils/errors';
 import { checkRateClass } from '../../utils/rate-classes';
@@ -130,7 +130,7 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
                     .where({ ID: disclosureGrantId, pendingLevel: levelNum }));
             }
 
-            return { jobId: job.jobId, status: job.status, disclosureGrantId };
+            return { ...jobAnswer(job), disclosureGrantId };
         });
     });
 
@@ -180,7 +180,7 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
                 } satisfies ContractCommandV1
             });
 
-            return { jobId: job.jobId, status: job.status };
+            return jobAnswer(job);
         });
     });
 

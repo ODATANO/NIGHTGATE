@@ -4,12 +4,18 @@ import { test, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import cds from '@sap/cds';
 import {
     registerBackgroundJobProcessor, declareJobKind, reclaimExpiredLeases, getJobById,
-    recoverInterruptedJobs, dropPendingJobsForClosedSessions,
+    recoverInterruptedJobs, dropPendingJobsForClosedSessions, findLatestJob,
+    markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted,
+    startBackgroundJobProcessor, stopBackgroundJobProcessor,
     __pollOnceForTests, __dispatchedJobIdsForTests, __resetForTests
 } from '../../srv/submission/background-jobs';
-import { declaredJobKindTraits } from '../../srv/submission/job-kinds';
+import { closeUnannouncedAttempts, hasCompletedChild, startLeaseHeartbeat } from '../../srv/submission/job-store';
+import { reportBroadcastOn, reportSubmissionRejectedOn } from '../../srv/submission/job-execution-context';
+import { runtimeInstanceId } from '../../srv/utils/runtime-topology';
+import { declaredJobKindTraits, JOB_KIND_TRAITS } from '../../srv/submission/job-kinds';
+import { scheduleJob } from '../../srv/submission/job-scheduler';
 import { fenceBackgroundWork, __resetInstanceLeaseForTests } from '../../srv/utils/instance-lease';
-import { BackgroundJobs, type BackgroundJob } from '#cds-models/midnight';
+import { BackgroundJobs, PendingSubmissions, type BackgroundJob, type PendingSubmission } from '#cds-models/midnight';
 import type { DbRunner } from '../../srv/utils/db-types';
 
 cds.test(__dirname + '/../..');
@@ -164,4 +170,222 @@ test('the cleanup after a restart parks a workflow whose step is done or on chai
     }
     expect((await statusOf('step-done')).status).toBe('succeeded');
     expect((await statusOf('other-session')).status).toBe('pending');
+});
+
+/** A job this process holds the lease of. */
+const mine = (ID: string, patch: Partial<BackgroundJob> = {}) => row(ID, { leaseOwner: runtimeInstanceId(), heartbeatAt: minutesAgo(1), ...patch });
+const TX_A = 'aa'.repeat(32);
+const TX_B = 'bb'.repeat(32);
+const TX_C = 'cc'.repeat(32);
+
+test('a job enters the call that may reach the chain once, and only under its own lease', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(mine('crossing'), row('foreign', {})));
+    await markJobExternalExecution('crossing', { submissionId: 'sub-1' });
+    expect(await getJobById('crossing')).toMatchObject({ status: 'external_execution', submissionId: 'sub-1' });
+    await expect(markJobExternalExecution('crossing', { submissionId: 'sub-2' })).rejects.toThrow(/at most one external submission/);
+    await expect(markJobExternalExecution('foreign', {})).rejects.toThrow('Lease lost before markJobExternalExecution(foreign)');
+    await expect(markJobExternalExecution('no-such-job', {})).rejects.toThrow('Lease lost before markJobExternalExecution(no-such-job)');
+    expect((await getJobById('crossing'))?.submissionId).toBe('sub-1');
+});
+
+test('an announced transaction is written with the step out of `running`, and a rebuild replaces it', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(mine('announce'), row('foreign', { status: 'submitted' })));
+    await markJobBroadcastOn(db, 'announce', { submissionId: 'sub-1', txId: TX_A, txHash: TX_B });
+    const first = await getJobById('announce');
+    expect(first).toMatchObject({ status: 'submitted', submissionId: 'sub-1', txId: TX_A, txHash: TX_B, chainStatus: 'pending' });
+    expect(first?.externalExecutionAt).toBeTruthy();
+
+    // The first announcement starts from `running`, so a second one of that form finds no row.
+    await expect(markJobBroadcastOn(db, 'announce', { txId: TX_C })).rejects.toThrow(/^Lease lost before markJobBroadcastOn\(announce\)$/);
+    await markJobBroadcastOn(db, 'announce', { submissionId: 'sub-2', txId: TX_C, firstBoundary: false });
+    const rebuilt = await getJobById('announce');
+    expect(rebuilt).toMatchObject({ status: 'submitted', submissionId: 'sub-2', txId: TX_C, txHash: null });
+    expect(rebuilt?.externalExecutionAt).toBe(first?.externalExecutionAt);
+    await expect(markJobBroadcastOn(db, 'foreign', { txId: TX_C, firstBoundary: false })).rejects.toThrow('Lease lost before markJobBroadcastOn(foreign) (rebuild attempt)');
+});
+
+test('a refused transaction is taken off the job only while the job still names it', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(mine('refused', { status: 'submitted', txId: TX_A, txHash: TX_B, chainStatus: 'pending' })));
+    await expect(markJobSubmissionRejectedOn(db, 'refused', { txId: TX_C })).rejects.toThrow(/identifier already moved/);
+    expect(await getJobById('refused')).toMatchObject({ status: 'submitted', txId: TX_A });
+
+    await markJobSubmissionRejectedOn(db, 'refused', { submissionId: 'sub-1', txId: TX_A });
+    expect(await getJobById('refused')).toMatchObject({ status: 'external_execution', submissionId: 'sub-1', txId: null, txHash: null, chainStatus: null });
+
+    // A submit that names no identifier keeps what the job has, here none.
+    await markJobSubmitted('refused', { submissionId: 'sub-2' });
+    expect(await getJobById('refused')).toMatchObject({ status: 'submitted', submissionId: 'sub-2', txId: null, chainStatus: 'pending' });
+    await markJobSubmitted('refused', { txId: TX_C, txHash: TX_B });
+    expect(await getJobById('refused')).toMatchObject({ txId: TX_C, txHash: TX_B });
+    await db.run(cds.ql.UPDATE.entity(BackgroundJobs).set({ leaseOwner: 'dead-host' }).where({ ID: 'refused' }));
+    await expect(markJobSubmitted('refused', {})).rejects.toThrow('Lease lost before markJobSubmitted(refused)');
+});
+
+test('the newest job of a kind is found per session', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(
+        row('older', { status: 'succeeded', createdAt: minutesAgo(9) }),
+        row('newer', { status: 'pending', leaseOwner: null, createdAt: minutesAgo(2) }),
+        row('other-kind', { kind: 'deployContract', createdAt: minutesAgo(1) }),
+        row('other-session', { sessionId: 'sess-2', createdAt: minutesAgo(1) })
+    ));
+    expect(await findLatestJob('submitContractCall', 'sess-1')).toEqual({ ID: 'newer', status: 'pending' });
+    expect(await findLatestJob('submitContractCall', 'sess-9')).toBeNull();
+    expect(await getJobById('')).toBeNull();
+});
+
+test('a workflow counts as partly run when a step succeeded, is unsettled or named a transaction', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(
+        row('step-failed', { parentJobId: 'wf-none', status: 'failed' }),
+        row('step-queued', { parentJobId: 'wf-none', status: 'pending', leaseOwner: null }),
+        row('step-done', { parentJobId: 'wf-done', status: 'succeeded' }),
+        row('step-unsettled', { parentJobId: 'wf-unsettled', status: 'reconciliation_required' }),
+        row('step-announced', { parentJobId: 'wf-announced', status: 'failed', txId: TX_A })
+    ));
+    expect(await hasCompletedChild('wf-none')).toBe(false);
+    expect(await hasCompletedChild('wf-without-steps')).toBe(false);
+    for (const parent of ['wf-done', 'wf-unsettled', 'wf-announced']) expect(await hasCompletedChild(parent)).toBe(true);
+});
+
+test('a workflow whose steps cannot be read counts as partly run', async () => {
+    const warn = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
+    const connect = vi.spyOn(cds.connect as any, 'to').mockRejectedValueOnce(new Error('database is gone'));
+    try {
+        expect(await hasCompletedChild('wf-unreadable')).toBe(true);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('hasCompletedChild(wf-unreadable) could not read child state (database is gone)'));
+    } finally {
+        connect.mockRestore();
+        warn.mockRestore();
+    }
+});
+
+test('the attempt rows of a job that ended before it named a transaction are closed, an announced row stays open', async () => {
+    const attempt = (ID: string, patch: Partial<PendingSubmission>): Partial<PendingSubmission> =>
+        ({ ID, actionType: 'CALL', submittedAt: minutesAgo(3), status: 'pending', ...patch });
+    await db.run(cds.ql.DELETE.from(PendingSubmissions));
+    await db.run(cds.ql.INSERT.into(PendingSubmissions).entries(
+        attempt('silent', {}), attempt('announced', { txId: TX_A }), attempt('included', { status: 'included' }), attempt('other-job', {})
+    ));
+    await closeUnannouncedAttempts(db, [], 'LEASE_EXPIRED');
+    await closeUnannouncedAttempts(db, ['silent', 'announced', 'included'], 'LEASE_EXPIRED');
+    const rows: Array<Pick<PendingSubmission, 'ID' | 'status' | 'errorCode'>> = await db.run(
+        cds.ql.SELECT.from(PendingSubmissions).columns('ID', 'status', 'errorCode').orderBy('ID')
+    );
+    expect(rows).toEqual([
+        { ID: 'announced', status: 'pending', errorCode: null },
+        { ID: 'included', status: 'included', errorCode: null },
+        { ID: 'other-job', status: 'pending', errorCode: null },
+        { ID: 'silent', status: 'failed', errorCode: 'LEASE_EXPIRED' }
+    ]);
+    await db.run(cds.ql.DELETE.from(PendingSubmissions));
+});
+
+test('the heartbeat renews the lease of a job this process runs, and of no other', async () => {
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(mine('beating', { heartbeatAt: minutesAgo(5) }), row('foreign', {})));
+    const before = { beating: (await getJobById('beating'))?.heartbeatAt, foreign: (await getJobById('foreign'))?.heartbeatAt };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+        const stops = [startLeaseHeartbeat('foreign'), startLeaseHeartbeat('beating')];
+        vi.advanceTimersByTime(30_000);
+        stops.forEach(stop => stop());
+        expect(vi.getTimerCount()).toBe(0);
+    } finally {
+        vi.useRealTimers();
+    }
+    await until(async () => (await getJobById('beating'))?.heartbeatAt !== before.beating);
+    expect((await getJobById('foreign'))?.heartbeatAt).toBe(before.foreign);
+});
+
+test('a heartbeat that cannot reach the database is logged and the timer goes on', async () => {
+    const warn = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
+    const connect = vi.spyOn(cds.connect as any, 'to').mockRejectedValueOnce(new Error('database is gone'));
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+        const stop = startLeaseHeartbeat('unreachable');
+        vi.advanceTimersByTime(30_000);
+        expect(vi.getTimerCount()).toBe(1);
+        stop();
+    } finally {
+        vi.useRealTimers();
+    }
+    try {
+        await until(() => warn.mock.calls.length > 0);
+        expect(warn).toHaveBeenCalledWith('heartbeat(unreachable) failed: database is gone');
+    } finally {
+        connect.mockRestore();
+        warn.mockRestore();
+    }
+});
+
+const queuedRow = (ID: string, patch: Partial<BackgroundJob> = {}) => row(ID, { status: 'pending', leaseOwner: null, startedAt: null, heartbeatAt: null, ...patch });
+
+test('a running job writes an announced transaction, its refusal and the rebuild to its own row', async () => {
+    const seen: Array<Partial<BackgroundJob>> = [];
+    const snapshot = async () => {
+        const job = await getJobById('announcing');
+        seen.push({ status: job?.status, submissionId: job?.submissionId, txId: job?.txId });
+    };
+    registerBackgroundJobProcessor('submitContractCall', 1, declaredJobKindTraits('submitContractCall'), async () => {
+        await reportBroadcastOn(db, { submissionId: 'sub-1', txId: TX_A, txHash: TX_B });
+        await snapshot();
+        await reportSubmissionRejectedOn(db, { submissionId: 'sub-1', txId: TX_A });
+        await snapshot();
+        await reportBroadcastOn(db, { submissionId: 'sub-2', txId: TX_C, firstBoundary: false });
+        return { txId: TX_C };
+    });
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(queuedRow('announcing')));
+    await __pollOnceForTests();
+    await until(async () => (await succeededCount()) === 1);
+    expect(seen).toEqual([
+        { status: 'submitted', submissionId: 'sub-1', txId: TX_A },
+        { status: 'external_execution', submissionId: 'sub-1', txId: null }
+    ]);
+    expect(await getJobById('announcing')).toMatchObject({ status: 'succeeded', submissionId: 'sub-2', txId: TX_C, leaseOwner: null });
+});
+
+test('a job that waited long with a free slot is named in the log', async () => {
+    const warn = vi.spyOn(cds.log('nightgate'), 'warn').mockImplementation(() => {});
+    try {
+        registerBackgroundJobProcessor('submitContractCall', 1, declaredJobKindTraits('submitContractCall'), async () => ({ ok: true }));
+        await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(queuedRow('late', { queuedAt: minutesAgo(1) }), queuedRow('prompt', { queuedAt: new Date().toISOString() })));
+        await __pollOnceForTests();
+        await until(async () => (await succeededCount()) === 2);
+        const waits = warn.mock.calls.map(call => String(call[0])).filter(message => /after it was queued, with a free slot/.test(message));
+        expect(waits).toHaveLength(1);
+        expect(waits[0]).toMatch(/^Job late \(submitContractCall\) started (59|6\d)s after it was queued, with a free slot$/);
+    } finally {
+        warn.mockRestore();
+    }
+});
+
+test('the poller refuses to start while a declared kind has no processor, and its first round starts the queued jobs', async () => {
+    await expect(startBackgroundJobProcessor()).rejects.toThrow(/background-job kinds declared without a processor: .*submitContractCall/);
+    for (const kind of Object.keys(JOB_KIND_TRAITS)) {
+        registerBackgroundJobProcessor(kind, 1, declaredJobKindTraits(kind), async () => ({ ok: true }));
+    }
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(queuedRow('first-round')));
+    try {
+        await startBackgroundJobProcessor();
+        // A second start keeps the one timer.
+        await startBackgroundJobProcessor();
+        await until(async () => (await succeededCount()) === 1);
+    } finally {
+        stopBackgroundJobProcessor();
+    }
+});
+
+test('a job started inside a transaction is dispatched when that transaction commits, never when it rolls back', async () => {
+    registerBackgroundJobProcessor('submitContractCall', 1, declaredJobKindTraits('submitContractCall'), async () => ({ ok: true }));
+    await db.run(cds.ql.INSERT.into(BackgroundJobs).entries(queuedRow('committed'), queuedRow('rolled-back')));
+
+    await expect(cds.tx(async () => {
+        scheduleJob('rolled-back', 'submitContractCall');
+        throw new Error('the request failed');
+    })).rejects.toThrow('the request failed');
+    await cds.tx(async () => {
+        scheduleJob('committed', 'submitContractCall');
+        expect(__dispatchedJobIdsForTests()).toEqual([]);
+    });
+    await until(async () => (await succeededCount()) === 1);
+    expect((await statusOf('committed')).status).toBe('succeeded');
+    expect((await statusOf('rolled-back')).status).toBe('pending');
 });

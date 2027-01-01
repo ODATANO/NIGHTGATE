@@ -6,10 +6,10 @@ Running, monitoring, upgrading and recovering NIGHTGATE. Configuration keys: [re
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | `cds watch` with a 12 GB heap. For code changes only |
+| `npm run dev` | `cds watch` with a 12 GB heap. For code changes only. Needs `@sap/cds-dk` installed globally |
 | `npm run serve:sync` | `cds-serve` with a 12 GB heap, no watch. Use it for long syncs and e2e lanes |
 | `npm run serve` | Plain `cds-serve` |
-| `npm run deploy` | Creates the SQLite schema in `db/midnight.db` |
+| `npm run deploy` | Deploys the model to the configured database, `db/midnight.db` by default |
 | `npm run sync:start` | `connectWallet` and `connectWalletForSigning` against `localhost:4004`, keys from `.env` |
 | `npm run sync:probe` | Probes the local indexer on `localhost:8088` |
 | `npm run check:server` | Health, readiness and sponsor state of a running server. Optional URL argument, sponsor via `NIGHTGATE_SPONSOR_SESSION_ID` |

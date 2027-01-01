@@ -317,6 +317,11 @@ export async function startJobWithRows<R extends StartJobResult>(
     return job;
 }
 
+/** What an action answers about the job it started. The job's result and its stored request stay on the server. */
+export function jobAnswer(job: StartJobResult): { jobId: string; status: StartJobResult['status']; deduplicated: boolean } {
+    return { jobId: job.jobId, status: job.status, deduplicated: job.deduplicated === true };
+}
+
 /** What a request took from its grant's value budget, so `runSubmission` can give it back when the request started no job. */
 const takenValueBudget = new WeakMap<object, Array<() => Promise<void>>>();
 

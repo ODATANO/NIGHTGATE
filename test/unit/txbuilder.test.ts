@@ -725,7 +725,7 @@ describe('txbuilder: openContractSigningKey', () => {
     it('refuses a wrong password, a file of another kind and a file without keys', async () => {
         const { openContractSigningKey } = await importTxBuilder();
         const file = buildSigningKeyExport({ [ADDRESS]: KEY }, PASSWORD);
-        await expect(openContractSigningKey(file, `${PASSWORD}x`)).rejects.toMatchObject({ code: 'PRIVATE_STATE_EXPORT_UNREADABLE', message: 'Failed to decrypt export' });
+        await expect(openContractSigningKey(file, `${PASSWORD}x`)).rejects.toMatchObject({ code: 'SIGNING_KEY_EXPORT_UNREADABLE', message: 'Failed to decrypt export' });
         await expect(openContractSigningKey({ ...file, format: 'midnight-private-state-export' }, PASSWORD)).rejects.toThrow('Unrecognized export format');
         await expect(openContractSigningKey(undefined, PASSWORD)).rejects.toThrow('Unrecognized export format');
         await expect(openContractSigningKey(buildSigningKeyExport({}, PASSWORD), PASSWORD)).rejects.toThrow('the file holds no signing key');

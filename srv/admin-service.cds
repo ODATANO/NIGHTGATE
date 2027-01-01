@@ -34,7 +34,9 @@ service NightgateAdminService {
 
     /** All swap offers, including who posted them. Public reads hide the poster. */
     @readonly
-    entity SwapOffers as projection on midnight.SwapOffers;
+    entity SwapOffers as projection on midnight.SwapOffers excluding {
+        takerSecretHash
+    };
 
     /** Every agent grant with its lists as JSON text, its budgets and its counters. */
     @readonly

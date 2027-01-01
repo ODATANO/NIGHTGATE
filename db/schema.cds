@@ -269,7 +269,8 @@ entity SwapOffers : cuid, managed {
     posterUserId  : String(200) not null;
     posterGrantId : UUID; // null = no agent grant
     sessionId     : UUID;
-    takerSecretHash : HexEncoded; // null on every listed offer; an open row with a value is retired at start
+    // Unused. CAP's deploy cannot drop a column, so it stays in the model and no service shows it.
+    takerSecretHash : HexEncoded;
     filledTxHash  : HexEncoded;
     closedAt      : Timestamp;
 }

@@ -8,7 +8,7 @@ import { vaultRef, liveProviderConfigured, runVerify } from '../verify-state';
 import { agentOutputProducedAt } from '../document-proof';
 import { Documents, type Document } from '#cds-models/midnight';
 import type { Row } from '../../utils/db-types';
-import { facadeConfigFromEnv, recordedNetworkId, artifactDigestOrNull, rejectIfMainnetBlocked, runSubmission, startJobWithRows, landedOnChain, type ContractCommandV1 } from './common';
+import { facadeConfigFromEnv, recordedNetworkId, artifactDigestOrNull, rejectIfMainnetBlocked, runSubmission, startJobWithRows, jobAnswer, landedOnChain, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import { anchorDocument, purgeExpired, registerDocument, retractAttestation, verifyDocument } from '#cds-models/NightgateService';
 import { checkRateClass } from '../../utils/rate-classes';
@@ -94,7 +94,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 } satisfies ContractCommandV1
             }));
             const stableAnchorId = job.originalRequest?.anchorId ?? anchorId;
-            return { jobId: job.jobId, status: job.status, anchorId: stableAnchorId, attesterId };
+            return { ...jobAnswer(job), anchorId: stableAnchorId, attesterId };
         });
     });
 
@@ -207,7 +207,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 } satisfies ContractCommandV1
             });
 
-            return { jobId: job.jobId, status: job.status };
+            return jobAnswer(job);
         });
     });
 
@@ -237,7 +237,7 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 encryptCommand: true,
                 command: { op: 'retract', mode, key: keyLc, attesterId, contractAddress: contractAddressLc, contractName: compiledRef, sponsorSessionId: sponsor?.sponsorSessionId } satisfies ContractCommandV1
             });
-            return { jobId: job.jobId, status: job.status };
+            return jobAnswer(job);
         });
     }
 

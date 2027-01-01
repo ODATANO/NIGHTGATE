@@ -3,7 +3,7 @@ import { coerceCircuitArgs } from '../arg-coercion';
 import { startJob } from '../background-jobs';
 import { UINT64_MAX, VALUE_EXCEEDS, readUnsignedArg, vaultDims } from '../verify-state';
 import { SET_DEPTH } from '../set-root';
-import { MerkleProofBundle, inclusionPathOrThrow, readArgsJson, type InclusionPath, validateSchemaSlots, validateOpening, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, readHash32, invalidArgument, readRequestInput, type ContractCommandV1 } from './common';
+import { MerkleProofBundle, inclusionPathOrThrow, readArgsJson, type InclusionPath, validateSchemaSlots, validateOpening, facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, readHash32, invalidArgument, readRequestInput, jobAnswer, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import { buildSponsorable, deployContract, submitContractCall, submitContractCallBatch } from '#cds-models/NightgateService';
 import { checkRateClass } from '../../utils/rate-classes';
@@ -46,7 +46,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             await walletFactory({ sessionId, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
             const sponsor = await resolveSponsorForRequest(req, sponsorSessionId);
 
-            return startJob({
+            return jobAnswer(await startJob({
                 kind: 'deployContract',
                 sessionId,
                 idempotencyKey,
@@ -60,7 +60,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 commandVersion: 1,
                 encryptCommand: true,
                 command: { op: 'deploy', contractName, initialPrivateState: parsedInitialState, sponsorSessionId: sponsor?.sponsorSessionId, ...(recoveryId ? { recoveryId } : {}) } satisfies ContractCommandV1
-            });
+            }));
         });
     });
 
@@ -92,7 +92,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             await walletFactory({ sessionId, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
             const sponsor = await resolveSponsorForRequest(req, sponsorSessionId);
 
-            return startJob({
+            return jobAnswer(await startJob({
                 kind: 'submitContractCall',
                 sessionId,
                 idempotencyKey,
@@ -107,7 +107,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 commandVersion: 1,
                 encryptCommand: true,
                 command: { op: 'call', contractAddress, circuit, contractName, args: parsedArgs, initialPrivateState: parsedInitialPrivateState, sponsorSessionId: sponsor?.sponsorSessionId } satisfies ContractCommandV1
-            });
+            }));
         });
     });
 
@@ -130,13 +130,14 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             const argTypes = argTypesLoader(resolved.zkConfigPath, circuit);
             coerceCircuitArgs(parsedArgs, argTypes); // validate now -> 400
             await walletFactory({ sessionId, db, facadeConfig: facadeCfg, expectedUserId: req.user?.id });
-            return startJob({
+            const job = await startJob({
                 kind: 'buildSponsorable', sessionId,
                 request: { contractAddress, circuit, contractName, sessionId },
                 requestedBy: req.user?.id,
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
                 command: { op: 'buildSponsorable', contractAddress, circuit, contractName, args: parsedArgs } satisfies ContractCommandV1
             });
+            return { jobId: job.jobId, status: job.status };
         });
     });
 
@@ -241,7 +242,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             const sponsor = await resolveSponsorForRequest(req, sponsorSessionId);
 
             const circuits = parsedCalls.map(c => c.circuit);
-            return startJob({
+            return jobAnswer(await startJob({
                 kind: 'submitContractCallBatch',
                 sessionId,
                 idempotencyKey,
@@ -256,7 +257,7 @@ export function registerContractActions(ctx: Pick<SubmissionContext, 'srv' | 'db
                 commandVersion: 1,
                 encryptCommand: true,
                 command: { op: 'callBatch', contractAddress, calls: parsedCalls, contractName, initialPrivateState: parsedInitialPrivateState, sponsorSessionId: sponsor?.sponsorSessionId, ...(independentCalls === true ? { independentCalls: true } : {}) } satisfies ContractCommandV1
-            });
+            }));
         });
     });
 }

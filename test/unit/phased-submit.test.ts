@@ -1,6 +1,7 @@
 /** srv/midnight/worker/phased-submit.ts through a fake node adapter: every way a broadcast can fail, and what status, error and log say. */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createPhasedSubmitService, SubmitPhaseError, submitPhaseOf, type SubmitNodeAdapter, type NodeSubmitEvent, type SocketEvent } from '../../srv/midnight/worker/phased-submit';
+import { Effect, Scope, Exit, Stream, Duration } from 'effect';
+import { createPhasedSubmitService, createSdkNodeAdapter, SubmitPhaseError, submitPhaseOf, type SubmitNodeAdapter, type NodeSubmitEvent, type SocketEvent } from '../../srv/midnight/worker/phased-submit';
 import { classifySubmitFailure } from '../../srv/midnight/submit-error-classification';
 import { isPreInclusionReject, decideSponsorFailure } from '../../srv/submission/sponsor-pool';
 
@@ -71,6 +72,8 @@ describe('phased submit', () => {
         const err = await outcome;
         expect(err).toBeInstanceOf(SubmitPhaseError);
         expect(err.phase).toBe('connect');
+        // It is sorted by name and phase and carries no code of the request table.
+        expect([err.name, err.code, err.status]).toEqual(['SubmitPhaseError', undefined, undefined]);
         expect(err.message).toMatch(/nothing was sent/);
         expect(send).not.toHaveBeenCalled();
         expect(classifySubmitFailure(err)).toEqual({ code: 'transport', ledgerCode: 'not-sent' });
@@ -208,5 +211,78 @@ describe('phased submit', () => {
         });
         await expect(svc.submitTransaction(tx, 'InBlock')).rejects.toMatchObject({ phase: 'connect' });
         await expect(svc.submitTransaction(tx, 'InBlock')).resolves.toMatchObject({ tag: 'InBlock' });
+    });
+});
+
+describe('the node adapter over the SDK client', () => {
+    /** The SDK's node client as the adapter uses it: made in a scope, with a socket that reports events. */
+    function fakeSdk(statuses: Stream.Stream<unknown, Error> = Stream.fromIterable([
+        { _tag: 'Submitted', txHash: '0xh' },
+        { _tag: 'InBlock', txHash: '0xh', blockHash: '0xb', blockHeight: 42n }
+    ])) {
+        const socket = new Map<string, (arg?: unknown) => void>();
+        const sent: Uint8Array[] = [];
+        const released = vi.fn();
+        const client: any = {
+            api: { on: (kind: string, cb: (arg?: unknown) => void) => { socket.set(kind, cb); } },
+            ensureConnection: vi.fn(() => Effect.void),
+            sendMidnightTransaction: (bytes: Uint8Array) => { sent.push(bytes); return statuses; }
+        };
+        const make = vi.fn((_options: any) => Effect.acquireRelease(Effect.sync(() => client), () => Effect.sync(released)));
+        const sdk: any = { PolkadotNodeClient: { make }, SerializedTransaction: { of: (bytes: Uint8Array) => bytes }, Effect, Scope, Exit, Stream, Duration };
+        const adapter = () => createSdkNodeAdapter(new URL('ws://relay.test'), { connectTimeoutMs: 1234, sdk: async () => sdk });
+        return { adapter, make, client, socket, sent, released };
+    }
+
+    it('makes the client with the connect limit, sends the bytes and reports every status of the node', async () => {
+        const f = fakeSdk();
+        const adapter = await f.adapter();
+        const options = f.make.mock.calls[0][0];
+        expect(String(options.nodeURL)).toBe('ws://relay.test/');
+        expect(Duration.toMillis(options.reconnectionTimeout)).toBe(1234);
+
+        await adapter.connect();
+        expect(f.client.ensureConnection).toHaveBeenCalledTimes(1);
+
+        const events: NodeSubmitEvent[] = [];
+        await adapter.send(new Uint8Array([1, 2, 3]), (ev) => events.push(ev), new AbortController().signal);
+        expect(f.sent).toEqual([new Uint8Array([1, 2, 3])]);
+        // The first status names no block yet.
+        expect(events).toStrictEqual([
+            { tag: 'Submitted', txHash: '0xh', blockHash: undefined, blockHeight: undefined },
+            { tag: 'InBlock', txHash: '0xh', blockHash: '0xb', blockHeight: 42n }
+        ]);
+    });
+
+    it('a failure of the node ends the send with that failure', async () => {
+        const adapter = await fakeSdk(Stream.fail(new Error('1010: Invalid Transaction: Custom error: 170'))).adapter();
+        await expect(adapter.send(new Uint8Array([1]), () => undefined, new AbortController().signal)).rejects.toThrow(/Custom error: 170/);
+    });
+
+    it('passes the events of the socket on, an error with its text', async () => {
+        const f = fakeSdk();
+        const adapter = await f.adapter();
+        const events: SocketEvent[] = [];
+        adapter.onSocket((ev) => events.push(ev));
+        f.socket.get('connected')!();
+        f.socket.get('error')!(new Error('socket hang up'));
+        f.socket.get('error')!('x'.repeat(300));
+        f.socket.get('disconnected')!();
+        expect(events).toStrictEqual([
+            { kind: 'connected', detail: undefined },
+            { kind: 'error', detail: 'socket hang up' },
+            { kind: 'error', detail: 'x'.repeat(200) },
+            { kind: 'disconnected', detail: undefined }
+        ]);
+    });
+
+    it('close releases the client, and a client without a socket object gets no listeners', async () => {
+        const f = fakeSdk();
+        f.client.api = undefined;
+        const adapter = await f.adapter();
+        expect(f.socket.size).toBe(0);
+        expect(f.released).not.toHaveBeenCalled();
+        await adapter.close();
+        expect(f.released).toHaveBeenCalledTimes(1);
     });
 });

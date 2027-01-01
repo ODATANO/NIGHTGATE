@@ -26,7 +26,7 @@ import { requireUserId } from '../utils/request-types';
 import { UINT128_MAX, int64Value } from '../utils/numbers';
 import { receiverKind, RECEIVER_PREFIXES } from '../utils/midnight-address';
 import { withTimeout } from '../utils/timeout';
-import { rejectIfMainnetBlocked } from '../submission/actions/common';
+import { jobAnswer, rejectIfMainnetBlocked } from '../submission/actions/common';
 
 export { closeSessionsFromPreviousProcess, startSessionCleanup } from './wallet-session-sweep';
 
@@ -41,9 +41,10 @@ const WALLET_READ_SYNC_TIMEOUT_MS = configMs('NIGHTGATE_WALLET_READ_SYNC_TIMEOUT
 const readSyncTimeoutMs = (): number | undefined =>
     WALLET_READ_SYNC_TIMEOUT_MS > 0 ? WALLET_READ_SYNC_TIMEOUT_MS : undefined;
 
-async function startJobOrRetryAfter(req: Request, input: Parameters<typeof startJob>[0]): Promise<Awaited<ReturnType<typeof startJob>>> {
+/** Starts the job and answers with it. A busy admission is refused with `Retry-After`. */
+async function startJobOrRetryAfter(req: Request, input: Parameters<typeof startJob>[0]): Promise<ReturnType<typeof jobAnswer>> {
     try {
-        return await startJob(input);
+        return jobAnswer(await startJob(input));
     } catch (err) {
         if (err instanceof JobAdmissionBusyError) {
             try { req.http?.res?.set?.('Retry-After', String(err.retryAfterSeconds)); } catch { /* courtesy header */ }
@@ -236,7 +237,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         if (affectedRows(stored) !== 1) return req.reject(new SessionNotFoundError(sessionId));
 
         if (prewarm === false) {
-            return { sessionId, signingEnabled: true, jobId: null, status: null };
+            return { sessionId, signingEnabled: true, jobId: null, status: null, deduplicated: null };
         }
 
         const accountId = deriveAccountId(sessionViewingKey);
@@ -265,12 +266,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
             log.warn('prewarm supersede sweep failed:', errorMessage(err));
         }
 
-        return {
-            sessionId,
-            signingEnabled: true,
-            jobId: job.jobId,
-            status: job.status
-        };
+        return { sessionId, signingEnabled: true, ...job };
     });
 
     srv.on(disconnectWallet, async (req) => {

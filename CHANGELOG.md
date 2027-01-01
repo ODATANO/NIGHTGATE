@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.52.0 - 2027-01-01
+
+`@odatano/nightgate-tx` 0.30.0 ships with it. BREAKING for readers of a
+repeated job answer, of four error codes and of the admin `SwapOffers`.
+`$metadata` changes, no schema change.
+
+### Breaking
+
+- An action that takes an `idempotencyKey` answers `jobId`, `status`,
+  `deduplicated` and its own fields. A repeat under the same key no longer
+  answers `result` and `originalRequest`. `getJobStatus` reads the result.
+- The error codes `PRIVATE_STATE_EXPORT_INVALID` and
+  `PRIVATE_STATE_EXPORT_UNREADABLE` are `SIGNING_KEY_EXPORT_INVALID` and
+  `SIGNING_KEY_EXPORT_UNREADABLE`.
+- The error codes `SUBMIT_PHASE_FAILED` and `SUBMIT_WATCH_TIMEOUT` are
+  gone. No request and no job answered them.
+- The `ledgerCode` value `closing-socket` is gone. No failure carried it.
+- The admin service's `SwapOffers` no longer shows `takerSecretHash`. The
+  column is unused.
+
+### Changes
+
+- `deduplicated` is declared in the answer of every action that takes an
+  `idempotencyKey`: `false` for a new job, `true` for the job found under
+  the key. `connectWalletForSigning` with `prewarm: false` answers `null`.
+- `attestAgentOutput` declares the `attesterId` it answers.
+- `SPONSOR_DUST_UNAVAILABLE` is retryable, as the answer of a request and
+  as the code of a job. A job that ends with it sent nothing.
+- The texts of `SPONSOR_ATTEMPT_REJECTED` and
+  `REJECTED_ATTEMPT_BOOKKEEPING_PENDING` describe the refused attempt.
+- `uptime` of `getLiveness` and `getRuntimeInfo` is documented in seconds.
+- `@odatano/nightgate-tx`: `isRetryable` knows
+  `SPONSOR_DUST_UNAVAILABLE`, and `ConnectWalletForSigningAnswer` has
+  `deduplicated`.
+- `ws` 8.23.4 in the server.
+- `@sap/cds-dk` is no longer a development dependency. `npm run deploy`
+  runs `scripts/deploy-schema.mjs`, and `npm run dev` needs `@sap/cds-dk`
+  installed globally. The quickstart starts the server with `npm start`.
+
 ## 0.51.0 - 2026-12-30
 
 `@odatano/nightgate-tx` stays at 0.29.1. No change to the API, no schema

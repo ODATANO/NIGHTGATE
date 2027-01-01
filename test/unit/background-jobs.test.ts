@@ -75,7 +75,7 @@ function matchesAlso(row: any, also: unknown[] | undefined): boolean {
 // Injects "database is locked" failures into UPDATE queries, optionally only
 // for updates that set a specific target status. Simulates the SQLite write
 // lock being held by a foreign long commit.
-const lockInjector = vi.hoisted(() => ({ failUpdates: 0, matchStatus: null as string | null, failInserts: 0 }));
+const lockInjector = vi.hoisted(() => ({ failUpdates: 0, matchStatus: null as string | null, failInserts: 0, insertError: null as Error | null }));
 
 // Records db.tx(...) invocations so tests can assert whether a write joined
 // the ambient request tx (tx(context) → pinned runner) or ran autocommit.
@@ -109,6 +109,11 @@ const runMock = vi.hoisted(() => (vi.fn(async (q: any) => {
         if (lockInjector.failInserts > 0) {
             lockInjector.failInserts--;
             throw new Error('database is locked');
+        }
+        if (lockInjector.insertError) {
+            const failure = lockInjector.insertError;
+            lockInjector.insertError = null;
+            throw failure;
         }
         const entry = Array.isArray(q.entry) ? q.entry[0] : q.entry;
         // Enforce the (sessionId, kind, idempotencyKey) unique constraint the
@@ -250,6 +255,7 @@ beforeEach(() => {
     runMock.mockClear();
     lockInjector.failUpdates = 0;
     lockInjector.matchStatus = null;
+    lockInjector.insertError = null;
     __resetForTests();
     // The production kinds carry their table traits here too (concurrency class, parent set).
     for (const [kind, traits] of Object.entries(JOB_KIND_TRAITS)) declareJobKind(kind, traits);
@@ -1967,6 +1973,96 @@ describe('dropPendingJobsForClosedSessions', () => {
     });
 });
 
+// ---- the admission insert of a job with an idempotency key ----------------
+
+describe('the admission insert of a keyed job', () => {
+    const UNIQUE = 'UNIQUE constraint failed: midnight_BackgroundJobs.sessionId, midnight_BackgroundJobs.kind, midnight_BackgroundJobs.idempotencyKey';
+    const INSERTED = ['SAVEPOINT nightgate_job_insert', 'RELEASE SAVEPOINT nightgate_job_insert'];
+    const ROLLED_BACK = ['SAVEPOINT nightgate_job_insert', 'ROLLBACK TO SAVEPOINT nightgate_job_insert', 'RELEASE SAVEPOINT nightgate_job_insert'];
+    const keyed = () => startWorkJob({ kind: 'sendToken', sessionId: 'sess-tx', idempotencyKey: 'key-1', request: { amount: '1' }, work: async () => ({ ok: true }) });
+    const rawStatements = () => runMock.mock.calls.map(c => c[0]).filter((q: unknown) => typeof q === 'string');
+
+    beforeEach(() => { __setLockContentionBackoffForTests([0, 0, 0, 0, 0]); });
+    afterEach(() => { lockInjector.failInserts = 0; });
+
+    describe('inside a request transaction', () => {
+        let cdsMock: any;
+        beforeEach(async () => {
+            cdsMock = ((await import('@sap/cds')) as any).default;
+            cdsMock.context = { id: 'req-keyed' };
+            txSpy.mockClear();
+        });
+        afterEach(() => { cdsMock.context = undefined; });
+
+        test('runs between a savepoint and its release on the runner of the request', async () => {
+            const started = await keyed();
+            expect(started).toStrictEqual({ jobId: expect.any(String), status: 'pending', deduplicated: false });
+            expect(txSpy).toHaveBeenCalledWith(cdsMock.context);
+            expect(rawStatements()).toEqual(INSERTED);
+            expect(rows.get(started.jobId)).toMatchObject({ kind: 'sendToken', idempotencyKey: 'key-1' });
+            await flushJobs();
+        });
+
+        test('a lost lock rolls back to the savepoint and the insert runs again', async () => {
+            lockInjector.failInserts = 2;
+            const started = await keyed();
+            expect(rawStatements()).toEqual([...ROLLED_BACK, ...ROLLED_BACK, ...INSERTED]);
+            expect(rows.has(started.jobId)).toBe(true);
+            await flushJobs();
+        });
+
+        test('a lock that stays is a busy answer after the last attempt, every attempt rolled back', async () => {
+            lockInjector.failInserts = 99;
+            await expect(keyed()).rejects.toMatchObject({ name: 'JobAdmissionBusyError', code: 'JOB_ADMISSION_BUSY', status: 503 });
+            expect(rawStatements()).toEqual(Array.from({ length: 5 }, () => ROLLED_BACK).flat());
+            expect(rows.size).toBe(0);
+        });
+
+        test('a parallel request that inserted the key first is answered with its job, and the transaction stays usable', async () => {
+            const first = await keyed();
+            runMock.mockClear();
+            // The quick check ran before the other request committed, so it finds nothing.
+            runMock.mockImplementationOnce(async () => null);
+            const second = await keyed();
+            expect(second).toMatchObject({ jobId: first.jobId, deduplicated: true, originalRequest: { amount: '1' } });
+            expect(rawStatements()).toEqual(ROLLED_BACK);
+            expect(rows.size).toBe(1);
+            await flushJobs();
+        });
+
+        test('a key conflict whose job is gone again and any other failure are rethrown after the rollback', async () => {
+            for (const failure of [new Error(UNIQUE), new Error('NOT NULL constraint failed: midnight_BackgroundJobs.request')]) {
+                runMock.mockClear();
+                lockInjector.insertError = failure;
+                await expect(keyed()).rejects.toBe(failure);
+                expect(rawStatements()).toEqual(ROLLED_BACK);
+            }
+            expect(rows.size).toBe(0);
+        });
+    });
+
+    describe('outside a transaction', () => {
+        test('a lock that stays is a busy answer, and no savepoint is used', async () => {
+            lockInjector.failInserts = 99;
+            await expect(keyed()).rejects.toMatchObject({ name: 'JobAdmissionBusyError', status: 503 });
+            expect(rawStatements()).toEqual([]);
+        });
+
+        test('a key conflict whose job is gone again is rethrown', async () => {
+            const failure = new Error(UNIQUE);
+            lockInjector.insertError = failure;
+            await expect(keyed()).rejects.toBe(failure);
+        });
+
+        test('a job without a key rethrows an insert failure that is no lost lock', async () => {
+            const failure = new Error('NOT NULL constraint failed: midnight_BackgroundJobs.request');
+            lockInjector.insertError = failure;
+            await expect(startWorkJob({ kind: 'sendToken', sessionId: 'sess-tx', request: {}, work: async () => ({ ok: true }) })).rejects.toBe(failure);
+            expect(rows.size).toBe(0);
+        });
+    });
+});
+
 // A long foreign commit can hold the SQLite write lock past busy_timeout. The status writes then fail with
 // "database is locked" and retry, so no job row is left in a state that never ends.
 
@@ -2128,6 +2224,29 @@ describe('status-write contention hardening', () => {
         expect(row.status).toBe('reconciliation_required');
         expect(row.errorCode).toBe('RESULT_PERSIST_FAILED');
         expect(row.errorMessage).toMatch(/settles it from the indexer by 00announced/);
+    });
+
+    test('markSucceeded exhausted for a workflow with a step done: the workflow is parked and finishes from its steps', async () => {
+        lockInjector.failUpdates = 5;
+        lockInjector.matchStatus = 'succeeded';
+
+        const ret = await startWorkJob({
+            kind:      'proveFieldPredicate',
+            sessionId: 'sess-1',
+            request:   {},
+            work:      async () => {
+                const parent = [...rows.values()].find(r => r.kind === 'proveFieldPredicate' && r.status === 'running')!;
+                rows.set('step-done', { ...parent, ID: 'step-done', kind: 'fieldAnchorRoot', status: 'succeeded', parentJobId: parent.ID });
+                return { done: true };
+            }
+        });
+        await flushJobs();
+
+        // Failed, it would free its key for a second run that pays for the step again.
+        const row = rows.get(ret.jobId)!;
+        expect(row.status).toBe('reconciliation_required');
+        expect(row.errorCode).toBe('CHILD_RECONCILIATION_REQUIRED');
+        expect(row.errorMessage).toMatch(/Its steps are done; the workflow finishes from them/);
     });
 
     test('markFailed exhausted: logs and returns without throwing; row stays non-terminal', async () => {

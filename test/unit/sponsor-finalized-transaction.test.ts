@@ -1167,11 +1167,12 @@ describe('sponsorSwap', () => {
         const take = () => fakeRequest({ takerHalfB64: TX_B, offerId: 'offer-1', idempotencyKey: 'take-1' });
         // The key names the job that landed and filled the offer.
         fakeDbRows.next = { status: 'succeeded' };
-        vi.mocked(startJob).mockImplementationOnce(async (args: any) => { startJobCalls.push(args); return { jobId: 'job-first', status: 'succeeded', deduplicated: true }; });
+        vi.mocked(startJob).mockImplementationOnce(async (args: any) => { startJobCalls.push(args); return { jobId: 'job-first', status: 'succeeded', deduplicated: true, result: { txId: '00aa' }, originalRequest: args.request }; });
         const repeat = take();
         const out = await srv.handlers['sponsorSwap'](repeat);
         expect(repeat.reject).not.toHaveBeenCalled();
-        expect(out).toMatchObject({ jobId: 'job-first', status: 'succeeded', sessionId: PLATFORM_POOL_SENTINEL });
+        // The earlier job's result and stored request stay on the server.
+        expect(out).toStrictEqual({ jobId: 'job-first', status: 'succeeded', deduplicated: true, sessionId: PLATFORM_POOL_SENTINEL });
         // Same halves as the first call, so `startJob` sees the same payload. Nothing of a new take ran.
         expect(startJobCalls[0].command.swap).toEqual({ makerHalfB64: TX_A, takerHalfB64: TX_B, offerId: 'offer-1' });
         expect(expireSwapOffers).not.toHaveBeenCalled();

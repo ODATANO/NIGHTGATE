@@ -658,6 +658,7 @@
       <ComplexType Name="return_NightgateService_anchorDocument">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="anchorId" Type="Edm.Guid"/>
         <Property Name="attesterId" Type="Edm.String"/>
       </ComplexType>
@@ -672,32 +673,38 @@
       <ComplexType Name="return_NightgateService_proveFieldPredicate">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="predicateAttestationId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_proveClaims">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="claims" Type="Collection(NightgateService.IssuedClaim)" Nullable="true"/>
         <Property Name="droppedDuplicates" Type="Edm.Int32"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_proveFieldEquality">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="predicateAttestationId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_proveFieldMembership">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="predicateAttestationId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_proveDocumentIntegrity">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="predicateAttestationId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_proveDocumentDiff">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="predicateAttestationId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_verifyPredicateAttestation">
@@ -752,23 +759,28 @@
       <ComplexType Name="return_NightgateService_grantDisclosure">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="disclosureGrantId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_revokeDisclosure">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_registerDocument">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_retractAttestation">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_purgeExpired">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_registerGranteeIdentity">
         <Property Name="ID" Type="Edm.Guid"/>
@@ -778,11 +790,13 @@
       <ComplexType Name="return_NightgateService_deployContract">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="cds_Map" OpenType="true"/>
       <ComplexType Name="return_NightgateService_submitContractCall">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_buildSponsorable">
         <Property Name="jobId" Type="Edm.Guid"/>
@@ -791,21 +805,25 @@
       <ComplexType Name="return_NightgateService_sponsorFinalized">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="sessionId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_sponsorUnbound">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="sessionId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_sponsorSwap">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="sessionId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_sponsorTransfer">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="sessionId" Type="Edm.Guid"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_postSwapOffer">
@@ -882,10 +900,12 @@
       <ComplexType Name="return_NightgateService_submitContractCallBatch">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_mintFactoryToken">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="name" Type="Edm.String"/>
         <Property Name="amount" Type="Edm.String" MaxLength="78"/>
         <Property Name="issuerKey" Type="Edm.String"/>
@@ -895,6 +915,7 @@
       <ComplexType Name="return_NightgateService_burnFactoryToken">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="name" Type="Edm.String"/>
         <Property Name="amount" Type="Edm.String" MaxLength="78"/>
         <Property Name="issuerKey" Type="Edm.String"/>
@@ -922,6 +943,7 @@
         <Property Name="signingEnabled" Type="Edm.Boolean" Nullable="false"/>
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_deriveWalletInfo">
         <Property Name="viewingKey" Type="Edm.String" Nullable="false"/>
@@ -935,14 +957,17 @@
       <ComplexType Name="return_NightgateService_registerForDustGeneration">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_deregisterFromDustGeneration">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_sendToken">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_getWalletBalance">
         <Property Name="shieldedNight" Type="Edm.String" MaxLength="78" Nullable="false"/>
@@ -1027,7 +1052,9 @@
       <ComplexType Name="return_NightgateService_attestAgentOutput">
         <Property Name="jobId" Type="Edm.Guid"/>
         <Property Name="status" Type="Edm.String" MaxLength="32"/>
+        <Property Name="deduplicated" Type="Edm.Boolean"/>
         <Property Name="anchorId" Type="Edm.Guid"/>
+        <Property Name="attesterId" Type="Edm.String"/>
         <Property Name="payloadHash" Type="Edm.String"/>
         <Property Name="envelopeJson" Type="Edm.String"/>
       </ComplexType>
@@ -5208,6 +5235,9 @@
             </Record>
           </Collection>
         </Annotation>
+      </Annotations>
+      <Annotations Target="NightgateService.return_NightgateService_attestAgentOutput/attesterId">
+        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>
       </Annotations>
       <Annotations Target="NightgateService.return_NightgateService_attestAgentOutput/payloadHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]{64}$"/>

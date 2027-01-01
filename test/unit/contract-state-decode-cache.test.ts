@@ -1,6 +1,10 @@
 /** `queryLedger9ContractState` keeps the decoded state per contract and reuses it while the indexer returns the same bytes. */
-import { queryLedger9ContractState, queryLedger9ContractStateAtTip, indexerTipHeight, __resetPublicDataProvidersForTests, type ContractStateReader } from '../../srv/midnight/public-data-provider';
+import WebSocket from 'ws';
+import { buildPublicDataProvider, queryLedger9ContractState, queryLedger9ContractStateAtTip, indexerTipHeight, __resetPublicDataProvidersForTests, type ContractStateReader } from '../../srv/midnight/public-data-provider';
 import { __resetConfigForTests } from '../../srv/utils/config';
+
+const indexerPublicDataProvider = vi.hoisted(() => vi.fn());
+vi.mock('@midnightntwrk/midnight-js-indexer-public-data-provider', () => ({ indexerPublicDataProvider }));
 
 const VAULT = 'aa'.repeat(32);
 const OTHER = 'bb'.repeat(32);
@@ -233,5 +237,37 @@ describe('NIGHTGATE_STATE_DECODE_CACHE_MB', () => {
         await queryLedger9ContractState(reader, VAULT);
         await queryLedger9ContractState(reader, VAULT);
         expect(again.deserialize).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('buildPublicDataProvider', () => {
+    const HTTP = 'http://indexer.test/api/v4/graphql';
+    const WS = 'ws://indexer.test/api/v4/graphql/ws';
+    beforeEach(() => {
+        indexerPublicDataProvider.mockReset();
+        indexerPublicDataProvider.mockImplementation((http: string) => ({ builtFor: http }));
+    });
+
+    test('refuses endpoints with a missing address', () => {
+        expect(() => buildPublicDataProvider({ indexerHttpUrl: '', indexerWsUrl: WS })).toThrow('indexerHttpUrl and indexerWsUrl are required');
+        expect(() => buildPublicDataProvider({ indexerHttpUrl: HTTP, indexerWsUrl: '' })).toThrow('indexerHttpUrl and indexerWsUrl are required');
+    });
+
+    test('builds one provider per pair of endpoints, on the socket class of `ws`', async () => {
+        const first = buildPublicDataProvider({ indexerHttpUrl: HTTP, indexerWsUrl: WS });
+        expect(buildPublicDataProvider({ indexerHttpUrl: HTTP, indexerWsUrl: WS })).toBe(first);
+        expect(await first).toEqual({ builtFor: HTTP });
+        expect(indexerPublicDataProvider.mock.calls).toEqual([[HTTP, WS, WebSocket]]);
+
+        const other = await buildPublicDataProvider({ indexerHttpUrl: 'http://other.test/graphql', indexerWsUrl: WS });
+        expect(other).toEqual({ builtFor: 'http://other.test/graphql' });
+        expect(indexerPublicDataProvider).toHaveBeenCalledTimes(2);
+    });
+
+    test('a failed build is not kept, so the next caller builds again', async () => {
+        indexerPublicDataProvider.mockImplementationOnce(() => { throw new Error('unsupported protocol'); });
+        await expect(buildPublicDataProvider({ indexerHttpUrl: HTTP, indexerWsUrl: WS })).rejects.toThrow('unsupported protocol');
+        expect(await buildPublicDataProvider({ indexerHttpUrl: HTTP, indexerWsUrl: WS })).toEqual({ builtFor: HTTP });
+        expect(indexerPublicDataProvider).toHaveBeenCalledTimes(2);
     });
 });

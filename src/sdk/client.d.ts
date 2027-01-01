@@ -344,6 +344,7 @@ export interface ConnectWalletForSigningAnswer {
     signingEnabled: boolean;
     jobId: string | null;
     status: "pending" | "running" | "external_execution" | "submitted" | "reconciliation_required" | "succeeded" | "failed" | null;
+    deduplicated: boolean | null;
 }
 
 /** The answer of `disconnectWallet`. */

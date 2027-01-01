@@ -7,7 +7,7 @@ import { getNightgateConfig } from '../../utils/nightgate-config';
 import { startJob, type StartJobResult } from '../background-jobs';
 import { PLATFORM_POOL_SENTINEL } from '../sponsor-pool';
 import { resolveSponsorPolicyForRequest } from '../sponsor-policy';
-import { rejectIfMainnetBlocked, runSubmission, takeValueBudget, type SponsorJobCommand } from './common';
+import { rejectIfMainnetBlocked, runSubmission, takeValueBudget, jobAnswer, type SponsorJobCommand } from './common';
 import { NightgateError, isNightgateError, errorMessage } from '../../utils/errors';
 import { walletDescribeSwapHalf, walletDescribeTransaction, walletDescribeTransfer } from '../../midnight/wallet-worker-client';
 import { transactionBytesOf } from '../../utils/offer-file';
@@ -134,7 +134,7 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
                 command: { op: 'sponsorFinalized', finalizedTxB64, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
             // The job belongs to the sponsor session. The caller needs it to poll the job.
-            return { ...job, sessionId: effectiveSponsor };
+            return { ...jobAnswer(job), sessionId: effectiveSponsor };
         });
     });
 
@@ -157,7 +157,7 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
                 grantId: req.agentGrant?.ID, commandVersion: 1, encryptCommand: true,
                 command: { op: 'sponsorUnbound', unboundTxB64, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
-            return { ...job, sessionId: effectiveSponsor };
+            return { ...jobAnswer(job), sessionId: effectiveSponsor };
         });
     });
 
@@ -212,7 +212,7 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
                 command: { op: 'sponsorUnbound', transfer: { txB64, tokenType, amount }, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
             refuseUncheckedJob('sponsorTransfer', repeated, job);
-            return { ...job, sessionId: effectiveSponsor };
+            return { ...jobAnswer(job), sessionId: effectiveSponsor };
         });
     });
 
@@ -272,7 +272,7 @@ export function registerSponsoringActions(ctx: Pick<SubmissionContext, 'srv' | '
                 command: { op: 'sponsorUnbound', swap: { ...halves, ...(offerId ? { offerId } : {}) }, sponsorSessionId: effectiveSponsor, grantId } satisfies SponsorJobCommand
             });
             refuseUncheckedJob('sponsorSwap', repeated, job);
-            return { ...job, sessionId: effectiveSponsor };
+            return { ...jobAnswer(job), sessionId: effectiveSponsor };
         });
     });
 }

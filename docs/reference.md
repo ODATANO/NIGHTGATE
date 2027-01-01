@@ -283,8 +283,6 @@ Every error response carries `error.code`. It is a specific code where a client 
 | `IDEMPOTENCY_KEY_INVALID` | 400 |  | no | The idempotency key is longer than 128 characters. |
 | `INSTANCE_LEASE_HELD` | 503 |  | no | Another process runs the background work on this database. |
 | `JOB_ADMISSION_BUSY` | 503 |  | yes | The job admission lock is contended; retry after `Retry-After`. |
-| `PRIVATE_STATE_EXPORT_INVALID` | 400 |  | no | The private-state export is not in the expected format. |
-| `PRIVATE_STATE_EXPORT_UNREADABLE` | 400 |  | no | The private-state export does not decrypt with this password. |
 | `PROVER_KEYS_UNAVAILABLE` | 503 |  | yes | The contract's prover keys are not available on this server. |
 | `RUNTIME_TOPOLOGY_UNSUPPORTED` | 503 |  | no | The deployment topology (replicas, multitenancy, database) is not supported. |
 | `PUBLIC_VERIFY_DISABLED` | 404 |  | no | Unauthenticated verification is not enabled on this server. |
@@ -295,16 +293,16 @@ Every error response carries `error.code`. It is a specific code where a client 
 | `RUNTIME_UNAVAILABLE` | 503 |  | yes | Write actions are refused while the server starts, after a failed start, or after it lost the instance lease; see getReadiness. |
 | `SCHEMA_NOT_DEPLOYED` | 503 |  | no | The database schema is missing tables or columns; run the schema delta. |
 | `SESSION_NOT_FOUND` | 404 | yes | no | The wallet session does not exist, is inactive or belongs to another user. |
+| `SIGNING_KEY_EXPORT_INVALID` | 400 |  | no | The signing-key export file is not in the expected format. |
+| `SIGNING_KEY_EXPORT_UNREADABLE` | 400 |  | no | The signing-key export file does not decrypt with this password. |
 | `SIGNING_KEY_EXPORT_REJECTED` | 400, 404, 409, 500 |  | no | The signing-key export was refused. The status says why: 400 a bad parameter, 404 no signing key for the contract, 409 the session or account holds no key yet, 500 a stored key does not decrypt. |
-| `SPONSOR_DUST_UNAVAILABLE` | 503 | yes | no | The sponsor has no free dust note that covers the fee: too little dust, or every note is in use. A later attempt may succeed. |
+| `SPONSOR_DUST_UNAVAILABLE` | 503 | yes | yes | The sponsor has no free dust note that covers the fee: too little dust, or every note is in use. A later attempt may succeed. |
 | `SPONSOR_POLICY_EMPTY` | 403 | yes | no | The effective sponsor policy allows nothing for this caller. |
 | `SPONSOR_POLICY_UNAVAILABLE` | 503 | yes | yes | The sponsor policy file cannot be read; fail-closed. |
 | `SPONSOR_REFUSED` | 403 | yes | no | The sponsor refused the transaction under its policy. |
 | `SWAP_OFFER_INVALID` | 400 |  | no | The posted text is not a swap half the offer board can carry. |
 | `SUBMIT_INTENT_REJECTED` | 409 | yes | no | The server refused to record the broadcast; nothing was sent. |
 | `SUBMIT_INTENT_TIMEOUT` | 503 | yes | yes | The announced transaction was not recorded in time; nothing was sent. The server does not repeat the job itself. |
-| `SUBMIT_PHASE_FAILED` | 502 |  | no | A submission phase (connect, request, watch) failed. |
-| `SUBMIT_WATCH_TIMEOUT` | 504 |  | no | The submission was sent but its inclusion was not seen in time; the outcome is unknown. |
 | `SYNC_STATE_CHAIN_MISMATCH` | 503 |  | no | The node serves another chain than the one the database was indexed from. Indexing stops. |
 | `SYNC_STATE_NETWORK_MISMATCH` | 503 |  | no | The database is bound to another network than the configured one. |
 | `TOKEN_TYPE_INVALID` | 400 |  | no | The token type or contract address is malformed. |
@@ -332,9 +330,9 @@ Every error response carries `error.code`. It is a specific code where a client 
 | `PROCESS_RESTART_SESSION_CLOSED` |  | yes | no | The server restarted and closed the wallet session the queued job belongs to. |
 | `PROCESS_RESTART_SESSION_JOB_DROPPED` |  | yes | no | The server restarted while a job of the wallet session itself was running. |
 | `REJECTED` |  | yes | no | The attempt was refused before any block took it; nothing is on chain. |
-| `REJECTED_ATTEMPT_BOOKKEEPING_PENDING` |  | yes | no | A refused sponsored attempt is not booked back yet; the reconciler does it. |
+| `REJECTED_ATTEMPT_BOOKKEEPING_PENDING` |  | yes | no | A refused attempt is not booked back yet; the reconciler does it. |
 | `RESULT_PERSIST_FAILED` |  | yes | no | The transaction was sent, but the result of the job could not be stored. |
-| `SPONSOR_ATTEMPT_REJECTED` |  | yes | no | A sponsored attempt was refused before any block took it; its budget is booked back. |
+| `SPONSOR_ATTEMPT_REJECTED` |  | yes | no | An attempt was refused before any block took it; the reconciler closed its record and booked a reserved budget back. |
 | `SUBMIT_AMBIGUOUS` |  | yes | no | The transaction may have reached the node; it is never built again. |
 | `SUPERSEDED` |  | yes | no | Another run took the job over while this one was still working. |
 | `UNKNOWN_ERROR` |  | yes | no | Any other failure; the message starts with the name of the error. |

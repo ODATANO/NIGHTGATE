@@ -8,7 +8,7 @@ import { configString } from '../../utils/config';
 import { PLATFORM_POOL_SENTINEL } from '../sponsor-pool';
 import { contractOutsideGrant } from '../../sessions/agent-grants';
 
-import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, takeValueBudget, type ContractCommandV1 } from './common';
+import { facadeConfigFromEnv, rejectIfMainnetBlocked, runSubmission, takeValueBudget, jobAnswer, type ContractCommandV1 } from './common';
 import type { SubmissionContext } from './context';
 import type { Request } from '@sap/cds';
 import { burnFactoryToken, deriveTokenType, mintFactoryToken } from '#cds-models/NightgateService';
@@ -84,7 +84,7 @@ export function registerTokenActions(ctx: Pick<SubmissionContext, 'srv' | 'db' |
                     sponsorSessionId: sponsor?.sponsorSessionId, mintedTokenType: token.tokenType
                 } satisfies ContractCommandV1
             });
-            return { ...job, name: parsedName.name, amount: amountText, issuerKey: token.issuerKey, domain: token.domain, tokenType: token.tokenType };
+            return { ...jobAnswer(job), name: parsedName.name, amount: amountText, issuerKey: token.issuerKey, domain: token.domain, tokenType: token.tokenType };
         });
     });
 
@@ -132,7 +132,7 @@ export function registerTokenActions(ctx: Pick<SubmissionContext, 'srv' | 'db' |
                     sponsorSessionId: sponsor?.sponsorSessionId
                 } satisfies ContractCommandV1
             });
-            return { ...job, name: parsedName.name, amount: amountText, issuerKey, domain: token.domain, tokenType: token.tokenType };
+            return { ...jobAnswer(job), name: parsedName.name, amount: amountText, issuerKey, domain: token.domain, tokenType: token.tokenType };
         });
     });
 

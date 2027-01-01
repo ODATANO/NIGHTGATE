@@ -22,10 +22,10 @@ ENCRYPTION_KEY=<output of openssl rand -hex 32>
 ```bash
 npm ci
 npm run deploy
-npm run dev
+npm start
 ```
 
-Started this way the server checks no credentials. It therefore listens on `127.0.0.1` only, and no other machine reaches it. [A server others reach](#a-server-others-reach) shows the other way.
+`npm start` builds the server and runs it. Started this way the server checks no credentials. It therefore listens on `127.0.0.1` only, and no other machine reaches it. [A server others reach](#a-server-others-reach) shows the other way.
 
 The crawler catches up from block 1 on the first run and resumes afterwards. Block 0 has no events and is not indexed. Once the log shows `Live subscription active`:
 

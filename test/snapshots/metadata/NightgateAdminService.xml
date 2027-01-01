@@ -138,7 +138,6 @@
         <Property Name="posterUserId" Type="Edm.String" MaxLength="200" Nullable="false"/>
         <Property Name="posterGrantId" Type="Edm.Guid"/>
         <Property Name="sessionId" Type="Edm.Guid"/>
-        <Property Name="takerSecretHash" Type="Edm.String" MaxLength="512"/>
         <Property Name="filledTxHash" Type="Edm.String" MaxLength="512"/>
         <Property Name="closedAt" Type="Edm.DateTimeOffset" Precision="7"/>
       </EntityType>
@@ -771,9 +770,6 @@
             </Record>
           </Collection>
         </Annotation>
-      </Annotations>
-      <Annotations Target="NightgateAdminService.SwapOffers/takerSecretHash">
-        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
       </Annotations>
       <Annotations Target="NightgateAdminService.SwapOffers/filledTxHash">
         <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>

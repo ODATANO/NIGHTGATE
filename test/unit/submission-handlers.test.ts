@@ -320,13 +320,80 @@ describe('submitContractCallBatch: argument validation', () => {
         [{ merkleProof: { fieldValue: '1', siblings: [...SIBS4.slice(0, 3), 'short'], dirs: [true, false, true, false] } }, /merkleProof\.siblings entries must be 64 hex/],
         [{ merkleProof: { fieldValue: '1', siblings: SIBS4, dirs: [true] } }, /merkleProof\.dirs must be an array of 4 booleans/],
         [{ merkleProof: { fieldValue: '1', siblings: SIBS4, dirs: [true, false, 'false', true] } }, /merkleProof\.dirs entries must be booleans/],
-        [{ merkleProof: { fieldValue: '1', fieldSalt: 'abc', siblings: SIBS4, dirs: [true, false, true, false] } }, /merkleProof\.fieldSalt must be 64 hex/]
+        [{ merkleProof: { fieldValue: '1', fieldSalt: 'abc', siblings: SIBS4, dirs: [true, false, true, false] } }, /merkleProof\.fieldSalt must be 64 hex/],
+        [{ merkleProof: { fieldDigest: 'abc', siblings: SIBS4, dirs: [true, false, true, false] } }, /merkleProof\.fieldDigest must be 64 hex/],
+        [{ merkleProof: { fieldDigest: 'd'.repeat(64), siblings: SIBS4, dirs: [true, false, true, false], setProof: 'nope' } }, /merkleProof\.setProof must be an object/],
+        [{ merkleProof: { fieldDigest: 'd'.repeat(64), siblings: SIBS4, dirs: [true, false, true, false], setProof: { siblings: SIBS4, dirs: [true, false, true, false] } } }, /merkleProof\.setProof\.siblings must be an array of 6 hashes/]
     ])('rejects a malformed per-call merkleProof %o', async (patch, msg) => {
         const req = await setupAndCallBatch({
             ...VALID_BATCH_ARGS,
             calls: JSON.stringify([{ circuit: 'proveFieldPredicate', args: [], ...patch }])
         });
         expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(msg));
+    });
+});
+
+describe('buildSponsorable', () => {
+    const BUILD_ARGS = { ...VALID_CALL_ARGS, sessionId: 'session-build' };
+    const builder = () => Object.assign(makeSuccessfulSubmitter(), { buildSponsorable: vi.fn(async () => ({ finalizedTxB64: 'AAEC', serializedBytes: 3 })) });
+
+    test.each([
+        ['contractAddress', /contractAddress is required/],
+        ['circuit', /circuit is required/],
+        ['contractName', /contractName is required/],
+        ['sessionId', /sessionId is required/]
+    ])('refuses a call without %s', async (field, message) => {
+        const { srv } = setupHandlersWithDb();
+        const req = fakeRequest({ ...BUILD_ARGS, [field]: undefined });
+        await srv.handlers['buildSponsorable'](req);
+        expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(message));
+        expect(mockStartJob).not.toHaveBeenCalled();
+    });
+
+    test('refuses args that are no JSON array before any job starts', async () => {
+        const { srv } = setupHandlersWithDb();
+        const req = fakeRequest({ ...BUILD_ARGS, args: '{"notArray":true}' });
+        await srv.handlers['buildSponsorable'](req);
+        expect(req.reject).toHaveBeenCalledWith(400, expect.stringMatching(/array/));
+        expect(mockStartJob).not.toHaveBeenCalled();
+    });
+
+    test('is refused on mainnet while submission is off', async () => {
+        onMainnetByDefault();
+        const { srv } = setupHandlersWithDb();
+        const req = fakeRequest(BUILD_ARGS);
+        await srv.handlers['buildSponsorable'](req);
+        expect(req.reject).toHaveBeenCalledWith(403, expect.stringMatching(/mainnet/i));
+        expect(mockStartJob).not.toHaveBeenCalled();
+    });
+
+    test('starts a job that builds with the caller\'s wallet, names no sponsor and takes no idempotency key', async () => {
+        const submitter = builder();
+        const { srv } = setupHandlersWithDb({ submitterFactory: () => submitter });
+        const req = fakeRequest({ ...BUILD_ARGS, idempotencyKey: 'ignored' });
+        const result = await srv.handlers['buildSponsorable'](req);
+        expect(req.reject).not.toHaveBeenCalled();
+        // The action declares two answer fields. It has no key, so it has no `deduplicated`.
+        expect(result).toStrictEqual({ jobId: 'job-buildSponsorable-test', status: 'pending' });
+        const started = mockStartJob.mock.calls.at(-1)![0];
+        expect(started).toMatchObject({
+            kind: 'buildSponsorable', sessionId: 'session-build', requestedBy: 'test-user', commandVersion: 1, encryptCommand: true,
+            request: { contractAddress: BUILD_ARGS.contractAddress, circuit: 'increment', contractName: 'attestation-vault', sessionId: 'session-build' },
+            command: { op: 'buildSponsorable', contractAddress: BUILD_ARGS.contractAddress, circuit: 'increment', args: [] }
+        });
+        expect(started).not.toHaveProperty('idempotencyKey');
+        expect(submitter.buildSponsorable).toHaveBeenCalledWith(expect.objectContaining({
+            contractAddress: BUILD_ARGS.contractAddress, circuit: 'increment', args: [], sessionId: 'session-build'
+        }));
+        expect(submitter.call).not.toHaveBeenCalled();
+    });
+
+    test('a session of another user starts no job', async () => {
+        const { srv } = setupHandlersWithDb({ walletMaterialFactory: vi.fn(async () => { throw new SessionNotFoundError('session-build'); }) });
+        const req = fakeRequest(BUILD_ARGS);
+        await srv.handlers['buildSponsorable'](req);
+        expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'SESSION_NOT_FOUND', status: 404 }));
+        expect(mockStartJob).not.toHaveBeenCalled();
     });
 });
 
@@ -386,7 +453,7 @@ describe('mintFactoryToken', () => {
         const out = await srv.handlers['mintFactoryToken'](req);
         expect(req.reject).not.toHaveBeenCalled();
         expect(out).toEqual({
-            jobId: 'job-mintFactoryToken-test', status: 'pending',
+            jobId: 'job-mintFactoryToken-test', status: 'pending', deduplicated: false,
             name: 'CREDIT', amount: '1000', issuerKey: ISSUER, domain: TOKEN.domain, tokenType: TOKEN.tokenType
         });
         expect(tokenFactory.issuerKeyForSession).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'mint-f1', expectedUserId: 'test-user' }));
@@ -614,7 +681,8 @@ describe('deployContract, submitContractCall and submitContractCallBatch: the jo
         expect(req.reject).not.toHaveBeenCalled();
         expect(result).toEqual({
             jobId: 'job-deployContract-test',
-            status: 'pending'
+            status: 'pending',
+            deduplicated: false
         });
         // The mock startJob invokes work() immediately, so submitter.deploy
         // has been called by the time we get here; keeps the existing
@@ -664,7 +732,8 @@ describe('deployContract, submitContractCall and submitContractCallBatch: the jo
         expect(req.reject).not.toHaveBeenCalled();
         expect(result).toEqual({
             jobId: 'job-submitContractCall-test',
-            status: 'pending'
+            status: 'pending',
+            deduplicated: false
         });
         expect(submitter.call).toHaveBeenCalledTimes(1);
         expect(mockStartJob.mock.calls.at(-1)?.[0]).toMatchObject({
@@ -691,7 +760,8 @@ describe('deployContract, submitContractCall and submitContractCallBatch: the jo
         expect(req.reject).not.toHaveBeenCalled();
         expect(result).toEqual({
             jobId: 'job-submitContractCallBatch-test',
-            status: 'pending'
+            status: 'pending',
+            deduplicated: false
         });
         expect((submitter as any).callBatch).toHaveBeenCalledTimes(1);
         expect((submitter as any).call).not.toHaveBeenCalled();
@@ -748,6 +818,24 @@ describe('deployContract, submitContractCall and submitContractCallBatch: the jo
         const command = mockStartJob.mock.calls.at(-1)?.[0]?.command;
         expect(command.calls[0].merkleProof).toBeUndefined();
         expect(command.calls[1].merkleProof).toEqual(proof);
+    });
+
+    test('submitContractCallBatch forwards the digest and the set path of a membership proof', async () => {
+        const submitter = makeSuccessfulSubmitter();
+        const { srv } = setupHandlersWithDb({ submitterFactory: () => submitter });
+        const SIBS4 = ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64), '4'.repeat(64)];
+        const setProof = { siblings: [...SIBS4, '5'.repeat(64), '6'.repeat(64)], dirs: [true, false, true, false, true, false] };
+        const proof = { fieldDigest: 'd'.repeat(64), fieldSalt: 'a'.repeat(64), siblings: SIBS4, dirs: [true, false, true, false], setProof };
+        const req = fakeRequest({
+            contractAddress: '0xCONTRACT',
+            calls: JSON.stringify([{ circuit: 'proveFieldMembership', args: [], merkleProof: { ...proof, fieldDigest: proof.fieldDigest.toUpperCase() } }]),
+            contractName: 'attestation-vault',
+            sessionId: 'session-happy-batch-set'
+        });
+        await srv.handlers['submitContractCallBatch'](req);
+        expect(req.reject).not.toHaveBeenCalled();
+        expect(((submitter as any).callBatch as Mock).mock.calls[0][0].calls[0].merkleProof).toEqual(proof);
+        expect(mockStartJob.mock.calls.at(-1)?.[0]?.command.calls[0].merkleProof).toEqual(proof);
     });
 
     test('submitContractCallBatch accepts a docPair bundle without an inclusion path and forwards it', async () => {
@@ -896,7 +984,7 @@ describe('error translation to OData status codes', () => {
         const req = fakeRequest({ ...VALID_DEPLOY_ARGS, sessionId: 'session-async-err' });
         const result = await srv.handlers['deployContract'](req);
         expect(req.reject).not.toHaveBeenCalled();
-        expect(result).toEqual({ jobId: 'job-deployContract-test', status: 'pending' });
+        expect(result).toEqual({ jobId: 'job-deployContract-test', status: 'pending', deduplicated: false });
         expect(takeJobFailures()).toEqual([expect.stringContaining('pool full')]);
     });
 });
@@ -990,7 +1078,7 @@ describe('anchorDocument', () => {
         const result: any = await srv.handlers['anchorDocument'](req);
 
         expect(req.reject).not.toHaveBeenCalled();
-        expect(result).toEqual({ jobId: 'job-anchorDocument-test', status: 'pending', anchorId: expect.any(String), attesterId: ATTESTER_ID });
+        expect(result).toEqual({ jobId: 'job-anchorDocument-test', status: 'pending', deduplicated: false, anchorId: expect.any(String), attesterId: ATTESTER_ID });
         const started = mockStartJob.mock.calls.at(-1)![0];
         expect(started.kind).toBe('anchorDocument');
         expect(started.command).toMatchObject({ op: 'anchorDocument', attesterId: ATTESTER_ID, payloadHash: VALID_SHA256 });
@@ -1365,6 +1453,7 @@ describe('grantDisclosure', () => {
         expect(result).toEqual({
             jobId: 'job-grantDisclosure-test',
             status: 'pending',
+            deduplicated: false,
             disclosureGrantId: expect.any(String)
         });
 
@@ -1612,7 +1701,7 @@ describe('revokeDisclosure', () => {
         const result: any = await srv.handlers['revokeDisclosure'](req);
 
         expect(req.reject).not.toHaveBeenCalled();
-        expect(result).toEqual({ jobId: 'job-revokeDisclosure-test', status: 'pending' });
+        expect(result).toEqual({ jobId: 'job-revokeDisclosure-test', status: 'pending', deduplicated: false });
 
         // No up-front INSERT; only the UPDATE inside work = 1 db.run.
         expect(db.run).toHaveBeenCalledTimes(1);
@@ -1659,7 +1748,7 @@ describe('registerDocument: the registrar assigns a document id to an owner', ()
         const result: any = await srv.handlers['registerDocument'](req);
 
         expect(req.reject).not.toHaveBeenCalled();
-        expect(result).toEqual({ jobId: 'job-registerDocument-test', status: 'pending' });
+        expect(result).toEqual({ jobId: 'job-registerDocument-test', status: 'pending', deduplicated: false });
 
         // No DB projection for passport ownership; the chain is the source of truth.
         expect(db.run).not.toHaveBeenCalled();
@@ -2083,6 +2172,7 @@ describe('proveFieldPredicate', () => {
         expect(result).toEqual({
             jobId: 'job-proveFieldPredicate-test',
             status: 'pending',
+            deduplicated: false,
             predicateAttestationId: expect.any(String)
         });
 
@@ -2239,6 +2329,7 @@ describe('proveClaims', () => {
         expect(result).toEqual({
             jobId: 'job-proveClaims-test',
             status: 'pending',
+            deduplicated: false,
             claims: expect.any(Array),
             droppedDuplicates: 0
         });
@@ -2397,6 +2488,7 @@ describe('proveFieldEquality', () => {
         expect(result).toEqual({
             jobId: 'job-proveFieldEquality-test',
             status: 'pending',
+            deduplicated: false,
             predicateAttestationId: expect.any(String)
         });
 
@@ -2502,6 +2594,7 @@ describe('proveFieldMembership', () => {
         expect(result).toEqual({
             jobId: 'job-proveFieldMembership-test',
             status: 'pending',
+            deduplicated: false,
             predicateAttestationId: expect.any(String)
         });
 
@@ -2809,6 +2902,7 @@ describe('proveDocumentIntegrity', () => {
         expect(result).toEqual({
             jobId: 'job-proveDocumentIntegrity-test',
             status: 'pending',
+            deduplicated: false,
             predicateAttestationId: expect.any(String)
         });
 
@@ -2902,6 +2996,7 @@ describe('proveDocumentDiff', () => {
         expect(result).toEqual({
             jobId: 'job-proveDocumentDiff-test',
             status: 'pending',
+            deduplicated: false,
             predicateAttestationId: expect.any(String)
         });
 

@@ -7,7 +7,7 @@ using {
 } from '../db/types';
 
 /** Midnight chain data, attestations, zero-knowledge proofs, wallet sessions and transaction jobs.
- * Actions that write to the chain return a `jobId` to poll with `getJobStatus`. A retry with the same `idempotencyKey` returns the first job.
+ * Actions that write to the chain return a `jobId` to poll with `getJobStatus`. A retry with the same `idempotencyKey` returns the first job with `deduplicated: true`.
  * `sponsorSessionId` is a second session that pays the fee. Amounts are decimal strings in the smallest unit. */
 @path    : '/odata/v4/midnight'
 @requires: 'authenticated-user'
@@ -218,10 +218,11 @@ service NightgateService {
                             idempotencyKey: String, // optional
                             sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId      : UUID;
-        status     : BackgroundJobStatus;
-        anchorId   : UUID; // the server's id of this anchored document
-        attesterId : Hex64;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        anchorId     : UUID; // the server's id of this anchored document
+        attesterId   : Hex64;
     };
 
     /** Checks a hash against a recorded document. A mismatch or a record not yet on chain gives `verified: false`. */
@@ -358,6 +359,7 @@ service NightgateService {
     )                                                                         returns {
         jobId                  : UUID;
         status                 : BackgroundJobStatus;
+        deduplicated           : Boolean;
         predicateAttestationId : UUID;
     };
 
@@ -378,6 +380,7 @@ service NightgateService {
     )                                                                         returns {
         jobId             : UUID;
         status            : BackgroundJobStatus;
+        deduplicated      : Boolean;
         claims            : array of IssuedClaim;
         droppedDuplicates : Integer;
     };
@@ -403,6 +406,7 @@ service NightgateService {
     )                                                                         returns {
         jobId                  : UUID;
         status                 : BackgroundJobStatus;
+        deduplicated           : Boolean;
         predicateAttestationId : UUID;
     };
 
@@ -431,6 +435,7 @@ service NightgateService {
     )                                                                         returns {
         jobId                  : UUID;
         status                 : BackgroundJobStatus;
+        deduplicated           : Boolean;
         predicateAttestationId : UUID;
     };
 
@@ -456,6 +461,7 @@ service NightgateService {
     )                                                                         returns {
         jobId                  : UUID;
         status                 : BackgroundJobStatus;
+        deduplicated           : Boolean;
         predicateAttestationId : UUID;
     };
 
@@ -481,6 +487,7 @@ service NightgateService {
     )                                                                         returns {
         jobId                  : UUID;
         status                 : BackgroundJobStatus;
+        deduplicated           : Boolean;
         predicateAttestationId : UUID;
     };
 
@@ -582,6 +589,7 @@ service NightgateService {
     )                                                                         returns {
         jobId             : UUID;
         status            : BackgroundJobStatus;
+        deduplicated      : Boolean;
         disclosureGrantId : UUID;
     };
 
@@ -594,8 +602,9 @@ service NightgateService {
                               idempotencyKey: String, // optional
                               sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Manages which attester may attest a document id. Modes 0 to 2 need the registrar's session, modes 3 and 4 the recovery identity's.
@@ -611,8 +620,9 @@ service NightgateService {
                               idempotencyKey: String, // optional
                               sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Withdraws an attestation. Only its attester can do this.
@@ -624,8 +634,9 @@ service NightgateService {
                                 idempotencyKey: String, // optional
                                 sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Removes an expired proof from the contract. Anyone can call it. */
@@ -640,8 +651,9 @@ service NightgateService {
                           idempotencyKey: String, // optional
                           sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Links between users and the grantee ids that disclosure grants name. */
@@ -669,8 +681,9 @@ service NightgateService {
                             sponsorSessionId: UUID, // optional
                             recoveryId: Hex64 // optional; the attester that may use registerDocument modes 3 and 4
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Calls a circuit on a deployed contract.
@@ -685,8 +698,9 @@ service NightgateService {
                                 initialPrivateState: Map, // optional, default {}
                                 sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Builds, proves and signs a contract call as the caller, without paying the fee and without submitting it.
@@ -706,9 +720,10 @@ service NightgateService {
     action   sponsorFinalized(finalizedTxB64: LargeString,
                                          idempotencyKey: String // optional
     )                                                                         returns {
-        jobId     : UUID;
-        status    : BackgroundJobStatus;
-        sessionId : UUID; // the session the job runs under
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        sessionId    : UUID; // the session the job runs under
     };
 
     /** Pays the fee for a signed transaction that is not yet sealed and submits it.
@@ -716,9 +731,10 @@ service NightgateService {
     action   sponsorUnbound(unboundTxB64: LargeString,
                                        idempotencyKey: String // optional
     )                                                                         returns {
-        jobId     : UUID;
-        status    : BackgroundJobStatus;
-        sessionId : UUID; // the session the job runs under
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        sessionId    : UUID; // the session the job runs under
     };
 
     /** Pays the fee for a shielded token swap and submits it.
@@ -729,9 +745,10 @@ service NightgateService {
                          idempotencyKey: String, // optional
                          offerId: UUID // optional; a posted offer to use as the maker half
     )                                                                         returns {
-        jobId     : UUID;
-        status    : BackgroundJobStatus;
-        sessionId : UUID; // the session the job runs under
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        sessionId    : UUID; // the session the job runs under
     };
 
     /** Pays the fee for a plain transfer the caller built and submits it. A shielded transfer hides its terms, so `tokenType` and `amount` are the caller's statement.
@@ -741,9 +758,10 @@ service NightgateService {
                              amount: BigInt, // atoms the recipient receives
                              idempotencyKey: String // optional
     )                                                                         returns {
-        jobId     : UUID;
-        status    : BackgroundJobStatus;
-        sessionId : UUID; // the session the job runs under
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        sessionId    : UUID; // the session the job runs under
     };
 
     // ---- Swap offer board ----
@@ -873,8 +891,9 @@ service NightgateService {
                                      sponsorSessionId: UUID, // optional
                                      independentCalls: Boolean // optional; true lets the server reorder calls that do not depend on each other
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Mints a token on a token factory contract and sends it to a shielded address.
@@ -887,13 +906,14 @@ service NightgateService {
                               idempotencyKey: String, // optional
                               sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId     : UUID;
-        status    : BackgroundJobStatus;
-        name      : String;
-        amount    : BigInt;
-        issuerKey : Hex64;
-        domain    : String;
-        tokenType : Hex64;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        name         : String;
+        amount       : BigInt;
+        issuerKey    : Hex64;
+        domain       : String;
+        tokenType    : Hex64;
     };
 
     /** Burns `amount` of a factory token the session holds; `issuerKey` names the issuer, default the session's own. */
@@ -905,13 +925,14 @@ service NightgateService {
                               idempotencyKey: String, // optional
                               sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId     : UUID;
-        status    : BackgroundJobStatus;
-        name      : String;
-        amount    : BigInt;
-        issuerKey : Hex64;
-        domain    : String;
-        tokenType : Hex64;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
+        name         : String;
+        amount       : BigInt;
+        issuerKey    : Hex64;
+        domain       : String;
+        tokenType    : Hex64;
     };
 
     /** Computes the token type a contract mints, for use as `tokenType` in sendToken. */
@@ -965,6 +986,7 @@ service NightgateService {
         signingEnabled : Boolean not null;
         jobId          : UUID; // null = no sync was started
         status         : BackgroundJobStatus; // null = no sync was started
+        deduplicated   : Boolean; // null = no sync was started
     };
 
     /** Derives a wallet's viewing key, addresses and attester id from a mnemonic or seed. Stores nothing. */
@@ -986,8 +1008,9 @@ service NightgateService {
                                        dustReceiverAddress: DustAddr, // optional, default the wallet's own DUST address
                                        idempotencyKey: String // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Stops DUST generation for all of the wallet's NIGHT coins. */
@@ -995,8 +1018,9 @@ service NightgateService {
                                           idempotencyKey: String, // optional
                                           sponsorSessionId: UUID // optional
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Sends NIGHT, or the token `tokenType`, to an address.
@@ -1008,8 +1032,9 @@ service NightgateService {
                        idempotencyKey: String, // optional
                        tokenType: Hex64 // optional, default NIGHT
     )                                                                         returns {
-        jobId  : UUID;
-        status : BackgroundJobStatus;
+        jobId        : UUID;
+        status       : BackgroundJobStatus;
+        deduplicated : Boolean;
     };
 
     /** Wallet balances. */
@@ -1141,7 +1166,9 @@ service NightgateService {
     )                                                                         returns {
         jobId        : UUID;
         status       : BackgroundJobStatus;
+        deduplicated : Boolean;
         anchorId     : UUID; // the server's id of this anchored document
+        attesterId   : Hex64;
         payloadHash  : Hex64;
         envelopeJson : LargeString;
     };

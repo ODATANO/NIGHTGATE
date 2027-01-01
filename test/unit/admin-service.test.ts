@@ -82,6 +82,23 @@ vi.mock('../../srv/utils/crypto', async (importOriginal) => ({
     decrypt: vi.fn(() => 'vk-plain'),
     getEncryptionKey: vi.fn(() => Buffer.alloc(32))
 }));
+const mockReconcileBalances = vi.hoisted(() => vi.fn());
+vi.mock('../../srv/crawler/night-balance-reconcile', () => ({ reconcileNightBalances: mockReconcileBalances }));
+const mockWalletCpuProfile = vi.hoisted(() => vi.fn());
+vi.mock('../../srv/midnight/wallet-worker-client', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../srv/midnight/wallet-worker-client')>()),
+    walletCpuProfile: mockWalletCpuProfile
+}));
+const mockProfileCurrentThread = vi.hoisted(() => vi.fn());
+vi.mock('../../srv/midnight/cpu-profile', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../srv/midnight/cpu-profile')>()),
+    profileCurrentThread: mockProfileCurrentThread
+}));
+const mockExportSigningKey = vi.hoisted(() => vi.fn());
+vi.mock('../../srv/submission/signing-key-export', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../srv/submission/signing-key-export')>()),
+    exportContractSigningKeyForSession: mockExportSigningKey
+}));
 const mockForgetSessionDerivations = vi.hoisted(() => vi.fn());
 vi.mock('../../srv/submission/wallet-material-factory', async (importOriginal) => ({
     ...(await importOriginal<any>()),
@@ -91,7 +108,10 @@ vi.mock('../../srv/submission/wallet-material-factory', async (importOriginal) =
 
 import NightgateAdminService from '../../srv/admin-service';
 import { ContractRegistrationError } from '../../srv/submission/contract-registrations';
+import { SigningKeyExportError } from '../../srv/submission/signing-key-export';
+import { PROFILE_ROOT } from '../../srv/midnight/cpu-profile';
 import { fakeRequest } from '../fixtures/fake-request';
+import path from 'node:path';
 
 const ADMIN = { user: { id: 'admin-1' } };
 const NO_USER = { user: undefined };
@@ -143,6 +163,26 @@ describe('NightgateAdminService', () => {
             const req3 = fakeRequest({ ...INPUT, artifactPath: '../elsewhere/index.cjs' }, ADMIN);
             await registeredHandlers['registerContract'](req3);
             expect(req3.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'CONTRACT_REGISTRATION_REJECTED', status: 400, message: expect.stringContaining('outside') }));
+        });
+
+        it('lets any other failure of the registry through as it is', async () => {
+            const broken = new Error('disk full');
+            mockRegisterAtRuntime.mockRejectedValueOnce(broken);
+            const register = fakeRequest(INPUT, ADMIN);
+            await expect(registeredHandlers['registerContract'](register)).rejects.toBe(broken);
+            mockUnregisterAtRuntime.mockRejectedValueOnce(broken);
+            const unregister = fakeRequest({ name: ' customer-vault ' }, ADMIN);
+            await expect(registeredHandlers['unregisterContract'](unregister)).rejects.toBe(broken);
+            expect(mockUnregisterAtRuntime).toHaveBeenCalledWith(expect.anything(), 'customer-vault');
+            expect(register.reject).not.toHaveBeenCalled();
+            expect(unregister.reject).not.toHaveBeenCalled();
+        });
+
+        it('refuses to unregister without a name', async () => {
+            const req = fakeRequest({ name: '  ' }, ADMIN);
+            await registeredHandlers['unregisterContract'](req);
+            expect(req.reject).toHaveBeenCalledWith(400, 'name is required');
+            expect(mockUnregisterAtRuntime).not.toHaveBeenCalled();
         });
 
         it('lists the registered contracts', async () => {
@@ -363,6 +403,90 @@ describe('NightgateAdminService', () => {
             mockRedecode.mockRejectedValueOnce(refused);
             const req = fakeRequest({ height: 1 }, ADMIN);
             await expect(registeredHandlers['redecodeFromHeight'](req)).rejects.toBe(refused);
+            expect(req.reject).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('reconcileNightBalances', () => {
+        it('hands the address, the page start and the page size to the reconcile and returns its report', async () => {
+            const report = { checked: 2, next: 'mn_addr_test1next', drifted: [] };
+            mockReconcileBalances.mockResolvedValueOnce(report);
+            const req = fakeRequest({ address: null, after: 'mn_addr_test1after', limit: 2 }, ADMIN);
+            await expect(registeredHandlers['reconcileNightBalances'](req)).resolves.toBe(report);
+            expect(mockReconcileBalances).toHaveBeenCalledWith(expect.objectContaining({ run: mockDbRun }), { address: null, after: 'mn_addr_test1after', limit: 2 });
+        });
+    });
+
+    describe('profileWorker', () => {
+        const PROFILE = { seconds: 20, file: null, sampledMs: 19000, idlePercent: 90, gcPercent: 1, wasmPercent: 0, topFunctions: [], topFiles: [] };
+
+        it('profiles the wallet worker for 20 seconds into the profile folder by default', async () => {
+            mockWalletCpuProfile.mockResolvedValueOnce({ thread: 'worker', facadeCount: 3, ...PROFILE });
+            const req = fakeRequest({}, ADMIN);
+            await expect(registeredHandlers['profileWorker'](req)).resolves.toMatchObject({ thread: 'worker', facadeCount: 3 });
+            expect(mockWalletCpuProfile).toHaveBeenCalledWith(20, PROFILE_ROOT);
+            expect(mockProfileCurrentThread).not.toHaveBeenCalled();
+        });
+
+        it('profiles the main thread itself and names no wallet count', async () => {
+            mockProfileCurrentThread.mockResolvedValueOnce(PROFILE);
+            const req = fakeRequest({ seconds: 5, dir: 'run-1', thread: 'main' }, ADMIN);
+            await expect(registeredHandlers['profileWorker'](req)).resolves.toEqual({ thread: 'main', facadeCount: null, ...PROFILE });
+            expect(mockProfileCurrentThread).toHaveBeenCalledWith(5, { dir: path.join(PROFILE_ROOT, 'run-1'), filePrefix: 'main' });
+            expect(mockWalletCpuProfile).not.toHaveBeenCalled();
+        });
+
+        it('refuses a length outside 1 to 120 seconds and a folder outside the profile folder', async () => {
+            for (const seconds of [0, 121, 'soon']) {
+                const req = fakeRequest({ seconds }, ADMIN);
+                await registeredHandlers['profileWorker'](req);
+                expect(req.reject).toHaveBeenCalledWith(400, 'seconds must be between 1 and 120');
+            }
+            const outside = fakeRequest({ dir: path.join('..', 'elsewhere') }, ADMIN);
+            await registeredHandlers['profileWorker'](outside);
+            expect(outside.reject).toHaveBeenCalledWith(400, expect.stringContaining(PROFILE_ROOT));
+            expect(mockWalletCpuProfile).not.toHaveBeenCalled();
+            expect(mockProfileCurrentThread).not.toHaveBeenCalled();
+        });
+
+        it('answers a profile that could not be taken with 503 and the reason', async () => {
+            mockWalletCpuProfile.mockRejectedValueOnce(new Error('inspector is already connected'));
+            const req = fakeRequest({ thread: 'worker' }, ADMIN);
+            await registeredHandlers['profileWorker'](req);
+            expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({
+                code: 'UNAVAILABLE', status: 503, message: 'worker profile failed: inspector is already connected', $sanitize: false
+            }));
+        });
+    });
+
+    describe('exportContractSigningKey', () => {
+        const ARGS = { sessionId: 'sess-1', contractAddress: 'ab'.repeat(32), password: 'a long enough password' };
+        const EXPORT = { format: 'midnight-signing-key-export', encryptedPayload: 'sealed', salt: 'cd'.repeat(32), contractAddress: ARGS.contractAddress, accountId: 'ef'.repeat(32) };
+
+        it('returns the sealed file and logs who exported which key, never the password', async () => {
+            mockExportSigningKey.mockResolvedValueOnce(EXPORT);
+            const cdsMock: any = ((await import('@sap/cds')) as any).default;
+            const req = fakeRequest(ARGS, ADMIN);
+            await expect(registeredHandlers['exportContractSigningKey'](req)).resolves.toBe(EXPORT);
+            expect(mockExportSigningKey).toHaveBeenCalledWith(expect.objectContaining({ run: mockDbRun }), expect.any(Buffer), 'sess-1', ARGS.contractAddress, ARGS.password);
+            const logged = cdsMock.log('nightgate:admin').info.mock.calls.at(-1);
+            expect(logged).toEqual(['signing key exported', ARGS.contractAddress.slice(0, 16), 'account', EXPORT.accountId.slice(0, 16), 'by', 'admin-1']);
+            expect(JSON.stringify(logged)).not.toContain(ARGS.password);
+        });
+
+        it('hands missing parameters over as empty text, so the export names the missing one', async () => {
+            mockExportSigningKey.mockRejectedValueOnce(new SigningKeyExportError(400, 'sessionId is required'));
+            const req = fakeRequest({}, ADMIN);
+            await registeredHandlers['exportContractSigningKey'](req);
+            expect(mockExportSigningKey).toHaveBeenCalledWith(expect.anything(), expect.anything(), '', '', '');
+            expect(req.reject).toHaveBeenCalledWith(expect.objectContaining({ code: 'SIGNING_KEY_EXPORT_REJECTED', status: 400, message: 'sessionId is required' }));
+        });
+
+        it('lets any other failure through as it is', async () => {
+            const broken = new Error('connection terminated');
+            mockExportSigningKey.mockRejectedValueOnce(broken);
+            const req = fakeRequest(ARGS, ADMIN);
+            await expect(registeredHandlers['exportContractSigningKey'](req)).rejects.toBe(broken);
             expect(req.reject).not.toHaveBeenCalled();
         });
     });

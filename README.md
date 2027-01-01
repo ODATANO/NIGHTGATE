@@ -81,7 +81,7 @@ Actions that write to the chain return `{ jobId, status }`. Poll `getJobStatus`.
 
 ## Development
 
-`npm run dev` runs `cds watch` with a 12 GB heap. Checks: `npm run typecheck`, `npm run lint`, `npm test`, `npm run check:release`. Scripts and e2e lanes: [docs/operations.md#scripts-at-a-glance](docs/operations.md#scripts-at-a-glance).
+`npm run dev` runs `cds watch` with a 12 GB heap and needs `@sap/cds-dk` installed globally (`npm i -g @sap/cds-dk`). Checks: `npm run typecheck`, `npm run lint`, `npm test`, `npm run check:release`. Scripts and e2e lanes: [docs/operations.md#scripts-at-a-glance](docs/operations.md#scripts-at-a-glance).
 
 ## License
 

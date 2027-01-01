@@ -61,9 +61,9 @@ A request under a former name answers 404.
 
 ## Async job model (write actions)
 
-Every submitting action returns `{ jobId, status: "pending" }` and runs as a background job. The job result named per action is the parsed `result` of `getJobStatus`.
+Every submitting action returns `{ jobId, status }` and runs as a background job. The job result named per action is the parsed `result` of `getJobStatus`.
 
-- A reused `idempotencyKey` returns the existing job. The same key with another payload is 409 `IDEMPOTENCY_KEY_CONFLICT`. A key over 128 characters is 400 `IDEMPOTENCY_KEY_INVALID`. Keys are per caller: per user, and for an agent token per grant, so two tokens never meet on a key.
+- A reused `idempotencyKey` returns the existing job with its current `status` and `deduplicated: true`. A new job answers `deduplicated: false`. The same key with another payload is 409 `IDEMPOTENCY_KEY_CONFLICT`. A key over 128 characters is 400 `IDEMPOTENCY_KEY_INVALID`. Keys are per caller: per user, and for an agent token per grant, so two tokens never meet on a key.
 - The conflict names the job that holds the key to the caller that started it: the error body carries `@nightgate.job` with `{ jobId, status, chainStatus }`. A token sees it for a job of its own grant.
 - A `failed` job releases its key. The next request with that key starts a new job, with any payload.
 - A parked job (`reconciliation_required`) and a workflow step keep their key.
@@ -100,7 +100,7 @@ A job the reconciler ends `succeeded` gets the job result of its action and `rec
 | `CHILD_RECONCILIATION_REQUIRED` | a workflow step is on chain but a later step did not complete. Once every step succeeded the workflow runs again and reuses them |
 | `CHAIN_EXECUTION_FAILED_UNCONFIRMED` | on-chain failure whose block height the confirmer has not recorded yet |
 | `RESULT_PERSIST_FAILED` | the transaction was sent, but the job's result could not be stored |
-| `REJECTED_ATTEMPT_BOOKKEEPING_PENDING` | a refused sponsored attempt is not booked back yet; the reconciler does it |
+| `REJECTED_ATTEMPT_BOOKKEEPING_PENDING` | a refused attempt is not booked back yet; the reconciler does it |
 | `LEASE_EXPIRED` | the process that ran the job stopped reporting after the broadcast. A job in that state without `txId` ends `failed` with the same code, as does one that was interrupted by more than three restarts |
 
 ### Receipts
@@ -139,9 +139,9 @@ curl -X POST http://localhost:4004/odata/v4/midnight/connectWallet \
   -d '{"viewingKey":"a32699a5a29e453f6e92624c2fbefdee173d3f1178e3f9c71bc3edb7d91c1403"}'
 ```
 
-### `connectWalletForSigning(sessionId, mnemonic | seedHex, accountIndex?, idempotencyKey?, prewarm?) → { sessionId, signingEnabled, jobId, status }`
+### `connectWalletForSigning(sessionId, mnemonic | seedHex, accountIndex?, idempotencyKey?, prewarm?) → { sessionId, signingEnabled, jobId, status, deduplicated }`
 
-Adds signing. The BIP39 seed is stored encrypted. Keys derive per role as in Lace. The seed at `accountIndex` must derive the session's viewing key, so signer, session and on-chain attester id are one account. Use the same `accountIndex` as with `deriveWalletInfo`. A prewarm job syncs the wallet, and `jobId` names it. Poll `getJobStatus(jobId, sessionId)` before submitting. `prewarm: false` syncs on the first submission and answers `jobId: null`. Errors: 400 invalid seed or another account, 404 no session, 410 expired. A second call replaces the stored seed and starts a new prewarm. Rate class `signing`. Every action that signs or sends with a session refuses one without a seed with 412 `PRECONDITION_FAILED`, also in a queued job.
+Adds signing. The BIP39 seed is stored encrypted. Keys derive per role as in Lace. The seed at `accountIndex` must derive the session's viewing key, so signer, session and on-chain attester id are one account. Use the same `accountIndex` as with `deriveWalletInfo`. A prewarm job syncs the wallet, and `jobId` names it. Poll `getJobStatus(jobId, sessionId)` before submitting. `prewarm: false` syncs on the first submission and answers `jobId`, `status` and `deduplicated` as null. Errors: 400 invalid seed or another account, 404 no session, 410 expired. A second call replaces the stored seed and starts a new prewarm. Rate class `signing`. Every action that signs or sends with a session refuses one without a seed with 412 `PRECONDITION_FAILED`, also in a queued job.
 
 ### `disconnectWallet(sessionId) → { sessionId, isActive }`
 
@@ -153,7 +153,7 @@ Derives the session inputs without a session. Nothing is stored or logged. `dust
 
 ## Tokens and dust
 
-### `sendToken(sessionId, receiverAddress, amount, expiresAt?, idempotencyKey?, tokenType?) → { jobId, status }`
+### `sendToken(sessionId, receiverAddress, amount, expiresAt?, idempotencyKey?, tokenType?) → { jobId, status, deduplicated }`
 
 Sends NIGHT, or the token `tokenType`. The kind of the address picks the ledger: `mn_shield-addr` pays from the shielded balance, `mn_addr` from the unshielded one. `amount` is at most `10^18` atoms. `expiresAt` is the instant after which the chain refuses the transaction, default 10 minutes from now; it must lie in the future. Job result `{ txId, toLedger, amount, receiverAddress }`. Errors: 400 bad address, amount or `expiresAt`, 404 no session, 412 not signing. A job without funds fails with `Wallet.InsufficientFunds`. Rate class `wallet`.
 
@@ -163,7 +163,7 @@ Sends NIGHT, or the token `tokenType`. The kind of the address picks the ledger:
 
 DUST fee in atoms for a `sendToken`. Builds the recipe in the worker without proof or submit. Rate class `read`.
 
-### `registerForDustGeneration(sessionId, dustReceiverAddress?, idempotencyKey?) → { jobId, status }`
+### `registerForDustGeneration(sessionId, dustReceiverAddress?, idempotencyKey?) → { jobId, status, deduplicated }`
 
 Registers the wallet's unregistered unshielded NIGHT UTXOs for dust generation. Job result `{ txId, txHash, changed, reason, registeredCount, totalNightUtxos, dustReceiverAddress, requestedReceiver, registeredUtxosBefore, registeredUtxosAfter, settled, consolidated, message }`.
 
@@ -174,13 +174,13 @@ Registers the wallet's unregistered unshielded NIGHT UTXOs for dust generation. 
 
 Dust accrues about 1 to 2 minutes after the transaction finalizes.
 
-### `deregisterFromDustGeneration(sessionId, idempotencyKey?, sponsorSessionId?) → { jobId, status }`
+### `deregisterFromDustGeneration(sessionId, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated }`
 
 Deregisters every registered NIGHT UTXO of the wallet. Job result `{ txId, deregisteredCount, totalNightUtxos }`.
 
-### `mintFactoryToken(contractAddress?, name, amount, receiverCoinPublicKey, sessionId?, idempotencyKey?, sponsorSessionId?) → { jobId, status, name, amount, issuerKey, domain, tokenType }`
+### `mintFactoryToken(contractAddress?, name, amount, receiverCoinPublicKey, sessionId?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated, name, amount, issuerKey, domain, tokenType }`
 
-Mints on the `token-factory` lineage (`@odatano/contract-token-factory`). The session is the issuer. Its issuer key derives from the session's seed, and the caller never sees the issuer secret. `domain` and `tokenType` follow from issuer key, name and factory address, so the same name from another session is another token. `receiverCoinPublicKey` is a zswap coin public key.
+Mints on the `token-factory` lineage (`@odatano/contract-token-factory`). The session is the issuer. Its issuer key derives from the session's seed, and the caller never sees the issuer secret. `domain` and `tokenType` follow from issuer key, name and factory address, so the same name from another session is another token. `domain` is the token's `domainSeparator`: `deriveTokenType` with the factory address and `domain` answers the same `tokenType`. `receiverCoinPublicKey` is a zswap coin public key.
 
 - `contractAddress` defaults to `NIGHTGATE_TOKEN_FACTORY_CONTRACT`, which `getBoardStatus.factoryContract` names.
 - The session that mints signs the mint and is the issuer. A token caller may leave out `sessionId` and mints as the wallet session of its grant.
@@ -188,7 +188,7 @@ Mints on the `token-factory` lineage (`@odatano/contract-token-factory`). The se
 - A landed mint records the type in `LearnedTokenTypes` (at most 256, of which one grant holds at most 32) and, under a grant, in the grant's `mintedTokenTypes`.
 - Job result `{ submissionId, txId, txHash, contractAddress, status, tokenType }`. 404 `TOKEN_FACTORY_UNAVAILABLE` without the lineage. Grantable, circuit `mint`. Rate class `sponsor`.
 
-### `burnFactoryToken(contractAddress?, name, amount, issuerKey?, sessionId, idempotencyKey?, sponsorSessionId?) → { jobId, status, name, amount, issuerKey, domain, tokenType }`
+### `burnFactoryToken(contractAddress?, name, amount, issuerKey?, sessionId, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated, name, amount, issuerKey, domain, tokenType }`
 
 Burns `amount` of a factory token the session holds and lowers the factory's supply ledger. `issuerKey` defaults to the session's own. Job result as `submitContractCall`. Grantable, circuit `burn`. A grant's value budget counts the amount. Rate class `prove`.
 
@@ -198,15 +198,15 @@ Computes `rawTokenType(domainSeparator, contractAddress)` for any minting contra
 
 ## Contracts
 
-### `deployContract(contractName, sessionId, initialPrivateState?, idempotencyKey?, sponsorSessionId?, recoveryId?) → { jobId, status }`
+### `deployContract(contractName, sessionId, initialPrivateState?, idempotencyKey?, sponsorSessionId?, recoveryId?) → { jobId, status, deduplicated }`
 
 Deploys a contract from `cds.requires.nightgate.contracts` or `registerContract`. Job result `{ submissionId, txId, txHash, contractAddress, status }`, with `status` from `PendingSubmissions`: `pending`, `included`, `finalized`. `recoveryId` (vault only) is the attester id that may use `registerDocument` modes 3 and 4. Without it a lost registrar key locks the id registry for good. The registrar is the deploy session's attester id. 404 for an unknown contract. Rate class `deploy`.
 
-### `submitContractCall(contractAddress, circuit, contractName, sessionId, args, idempotencyKey?, initialPrivateState?, sponsorSessionId?) → { jobId, status }`
+### `submitContractCall(contractAddress, circuit, contractName, sessionId, args, idempotencyKey?, initialPrivateState?, sponsorSessionId?) → { jobId, status, deduplicated }`
 
 Calls one circuit. `args` is a JSON array, see [Encoding circuit args](#encoding-circuit-args). `initialPrivateState` is used only on the wallet's first contact with the contract. Job result `{ submissionId, txId, txHash, contractAddress, status }`. Rate class `prove`.
 
-### `submitContractCallBatch(contractAddress, calls, contractName, sessionId, idempotencyKey?, initialPrivateState?, sponsorSessionId?, independentCalls?) → { jobId, status }`
+### `submitContractCallBatch(contractAddress, calls, contractName, sessionId, idempotencyKey?, initialPrivateState?, sponsorSessionId?, independentCalls?) → { jobId, status, deduplicated }`
 
 Runs up to 8 circuit calls on one contract as one transaction. `calls` is a JSON array of `{ circuit, args }`. They apply in this order unless `independentCalls` is set. Job result `{ submissionId, txId, txHash, contractAddress, circuits, status }` with `circuits` in the order of `calls`. Rate class `prove`.
 
@@ -257,11 +257,11 @@ The sponsor actions name no payer. The platform pool pays, or the wallet session
 
 Builds, proves, signs and finalizes one call on the server without submitting. Job result `{ finalizedTxB64, serializedBytes }`. No dust is spent. Rate class `prove`.
 
-### `sponsorFinalized(finalizedTxB64, idempotencyKey?) → { jobId, status, sessionId }`
+### `sponsorFinalized(finalizedTxB64, idempotencyKey?) → { jobId, status, deduplicated, sessionId }`
 
 Checks the sponsor policy, adds the dust and submits a bound transaction. An unbound transaction is refused. Job result `{ txId, txHash, circuits, contractAddress }`. Rate class `sponsor`.
 
-### `sponsorUnbound(unboundTxB64, idempotencyKey?) → { jobId, status, sessionId }`
+### `sponsorUnbound(unboundTxB64, idempotencyKey?) → { jobId, status, deduplicated, sessionId }`
 
 Takes the proven and signed transaction from txbuilder `buildSponsorable({ bind: false })`. Same policy as above. Locks one free dust backing, proves a dust-only spend, merges, binds and submits. Job result `{ txId, txHash, circuits, contractAddress, note }` with `note` the backing used. Rate class `sponsor`.
 
@@ -270,7 +270,7 @@ Takes the proven and signed transaction from txbuilder `buildSponsorable({ bind:
 - A lost dust race is rebuilt on the same sponsor (`NIGHTGATE_SPONSOR_DUST_RETRIES`, default 4), then the next sponsor in the pool takes over.
 - The job returns once in a block. `NIGHTGATE_SUBMIT_WAIT=finalized` waits for finality.
 
-### `sponsorSwap(makerHalfB64 | offerId, takerHalfB64, idempotencyKey?) → { jobId, status, sessionId }`
+### `sponsorSwap(makerHalfB64 | offerId, takerHalfB64, idempotencyKey?) → { jobId, status, deduplicated, sessionId }`
 
 Sponsors a shielded swap without a contract. Each half is a proven transaction, for example from the wallet SDK's `initSwap(..., { payFees: false })`, given as an offer file (`swapoffer1...`, bech32m) or base64. A bound half binds the other one. The worker checks both, merges them, adds dust and submits. With `offerId` the offer must still be open when the swap is sent, see `retireSwapOffer`. Job result `{ txId, txHash, circuits: ["<swap>"], note, swap: { gives, wants } }` from the maker's side, each `{ tokenType, amount }`. Rate class `sponsor`.
 
@@ -283,7 +283,7 @@ Off unless `NIGHTGATE_SPONSOR_ALLOW_SWAPS` (policy file `allowSwaps`) is set, an
 
 `offerId` takes the maker half from the [offer board](#offer-board): 404 unknown, 409 closed. A landed swap closes every open offer that spent one of its inputs. A second fill fails with `1010/103`. A half expires with the coin tree state it refers to. A half never handed over must be reverted in its wallet (`revertTransaction`).
 
-### `sponsorTransfer(transferTxB64, tokenType, amount, idempotencyKey?) → { jobId, status, sessionId }`
+### `sponsorTransfer(transferTxB64, tokenType, amount, idempotencyKey?) → { jobId, status, deduplicated, sessionId }`
 
 Sponsors a plain transfer the caller built: a shielded one from the swap wallet's `buildTransfer`, or an unshielded one, NIGHT included, from `createUnshieldedWallet`. The transaction is bound or unbound, base64 or offer-file text. Job result `{ txId, txHash, circuits: ["<transfer>"], note, transfer: { tokenType, amount, to? } }`. Rate class `sponsor`.
 
@@ -377,7 +377,7 @@ Retiring also stops a take that was accepted and is not sent yet. The take's job
 
 ## Documents
 
-### `anchorDocument(payloadHash, contentType?, size?, storageRef, metadata?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, anchorId, attesterId }`
+### `anchorDocument(payloadHash, contentType?, size?, storageRef, metadata?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated, anchorId, attesterId }`
 
 Records a document hash in the vault with one `attest` transaction. Only the hash and `storageRef` are stored, never the bytes. The `Documents` row is written at once, so `anchorId`, the server's id of the anchored document, returns synchronously. Reads are owner-scoped. The record key `recordKey(attesterId, payloadHash)` derives from the caller in-circuit, so no other identity can take over the record. Job result `{ anchorId, attestationId, attesterId, txId, txHash, anchoredAt }`. Rate class `prove`.
 
@@ -385,7 +385,7 @@ Records a document hash in the vault with one `attest` transaction. Only the has
 
 `verified` is true when the hash matches and the attestation stands in live contract state. `included` means the anchoring transaction is indexed as `SUCCESS`. `stateChecked` is true when the answer was checked against the live contract state. Without a live provider, for an unanchored document and for a hash mismatch it stays false, and so does `verified`. A contract whose files are no longer the recorded build is not read, so both stay false. A state that cannot be read answers with the error, as the three verify functions below do. The contract, artifact and network recorded at anchor time win. Another caller value is 400. A mismatch is `verified: false` with `payloadHash: null`. Rate class `read`.
 
-### `attestAgentOutput(agentId, inputHash, outputHash, modelId?, policyHash?, producedAt?, storageRef?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, anchorId, payloadHash, envelopeJson }`
+### `attestAgentOutput(agentId, inputHash, outputHash, modelId?, policyHash?, producedAt?, storageRef?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated, anchorId, attesterId, payloadHash, envelopeJson }`
 
 Anchors a canonical envelope of an agent's input and output through `anchorDocument`. A third party checks it by hashing `envelopeJson` and calling `verifyAttestation`. A retry with the same key reuses the first `producedAt`. Rate class `prove`.
 
@@ -418,13 +418,13 @@ Statements about anchored field values without revealing them: numeric threshold
 - **Prover keys.** The contract packages ship no prover keys. The first proving job fetches them from the release assets named in each package's `contract.json`, or from `NIGHTGATE_ZK_ASSET_URL` when it is set, and checks them against `keys/manifest.json`. Offline: `node scripts/fetch-contract-keys.mjs attestation-vault-32`. Container images contain them.
 - **Failures.** A false claim fails at local proving and nothing is submitted.
 
-All `prove*` actions return `{ jobId, status, predicateAttestationId }`, use rate class `prove` and write one `PredicateAttestations` row per claim. Reads of that table are owner-scoped: a caller lists the rows of its own proofs, an agent token those of its session. A third party checks a claim with `verifyPredicate` or `verifyPredicateAttestation`. `siblings` and `dirs` are the inclusion path from `prepareDocumentProof`.
+All `prove*` actions return `{ jobId, status, deduplicated, predicateAttestationId }`, use rate class `prove` and write one `PredicateAttestations` row per claim. Reads of that table are owner-scoped: a caller lists the rows of its own proofs, an agent token those of its session. A third party checks a claim with `verifyPredicate` or `verifyPredicateAttestation`. `siblings` and `dirs` are the inclusion path from `prepareDocumentProof`.
 
 ### `proveFieldPredicate(payloadHash, attesterId?, fieldKey, value, fieldSalt, contentRoot?, schemaId?, siblings, dirs, predicate, threshold, unit?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?, validUntil?)`
 
 Proves the scaled `value` is `lessOrEqual` or `greaterOrEqual` `threshold`. `value` stays witness. `value` and `threshold` are decimal strings and must fit `Uint<64>`. Job result `{ predicateAttestationId, payloadHash, claim, proof }`.
 
-### `proveClaims(payloadHash, attesterId?, contentRoot?, schemaId?, claims, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?, validUntil?) → { jobId, status, claims, droppedDuplicates }`
+### `proveClaims(payloadHash, attesterId?, contentRoot?, schemaId?, claims, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?, validUntil?) → { jobId, status, deduplicated, claims, droppedDuplicates }`
 
 Proves up to 8 claims on one payload in one transaction. A given `contentRoot` takes one of the 8 slots. Each `BatchClaim` carries the inputs of the single action its `predicate` selects, with the salt as `salt` instead of `fieldSalt`, and is checked the same way. For the document kinds the batch `payloadHash` is document A and B's root must already be anchored. Exact duplicates are dropped. All rows share one `provenTxHash`. After a `PARTIAL_SUCCESS` check each claim with `verifyPredicateAttestation`. The rate class counts one per claim.
 
@@ -476,11 +476,11 @@ Reads the grantee's entry in `disclosures` under the attester's record of `paylo
 
 The vault's on-chain disclosure list and document id registry. `level` is 0 public, 1 legitimate interest, 2 authority. Only the entitlement is on chain; delivering the matching text stays with the consumer.
 
-### `grantDisclosure(payloadHash, grantee, level, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, disclosureGrantId }`
+### `grantDisclosure(payloadHash, grantee, level, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated, disclosureGrantId }`
 
 Grants `grantee` a level on the session's own record. The `DisclosureGrants` row is written inactive and turns active once the chain confirms. Reads of that table are owner-scoped: a caller lists the grants it asked for, an agent token those of its session. A third party checks a grant with `verifyDisclosure`. Job result `{ disclosureGrantId, payloadHash, grantee, level, txId, txHash }`. Rate class `prove`.
 
-### `revokeDisclosure(payloadHash, grantee, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status }`
+### `revokeDisclosure(payloadHash, grantee, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated }`
 
 Removes the grantee's entry. Attester only. Job result `{ payloadHash, grantee, txId, txHash }`. Rate class `prove`.
 
@@ -488,7 +488,7 @@ Removes the grantee's entry. Attester only. Job result `{ payloadHash, grantee, 
 
 Updates `DisclosureGrants` from live state, for example after a grant submitted outside this server. A row that comes only from the chain has no owner, so only an admin lists it until its attester calls `grantDisclosure` for it. Without a live provider, and for a contract that is no vault, `active` is zero. Rate class `compute`, per contract.
 
-### `registerDocument(documentId, ownerId, mode?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status }`
+### `registerDocument(documentId, ownerId, mode?, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated }`
 
 Manages the document id registry of the vault. `documentId` is the id the contract binds to an attester, not the `anchorId` of `anchorDocument`.
 
@@ -502,11 +502,11 @@ Manages the document id registry of the vault. `documentId` is the id the contra
 
 Mode 1 ignores `ownerId`, and modes 2 to 4 ignore `documentId`. Job result `{ documentId, ownerId, mode, contractAddress, txId, txHash }`. Rate class `prove`.
 
-### `retractAttestation(payloadHash, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status }`
+### `retractAttestation(payloadHash, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated }`
 
 Removes the caller's record: attestation, content anchor, disclosure grants and document binding. Claims on its root stop verifying. The payload may be attested again. Job result `{ mode, key, contractAddress, txId, txHash }`. Rate class `prove`.
 
-### `purgeExpired(kind, key, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status }`
+### `purgeExpired(kind, key, sessionId, contractAddress, contractName?, idempotencyKey?, sponsorSessionId?) → { jobId, status, deduplicated }`
 
 Removes an expired claim (`kind: 'claim'`, `key` the claim key). Any session may call it. The vault refuses an entry that has not expired. Rate class `prove`.
 
@@ -565,7 +565,7 @@ Rate class `read`.
 
 ### `getLiveness() → { status, timestamp, uptime, instanceId }`
 
-200 while the process runs. Does not touch the database.
+200 while the process runs. Does not touch the database. `uptime` is the time since the process started, in seconds.
 
 ### `getReadiness() → { ready, phase, crawlerEnabled, checks: { database, crawler, node, runtime, initialization }, initializationMode, instanceId, runtimeMode, replicaCount, databaseKind, runtimeWarnings }`
 
@@ -593,7 +593,7 @@ The Ed25519 key that signs [receipts](#receipts). Rate class `read`.
 
 ### `getRuntimeInfo() → { version, apiVersion, network, provingMode, instanceId, runtimeMode, databaseKind, uptime, node, contracts }`
 
-`node` is `{ version, specName, specVersion, transactionVersion, ledgerVersion, peers, isSyncing, errors }` of the node the crawler reads, null while no crawler runs. A node call that fails leaves its field null and is named in `errors`. `contracts` lists `{ name, artifactDigest, currentDigest, digestStale, digestError, package, version, slotWidth, privateStateId }`. `artifactDigest` is the loaded build that jobs are pinned to, `currentDigest` the files now. `digestStale: true` means the files changed under the running server, and write jobs fail until a restart. Rate class `read`.
+`uptime` is the time since the process started, in seconds. `node` is `{ version, specName, specVersion, transactionVersion, ledgerVersion, peers, isSyncing, errors }` of the node the crawler reads, null while no crawler runs. A node call that fails leaves its field null and is named in `errors`. `contracts` lists `{ name, artifactDigest, currentDigest, digestStale, digestError, package, version, slotWidth, privateStateId }`. `artifactDigest` is the loaded build that jobs are pinned to, `currentDigest` the files now. `digestStale: true` means the files changed under the running server, and write jobs fail until a restart. Rate class `read`.
 
 ### `getWorkerStatus() → { started, running, inFlightRpcs, exitCount, rotationCount, lastExitCode, lastExitAt, rpcTimeoutMs, pool, workers, facadeCount, facades }`
 
@@ -717,7 +717,7 @@ CAP hides every 5xx message under `NODE_ENV=production`, the `code` stays. These
 |---|---|
 | `pre-mempool-reject` | refused before the mempool, fee unspent; `ledgerCode` `1010/<n>`, `1014`, `1016` or `intent-rejected` |
 | `dust-race` | `1010/170`, `1010/171`, `1010/196` or `pool-invalid`; rebuild-retryable |
-| `transport` | the send failed before an answer: `closing-socket`, `not-sent` or `wallet-not-synced` |
+| `transport` | the send failed before an answer; `ledgerCode` `not-sent` or `wallet-not-synced` says that nothing left the server |
 | `ambiguous` | the broadcast may have landed; reconciled by identifier, never rebuilt |
 | `landed-not-applied` | on chain, call not applied |
 | `policy` | sponsor shape check or allowlist refusal |
@@ -736,7 +736,7 @@ Job codes. A job ends with a code of this server or with a number of the node.
 | `1014` | no | pool reject, priority too low |
 | `1016` | no | immediately dropped |
 
-Inside a job the server builds the transaction again after a dust race (`NIGHTGATE_DUST_RACE_RETRIES`) and after `1010/104` (`NIGHTGATE_STALE_TRANSCRIPT_RETRIES`). After a transport failure it sends the same bytes again (`NIGHTGATE_SUBMIT_TRANSPORT_RETRIES`). A sponsored job moves to the next sponsor when one is not synced, cannot pay or has no free dust note. A job never starts again because of its error code. A job that ends `failed` with `NETWORK_OR_TIMEOUT`, `POOL_INVALID`, `SPONSOR_POLICY_UNAVAILABLE`, `SUBMIT_INTENT_TIMEOUT` or `WORKER_ROTATING` put nothing on chain, so the caller may send the request again under the same `idempotencyKey`. `SUBMIT_AMBIGUOUS` parks the job as `BROADCAST_UNCONFIRMED`, see [async job model](#async-job-model-write-actions). The message of `BATCH_CAUSALITY_VIOLATION` lists each call with its segment and stages.
+Inside a job the server builds the transaction again after a dust race (`NIGHTGATE_DUST_RACE_RETRIES`) and after `1010/104` (`NIGHTGATE_STALE_TRANSCRIPT_RETRIES`). After a transport failure it sends the same bytes again (`NIGHTGATE_SUBMIT_TRANSPORT_RETRIES`). A sponsored job moves to the next sponsor when one is not synced, cannot pay or has no free dust note. A job never starts again because of its error code. A job that ends `failed` with `NETWORK_OR_TIMEOUT`, `POOL_INVALID`, `SPONSOR_DUST_UNAVAILABLE`, `SPONSOR_POLICY_UNAVAILABLE`, `SUBMIT_INTENT_TIMEOUT` or `WORKER_ROTATING` put nothing on chain, so the caller may send the request again under the same `idempotencyKey`. `SUBMIT_AMBIGUOUS` parks the job as `BROADCAST_UNCONFIRMED`, see [async job model](#async-job-model-write-actions). The message of `BATCH_CAUSALITY_VIOLATION` lists each call with its segment and stages.
 
 Raw node or SDK errors:
 

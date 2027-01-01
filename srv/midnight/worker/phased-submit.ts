@@ -1,7 +1,6 @@
 // Sends a tx in three timed steps: connect, first status, block. One timeout around the SDK's submit cannot tell if the tx was sent.
 // Only a failure while connecting means the tx was surely not sent.
 import { log as workerLog } from './context';
-import { NightgateError } from '../../utils/errors';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { withTimeout } from '../../utils/timeout';
 import type * as NodeClientEffect from '@midnightntwrk/wallet-sdk-node-client/effect';
@@ -50,13 +49,15 @@ export interface PhasedSubmitService {
     close(): Promise<void>;
 }
 
-export class SubmitPhaseError extends NightgateError {
+/** A failed step of a submit. The failure is sorted by this name and `phase`, see `classifySubmitFailure`. */
+export class SubmitPhaseError extends Error {
     readonly phase: SubmitPhase;
     readonly identifier: string;
     readonly timeline: readonly SubmitTimelineEntry[];
     readonly elapsedMs: number;
     constructor(phase: SubmitPhase, message: string, info: { identifier: string; timeline: readonly SubmitTimelineEntry[]; elapsedMs: number; cause?: unknown }) {
-        super('SUBMIT_PHASE_FAILED', message, { cause: info.cause, info: { phase, identifier: info.identifier, elapsedMs: info.elapsedMs } });
+        super(message, info.cause !== undefined ? { cause: info.cause } : undefined);
+        this.name = 'SubmitPhaseError';
         this.phase = phase;
         this.identifier = info.identifier;
         this.timeline = info.timeline;

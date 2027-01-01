@@ -14,10 +14,10 @@ const CURRENT_EXPORT_VERSION = 1;
 const SUPPORTED_EXPORT_VERSIONS = [1];
 
 export class ExportDecryptionError extends NightgateError {
-    constructor() { super('PRIVATE_STATE_EXPORT_UNREADABLE', 'Failed to decrypt export'); }
+    constructor() { super('SIGNING_KEY_EXPORT_UNREADABLE', 'Failed to decrypt export'); }
 }
 export class InvalidExportFormatError extends NightgateError {
-    constructor(msg: string) { super('PRIVATE_STATE_EXPORT_INVALID', msg); }
+    constructor(msg: string) { super('SIGNING_KEY_EXPORT_INVALID', msg); }
 }
 
 /** `value` as a signing key, or undefined when it is none. */

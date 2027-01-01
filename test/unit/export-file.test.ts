@@ -50,12 +50,15 @@ describe('export file', () => {
             const refused = openSigningKeyExport(bad as typeof file, 'not the password, never used', 10);
             await expect(refused).rejects.toThrow(message);
             await expect(refused).rejects.toBeInstanceOf(InvalidExportFormatError);
+            await expect(refused).rejects.toMatchObject({ code: 'SIGNING_KEY_EXPORT_INVALID', status: 400 });
         }
     });
 
     it('answers a wrong password and a payload without its fields with one error', async () => {
         const good = seal(KEYS, { version: 1, keyCount: 1, keys: { [ADDRESS]: KEY } });
-        await expect(openSigningKeyExport(good, `${PASSWORD}x`, 10)).rejects.toBeInstanceOf(ExportDecryptionError);
+        const wrongPassword = openSigningKeyExport(good, `${PASSWORD}x`, 10);
+        await expect(wrongPassword).rejects.toBeInstanceOf(ExportDecryptionError);
+        await expect(wrongPassword).rejects.toMatchObject({ code: 'SIGNING_KEY_EXPORT_UNREADABLE', status: 400 });
 
         const payloads = [
             null,

@@ -8,7 +8,7 @@ const grants = vi.hoisted(() => ({
 }));
 vi.mock('../../srv/sessions/agent-grants', () => grants);
 
-import { runSubmission, takeValueBudget } from '../../srv/submission/actions/common';
+import { jobAnswer, runSubmission, takeValueBudget } from '../../srv/submission/actions/common';
 import { fakeRequest, requestGrant } from '../fixtures/fake-request';
 
 const TYPE = 'AB'.repeat(32);
@@ -18,6 +18,14 @@ const request = (grant: boolean) => {
     if (grant) req.agentGrant = requestGrant({ ID: 'grant-1' });
     return req;
 };
+
+describe('the answer about a started job', () => {
+    it('names the job and whether the key found an earlier one, and carries nothing of that job', () => {
+        const repeated = { jobId: 'j1', status: 'succeeded' as const, deduplicated: true, result: { txId: '00aa' }, originalRequest: { anchorId: 'doc-1' } };
+        expect(jobAnswer(repeated)).toStrictEqual({ jobId: 'j1', status: 'succeeded', deduplicated: true });
+        expect(jobAnswer({ jobId: 'j2', status: 'pending' })).toStrictEqual({ jobId: 'j2', status: 'pending', deduplicated: false });
+    });
+});
 
 describe('the value budget of a repeated request', () => {
     beforeEach(() => {

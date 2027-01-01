@@ -299,8 +299,11 @@ export const __submitClientPoolForTests = {
     setServiceFactory: (factory: SubmitServiceFactory | null) => { submitServiceFactory = factory ?? defaultSubmitServiceFactory; }
 };
 
-class SubmitWatchTimeoutError extends NightgateError {
-    constructor(ms: number) { super('SUBMIT_WATCH_TIMEOUT', `submit watch timed out after ${ms}ms without a final answer from the node`); }
+class SubmitWatchTimeoutError extends Error {
+    constructor(ms: number) {
+        super(`submit watch timed out after ${ms}ms without a final answer from the node`);
+        this.name = 'SubmitWatchTimeoutError';
+    }
 }
 
 async function withDedicatedSubmitClient<T>(relayURL: URL, fn: (svc: PhasedSubmitService) => Promise<T>, opts: { abandonAfterMs: number; label: string }): Promise<T> {

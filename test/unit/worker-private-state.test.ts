@@ -33,7 +33,14 @@ describe('private-state proxy', () => {
         const provider = createPrivateStateProxy('proxy-2');
         await provider.getSigningKey('cc');
         await provider.clearAll();
-        expect(posted.map(p => [p.method, p.args])).toEqual([['getSigningKey', ['cc']], ['clearAll', []]]);
+        await provider.setSigningKey('cc', 'key-1' as never);
+        await provider.removeSigningKey('cc');
+        await provider.clearSigningKeys();
+        await provider.forContract('cc').clear();
+        expect(posted.map(p => [p.method, p.args])).toEqual([
+            ['getSigningKey', ['cc']], ['clearAll', []], ['setSigningKey', ['cc', 'key-1']],
+            ['removeSigningKey', ['cc']], ['clearSigningKeys', []], ['clear', ['cc']]
+        ]);
     });
 
     it('a failure on the main thread arrives with its name and message', async () => {
