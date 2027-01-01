@@ -88,17 +88,17 @@ describe('getSyncStatus', () => {
         expect(Number(result.chainHeight)).toBe(50);
     });
 
-    it('the node URL and the markers of the background passes show in the admin service only', async () => {
+    it('the node URL shows in the admin service only, the unused markers of the background passes in no service', async () => {
         await setSyncState(db, {
             syncStatus: 'synced', lastIndexedHeight: 42, chainHeight: 50, consecutiveErrors: 0, nodeUrl: 'wss://node.example',
             identifiersBackfilledAt: '2026-11-01T00:00:00.000Z', authorBackfillHeight: 40, authorsBackfilledAt: '2026-11-02T00:00:00.000Z', reindexTargetHeight: 7
         });
-        const markers = ['nodeUrl', 'identifiersBackfilledAt', 'authorBackfillHeight', 'authorsBackfilledAt'];
+        const markers = ['identifiersBackfilledAt', 'authorBackfillHeight', 'authorsBackfilledAt'];
 
         const answered = await srv.send<NonNullable<Awaited<typeof Indexer.getSyncStatus.__returns>>>('getSyncStatus');
         const [listed] = await srv.run(cds.ql.SELECT.from(Indexer.SyncState_));
         for (const shown of [answered, listed]) {
-            for (const marker of markers) expect(shown, marker).not.toHaveProperty(marker);
+            for (const hidden of ['nodeUrl', ...markers]) expect(shown, hidden).not.toHaveProperty(hidden);
             expect(Number(shown.reindexTargetHeight)).toBe(7);
         }
 
@@ -106,22 +106,25 @@ describe('getSyncStatus', () => {
         const ops = new cds.User({ id: 'ops', roles: ['admin'], attr: {} });
         const [full] = await cds.tx({ user: ops }, () => admin.run(cds.ql.SELECT.from(Admin.SyncState_)));
         expect(full.nodeUrl).toBe('wss://node.example');
-        expect(Number(full.authorBackfillHeight)).toBe(40);
-        expect(full.identifiersBackfilledAt).toBeTruthy();
-        expect(full.authorsBackfilledAt).toBeTruthy();
+        for (const marker of markers) expect(full, marker).not.toHaveProperty(marker);
     });
 
-    it('the text of the last error shows in the SyncState entity only, its time and count in both', async () => {
+    it('the text of the last error shows in the admin service only, its time and count in every answer', async () => {
         await setSyncState(db, {
             syncStatus: 'error', lastError: 'connect ECONNREFUSED 10.0.0.5:9944', lastErrorAt: '2026-12-01T00:00:00.000Z', consecutiveErrors: 3
         });
         const answered = await srv.send<NonNullable<Awaited<typeof Indexer.getSyncStatus.__returns>>>('getSyncStatus');
-        expect(answered).not.toHaveProperty('lastError');
-        expect(answered).toMatchObject({ syncStatus: 'error', consecutiveErrors: 3 });
-        expect(answered.lastErrorAt).toBeTruthy();
-
         const [listed] = await srv.run(cds.ql.SELECT.from(Indexer.SyncState_));
-        expect(listed.lastError).toBe('connect ECONNREFUSED 10.0.0.5:9944');
+        for (const shown of [answered, listed]) {
+            expect(shown).not.toHaveProperty('lastError');
+            expect(shown).toMatchObject({ syncStatus: 'error', consecutiveErrors: 3 });
+            expect(shown.lastErrorAt).toBeTruthy();
+        }
+
+        const admin = await cds.connect.to('NightgateAdminService');
+        const ops = new cds.User({ id: 'ops', roles: ['admin'], attr: {} });
+        const [full] = await cds.tx({ user: ops }, () => admin.run(cds.ql.SELECT.from(Admin.SyncState_)));
+        expect(full.lastError).toBe('connect ECONNREFUSED 10.0.0.5:9944');
     });
 
     it('returns stopped defaults when SyncState is absent', async () => {

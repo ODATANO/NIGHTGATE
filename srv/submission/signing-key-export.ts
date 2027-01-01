@@ -1,5 +1,5 @@
 // Exports a deployed contract's signing key. midnight-js creates it at deploy time, and whoever holds it can update the contract.
-// The key is stored in `ContractSigningKeys` under the account's data key. The export is sealed under a caller-chosen password that `importSigningKeys` can restore.
+// The key is stored in `ContractSigningKeys` under the account's data key. The export is sealed under a caller-chosen password, in the format `importSigningKeys` of a midnight-js private state provider reads.
 
 import cds from '@sap/cds';
 import { decrypt, KeyRing } from '../utils/crypto';
@@ -28,9 +28,7 @@ export interface ContractSigningKeyExport extends SigningKeyExport {
     readonly accountId: string;
 }
 
-/**
- * Exports the signing key of `contractAddress` from the account behind `sessionId`. A key row in the older encryption format is refused until the session is opened once.
- */
+/** Exports the signing key of `contractAddress` from the account behind `sessionId`. */
 export async function exportContractSigningKeyForSession(
     db: Runner,
     ring: KeyRing,

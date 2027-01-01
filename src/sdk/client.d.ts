@@ -55,13 +55,14 @@ export type JobChainStatus = NonNullable<GetJobStatusAnswer['chainStatus']>;
 /** The job that holds an idempotency key. */
 export interface ConflictingJob { jobId: string; status: JobState; chainStatus: JobChainStatus | null }
 
-/** The answer of `getJobStatus`. `result` is what the action returned. */
+/** The answer of `getJobStatus`. `result` is the job result of the action. */
 export type JobStatus = GetJobStatusAnswer;
 
 export type Params = Record<string, string | number | bigint | boolean | Int64Literal | undefined>;
 export type ActionParams = Record<string, unknown>;
 /** The job result, plus the job id. `txId` is a ledger identifier of the transaction, `txHash` the ledger hash explorers show.
- *  The job succeeded, which can be before the chain's verdict: `chainStatus` says how far the chain is. */
+ *  The job succeeded, which can be before the chain's verdict: `chainStatus` says how far the chain is.
+ *  A write action adds what its start answered, such as `deduplicated`, `anchorId` or `envelopeJson`. */
 export type JobResult = Record<string, unknown> & {
     jobId: string; sessionId?: string; txId: string | null; txHash: string | null;
     chainStatus: JobChainStatus | null; blockHeight: string | null; receipt?: Receipt;

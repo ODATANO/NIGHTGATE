@@ -496,7 +496,7 @@ describe('buildRuntimeInfo', () => {
         mockGetDigest.mockImplementation((name: string) => `digest-${name}`);
         mockGetCurrentDigest.mockImplementation((name: string) => `digest-${name}`);
 
-        const info = await buildRuntimeInfo();
+        const info = await buildRuntimeInfo(true);
         expect(info.network).toBe('preprod');
         expect(info.provingMode).toBe('wasm');
         expect(info.contracts).toEqual([
@@ -533,7 +533,7 @@ describe('buildRuntimeInfo', () => {
         mockGetDigest.mockReturnValue('loaded-generation');
         mockGetCurrentDigest.mockReturnValue('recompiled-on-disk');
 
-        const contract = ((await buildRuntimeInfo()).contracts as any[])[0];
+        const contract = ((await buildRuntimeInfo(true)).contracts as any[])[0];
         expect(contract.artifactDigest).toBe('loaded-generation');
         expect(contract.currentDigest).toBe('recompiled-on-disk');
         expect(contract.digestStale).toBe(true);
@@ -547,20 +547,35 @@ describe('buildRuntimeInfo', () => {
         mockGetRegistration.mockReturnValue({ privateStateId: 'ps' });
         mockGetDigest.mockImplementation(() => { throw new Error('Cannot find module ./managed/broken'); });
 
-        const contracts = (await buildRuntimeInfo()).contracts as any[];
+        const contracts = (await buildRuntimeInfo(true)).contracts as any[];
         expect(contracts[0].artifactDigest).toBeNull();
         expect(contracts[0].digestError).toContain('Cannot find module');
     });
 
+    it('tells a caller who is no admin that something failed, without the text of the error', async () => {
+        mockListContracts.mockReturnValue(['broken']);
+        mockGetRegistration.mockReturnValue({ privateStateId: 'ps' });
+        mockGetDigest.mockImplementation(() => { throw new Error('Cannot find module /srv/contracts/managed/broken'); });
+        mockNodeProvider.mockReturnValue({
+            rpc: async () => { throw new Error('connect ECONNREFUSED 10.0.0.5:9944'); },
+            getRuntimeVersion: async () => ({ specName: 'midnight', implName: 'midnight', specVersion: 1000300, implVersion: 0, transactionVersion: 3 })
+        });
+
+        const info = await buildRuntimeInfo(false);
+        mockNodeProvider.mockReturnValue(null);
+        expect((info.contracts as any[])[0]).toMatchObject({ artifactDigest: null, digestError: 'the contract files could not be read' });
+        expect([...(info.node?.errors ?? [])].sort()).toEqual(['midnight_ledgerVersion', 'system_health', 'system_version']);
+    });
+
     it('reports the version of package.json', async () => {
         mockListContracts.mockReturnValue([]);
-        expect((await buildRuntimeInfo()).version).toBe(JSON.parse(readFileSync('package.json', 'utf8')).version);
+        expect((await buildRuntimeInfo(true)).version).toBe(JSON.parse(readFileSync('package.json', 'utf8')).version);
     });
 
     it('reports node null while no crawler runs', async () => {
         mockListContracts.mockReturnValue([]);
         mockNodeProvider.mockReturnValue(null);
-        expect((await buildRuntimeInfo()).node).toBeNull();
+        expect((await buildRuntimeInfo(true)).node).toBeNull();
     });
 
     it('reports the crawler node', async () => {
@@ -569,7 +584,7 @@ describe('buildRuntimeInfo', () => {
             rpc: async (method: string) => ({ system_version: '1.0.400', midnight_ledgerVersion: '8.1.2', system_health: { peers: 3, isSyncing: false } } as Record<string, unknown>)[method],
             getRuntimeVersion: async () => ({ specName: 'midnight', implName: 'midnight', specVersion: 1000300, implVersion: 0, transactionVersion: 3 })
         });
-        expect((await buildRuntimeInfo()).node).toEqual({
+        expect((await buildRuntimeInfo(true)).node).toEqual({
             version: '1.0.400', specName: 'midnight', specVersion: 1000300, transactionVersion: 3,
             ledgerVersion: '8.1.2', peers: 3, isSyncing: false, errors: []
         });

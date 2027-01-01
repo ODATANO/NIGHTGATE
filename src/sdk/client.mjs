@@ -1,5 +1,5 @@
 // HTTP client for a hosted NIGHTGATE server. Each server action is a function here.
-// Write actions run as background jobs and return `{ jobId, status }`. `waitForJob` polls until the job ends.
+// Write actions run as background jobs. A function here starts the job, waits with `waitForJob` and returns the job result.
 
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -34,7 +34,7 @@ export const RETRYABLE_ERROR_CODES = new Set([
 const RETRYABLE_JOB_CODES = new Set([
     // retryable-job-codes:start
     'NETWORK_OR_TIMEOUT', 'POOL_INVALID', 'SPONSOR_DUST_UNAVAILABLE', 'SPONSOR_POLICY_UNAVAILABLE',
-    'SUBMIT_INTENT_TIMEOUT', 'WORKER_ROTATING'
+    'SUBMIT_INTENT_TIMEOUT', 'WALLET_NOT_SYNCED', 'WORKER_ROTATING'
     // retryable-job-codes:end
 ]);
 
@@ -285,9 +285,14 @@ export function connect(opts) {
             started = await callAction(name, body).catch((again) => { throw named(again); });
         }
         if (!started?.jobId) return started;
+        // The start's own fields stay in the answer, such as `anchorId` or `envelopeJson`. Its `status` is the job's state at the start.
+        const { jobId, sessionId, ...own } = started;
+        delete own.status;
         // Use the session id the server returns. Sponsored jobs run under a session the
         // server picks, so the caller cannot know it.
-        return waitForJob({ jobId: started.jobId, sessionId: started.sessionId ?? params.sessionId });
+        const done = await waitForJob({ jobId, sessionId: sessionId ?? params.sessionId });
+        // Where both name a field, the job result is the newer value.
+        return { ...own, ...done };
     }
 
     /** Null for a 404, so a caller can wait for something the index has not seen yet. */

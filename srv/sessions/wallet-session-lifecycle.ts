@@ -109,7 +109,7 @@ export async function executeWalletCommand(raw: unknown, job: BackgroundJob, db:
             sessionId: accountId,
             dustReceiverAddress: command.dustReceiverAddress || undefined
         }, onSubmitIntent));
-        return { ...result, txId: result.txId ?? '' };
+        return { ...result };
     }
     if (command.op === 'deregisterDust') {
         const sponsor = command.sponsorSessionId
@@ -118,7 +118,7 @@ export async function executeWalletCommand(raw: unknown, job: BackgroundJob, db:
         if (sponsor) await ensureFeeSponsorFacade(sponsor, facadeConfig);
         await reportExternalExecution({});
         const result = await withRejectBookkeeping(() => walletDeregisterDustGeneration({ sessionId: accountId, sponsorSessionId: sponsor?.accountId }, onSubmitIntent));
-        return { txId: result.txId ?? '', deregisteredCount: result.deregisteredCount, totalNightUtxos: result.totalNightUtxos, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
+        return { txId: result.txId, deregisteredCount: result.deregisteredCount, totalNightUtxos: result.totalNightUtxos, ...(sponsor ? { feeSponsor: sponsor.sponsorSessionId } : {}) };
     }
     await reportExternalExecution({});
     const result = await withRejectBookkeeping(() => walletTransferToken({

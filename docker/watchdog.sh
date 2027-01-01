@@ -1,5 +1,5 @@
 #!/bin/sh
-# Restarts an unhealthy NIGHTGATE container, which docker only marks. Cron runs it every minute: `* * * * * /root/nightgate-api/watchdog.sh`.
+# Restarts an unhealthy NIGHTGATE container, which docker only marks. Cron runs it every minute: `* * * * * /opt/nightgate/watchdog.sh`.
 # After 3 unhealthy checks it asks the server which check fails. The node: no restart, which would not bring the node back. The crawler: it cycles the crawler.
 # Anything else, no answer, or 3 checks after the cycle: it restarts the container. Never while the host stalls or within NIGHTGATE_WATCHDOG_START_GRACE seconds of the start.
 
@@ -9,8 +9,8 @@ STATE=$RUN/nightgate-watchdog.count
 CYCLED=$RUN/nightgate-watchdog.cycled          # epoch seconds of the last crawler cycle
 NOTED=$RUN/nightgate-watchdog.noted            # the last decision not to restart and how often it was taken in a row
 PASSING=$RUN/nightgate-watchdog.passing        # checks in a row in which every check passed and the container stayed unhealthy
-LOG=${NIGHTGATE_WATCHDOG_LOG:-/root/nightgate-api/watchdog.log}
-GUARD=${NIGHTGATE_HOST_GUARD:-/root/host-guard.sh}
+LOG=${NIGHTGATE_WATCHDOG_LOG:-$(dirname "$0")/watchdog.log}
+GUARD=${NIGHTGATE_HOST_GUARD:-}                        # a command that vetoes a restart: it fails and prints why
 CYCLE_GRACE=${NIGHTGATE_WATCHDOG_CYCLE_GRACE:-900}   # seconds a cycle counts as tried
 START_GRACE=${NIGHTGATE_WATCHDOG_START_GRACE:-900}   # seconds after a start in which no restart happens
 STOP_WAIT=${NIGHTGATE_WATCHDOG_STOP_WAIT:-90}       # seconds a server that still answers gets to save its wallet states

@@ -25,6 +25,8 @@ npm run deploy
 npm start
 ```
 
+`npm run deploy` creates the tables in `db/midnight.db`. Run it once: on SQLite a second run creates every table anew, and the index is gone. After an upgrade use the step in [operations.md](operations.md#schema-upgrades).
+
 `npm start` builds the server and runs it. Started this way the server checks no credentials. It therefore listens on `127.0.0.1` only, and no other machine reaches it. [A server others reach](#a-server-others-reach) shows the other way.
 
 The crawler catches up from block 1 on the first run and resumes afterwards. Block 0 has no events and is not indexed. Once the log shows `Live subscription active`:
@@ -52,10 +54,9 @@ curl -X POST http://localhost:4004/odata/v4/midnight/deriveWalletInfo \
   -d '{ "mnemonic": "word1 word2 ... word24" }'
 ```
 
-Long syncs run under `serve:sync`, which uses the file database and does not restart on file changes:
+A first wallet sync needs several GB of heap. Stop the server of step 1 and start it with `serve:sync`, the same server with a 12 GB heap:
 
 ```bash
-npm run deploy        # first run and after schema changes
 npm run serve:sync
 ```
 
@@ -65,7 +66,7 @@ In a second terminal:
 npm run sync:start
 ```
 
-It calls `connectWallet` and `connectWalletForSigning` and prints the session id. The wallet then syncs in the worker. A first sync takes long and needs several GB of heap. Later runs resume from the saved state. Watch it with `getWalletSyncProgress(sessionId)` until `caughtUp` is true, then:
+It calls `connectWallet` and `connectWalletForSigning` and prints the session id. The wallet then syncs in the worker. A first sync takes long. Later runs resume from the saved state. Watch it with `getWalletSyncProgress(sessionId)` until `caughtUp` is true, then:
 
 ```bash
 curl "http://localhost:4004/odata/v4/midnight/getWalletBalance(sessionId='<session>')"
@@ -89,7 +90,7 @@ curl -X POST http://localhost:4004/odata/v4/midnight/sendToken \
   -d '{ "sessionId": "<session>", "receiverAddress": "mn_addr1...", "amount": "1000000" }'
 ```
 
-The answer is `{ "jobId": "...", "status": "pending" }`. Poll `getJobStatus` until `status` is `succeeded`. `result` holds the `txId`.
+The answer is `{ "jobId": "...", "status": "pending", "deduplicated": false }`. Poll `getJobStatus` until `status` is `succeeded`. `result` holds the `txId`.
 
 ```bash
 curl "http://localhost:4004/odata/v4/midnight/getJobStatus(jobId='<job>',sessionId='<session>')"
@@ -109,7 +110,7 @@ The job's `result` carries `txId`, `txHash` and `contractAddress`. `npm run depl
 
 The contracts are npm dependencies, registered in `cds.requires.nightgate.contracts` with one `{ "package": "..." }` entry each: `@odatano/contract-counter`, `-attestation-vault`, `-attestation-vault-32`, `-token-factory`, `-holder-registry`. `counter` is the example contract of this guide. The development profile also registers `@odatano/contract-shielded-token`, a token the test runs mint. Sources: [NIGHTGATE-CONTRACTS](https://github.com/ODATANO/NIGHTGATE-CONTRACTS).
 
-The packages ship verifier keys and zkir but no prover keys. The first deploy or call of a contract fetches them. `NIGHTGATE_ZK_ASSET_URL` overrides the source. Without outbound access, run `node scripts/fetch-contract-keys.mjs <contract>` once.
+The packages ship verifier keys and zkir but no prover keys. The first deploy or call of a contract fetches them. `NIGHTGATE_ZK_ASSET_URL` overrides the source. For a server that will run without outbound access, run `node scripts/fetch-contract-keys.mjs <contract>` once while the machine is still online.
 
 ## Proving
 
@@ -118,9 +119,10 @@ The packages ship verifier keys and zkir but no prover keys. The first deploy or
 
 ## A server others reach
 
-A server for other machines checks credentials. Run the production profile with basic auth, as the image does:
+A server for other machines checks credentials. Run the production profile with basic auth, as the image does. In that profile the server does not read `.env`, so the first line puts its variables into the shell:
 
 ```bash
+set -a; . ./.env; set +a
 export NODE_ENV=production NIGHTGATE_HTTP_PASSWORD=<password> NIGHTGATE_HTTP_ROLES=admin
 export NIGHTGATE_DB_PATH=db/midnight.db
 CDS_CONFIG="$(node docker/cds-config.mjs)" npm run serve:sync

@@ -38,7 +38,7 @@ vi.mock('@midnightntwrk/compact-js', () => ({
     hashVerifierKey: (vk: Uint8Array) => Buffer.from(vk).toString('hex').padEnd(64, '0')
 }));
 
-import { isWasmProvingMode, buildWasmProofProvider } from '../../srv/midnight/wasm-proof-provider';
+import { buildWasmProofProvider } from '../../srv/midnight/wasm-proof-provider';
 
 beforeEach(() => {
     provingProvider.mockClear();
@@ -46,20 +46,6 @@ beforeEach(() => {
     zkConfigToProvingKeyMaterial.mockClear();
     fallbackLookupKey.mockReset();
     fallbackGetParams.mockClear();
-    vi.stubEnv('NIGHTGATE_PROVING_MODE', undefined);
-});
-
-describe('isWasmProvingMode', () => {
-    it('is false by default and for server', () => {
-        expect(isWasmProvingMode()).toBe(false);
-        vi.stubEnv('NIGHTGATE_PROVING_MODE', 'server');
-        expect(isWasmProvingMode()).toBe(false);
-    });
-
-    it('is true for wasm (case/whitespace tolerant)', () => {
-        vi.stubEnv('NIGHTGATE_PROVING_MODE', ' WASM ');
-        expect(isWasmProvingMode()).toBe(true);
-    });
 });
 
 describe('buildWasmProofProvider', () => {

@@ -1,5 +1,89 @@
 # Changelog
 
+## 0.53.0 - 2027-01-01
+
+`@odatano/nightgate-tx` 0.31.0 ships with it. BREAKING for readers of
+`registerGranteeIdentity`, of a `verifyDocument` that does not match, of
+`SyncState`, of error texts, of one job error code and of a chain table
+read without `$orderby`. `$metadata` changes. No table and no column
+changes, two views do, see Upgrade.
+
+### Breaking
+
+- `registerGranteeIdentity` answers `granteeIdentityId` where it answered
+  `ID`.
+- `verifyDocument` with a hash that does not match answers `payloadHash`,
+  `anchoredTxHash` and `anchoredAt` as null. A document id alone no longer
+  returns the recorded hash and its transaction.
+- `verifyDocument` reads the contract state only for a document that has
+  its contract recorded. `contractAddress` and `contractName` of the call
+  confirm the recorded values and never stand in for them.
+- The indexer service's `SyncState` no longer shows `lastError`. The text
+  is in the admin service's `SyncState`. `lastErrorAt` and
+  `consecutiveErrors` stay in both.
+- The admin service's `SyncState` no longer shows
+  `identifiersBackfilledAt`, `authorBackfillHeight` and
+  `authorsBackfilledAt`. The columns are unused.
+- `getSyncStatus` returns `SyncState`. The type `PublicSyncStatus` is gone
+  from `$metadata`, the fields are the same.
+- A job whose wallet did not reach the chain tip ends with the
+  `errorCode` `WALLET_NOT_SYNCED`, no longer `NETWORK_OR_TIMEOUT`. The code
+  is retryable, nothing was sent.
+- The job results of `registerForDustGeneration` and
+  `deregisterFromDustGeneration` carry `txId: null` when nothing was sent,
+  no longer an empty text.
+- `getRuntimeInfo`: `digestError` and `node.errors` carry the reason of a
+  failure for an admin only. Any other caller gets a fixed text and the
+  names of the failed node calls.
+- `getSponsorPoolStatus`: `lastError` of a wallet that could not be read
+  is the error's text for an admin and a fixed sentence for any other
+  caller.
+- `errorMessage` of a job that failed with `UNKNOWN_ERROR` shows `<url>`
+  in place of a URL.
+- `Blocks`, `Transactions`, `ContractActions` and `BlockStatistics` answer
+  a read without `$orderby` newest first: by `height`, or by `blockHeight`,
+  `indexInBlock` and `actionIndex`, all descending. Such a read was sorted
+  by `ID`.
+
+### Changes
+
+- A read of `ContractActions` by `contractAddress` without `$orderby`
+  reads only the actions of that contract. Sorted by `ID`, PostgreSQL read
+  a large part of the table for the deploy lookup of
+  `@odatano/nightgate-tx` (`contractDeploy`).
+- `@odatano/nightgate-tx`: a write function returns the job result
+  together with what the action answered at its start, such as
+  `deduplicated`, `anchorId`, `attesterId`, `envelopeJson` or
+  `predicateAttestationId`. The job result wins where both name a field.
+- `@odatano/nightgate-tx`: `isRetryable` knows the job code
+  `WALLET_NOT_SYNCED`.
+- `docker/watchdog.sh` writes `watchdog.log` next to the script unless
+  `NIGHTGATE_WATCHDOG_LOG` names a file. `NIGHTGATE_HOST_GUARD` has no
+  default: no command vetoes a restart unless the variable names one.
+- The start no longer drops the indexes that earlier versions replaced.
+  Every database of 0.50.x has dropped them.
+- The model documents what it left open: `sponsorSwap` and
+  `sponsorTransfer` take an offer file or base64, `anchorDocument` marks
+  its optional parameters, a `SchemaSlot` names `kind` and `scale` as
+  numbers.
+- `docs/quickstart.md`: `npm run deploy` runs once, because on SQLite it
+  creates every table anew. The production profile reads no `.env`, the
+  guide loads the file into the shell.
+- `SECURITY.md` says how to report a vulnerability.
+
+### Upgrade
+
+- PostgreSQL: the image rebuilds the two `SyncState` views on its start.
+- SQLite: run `node scripts/apply-schema-delta.mjs` once with the server
+  stopped, see `docs/operations.md`.
+- A watchdog that used the former default of `NIGHTGATE_HOST_GUARD`,
+  `/root/host-guard.sh`, names it in its cron line:
+  `* * * * * NIGHTGATE_HOST_GUARD=/root/host-guard.sh /path/to/watchdog.sh`.
+  Without the variable no guard is asked.
+- The former default of `NIGHTGATE_WATCHDOG_LOG` was
+  `/root/nightgate-api/watchdog.log`. A script in another directory now
+  logs next to itself.
+
 ## 0.52.0 - 2027-01-01
 
 `@odatano/nightgate-tx` 0.30.0 ships with it. BREAKING for readers of a

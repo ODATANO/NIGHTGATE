@@ -226,9 +226,6 @@
         <Property Name="lastError" Type="Edm.String" MaxLength="500"/>
         <Property Name="lastErrorAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="consecutiveErrors" Type="Edm.Int32" DefaultValue="0"/>
-        <Property Name="identifiersBackfilledAt" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Property Name="authorBackfillHeight" Type="Edm.Int64"/>
-        <Property Name="authorsBackfilledAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="reindexTargetHeight" Type="Edm.Int64"/>
       </EntityType>
       <ComplexType Name="ContractCircuitRule">

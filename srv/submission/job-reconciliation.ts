@@ -430,7 +430,7 @@ async function scanBackgroundJobPage(
 ): Promise<{ rows: BackgroundJob[]; cursor: string | undefined }> {
     const select = async (after?: string): Promise<BackgroundJob[]> => {
         const q = SELECT.from(BackgroundJobs).where(after ? { ...where, ID: { '>': after } } : where);
-        // A job stored before both values were kept may carry only one of them.
+        // Either value finds the transaction, and a job can hold only one of them.
         if (announced) q.and('txId is not null or txHash is not null');
         return db.run(q.orderBy('ID asc').limit(SCAN_PAGE_SIZE)) as Promise<BackgroundJob[]>;
     };

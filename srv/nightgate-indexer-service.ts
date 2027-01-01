@@ -23,7 +23,7 @@ import { attachReadLimits } from './utils/runtime-gate';
 import { buildBoardStatus } from './submission/board-status';
 import { receiptPublicKey } from './submission/receipts';
 import {
-    SyncState as PublicSyncState, type PublicSyncStatus, getBoardStatus, getHealth, getLiveness, getMetrics, getReadiness, getReceiptKey, getReorgHistory, getRuntimeInfo,
+    SyncState as PublicSyncState, getBoardStatus, getHealth, getLiveness, getMetrics, getReadiness, getReceiptKey, getReorgHistory, getRuntimeInfo,
     getSyncStatus, getWorkerStatus, pauseCrawler, reindexFromHeight, resumeCrawler
 } from '#cds-models/NightgateIndexerService';
 
@@ -44,7 +44,7 @@ function crawlerReply(running: boolean, message: string): CrawlerReply {
 }
 
 /** What getSyncStatus answers while the row is missing: the defaults of its columns. */
-const NO_SYNC_STATE: PublicSyncStatus = {
+const NO_SYNC_STATE: PublicSyncState = {
     ID: 'SINGLETON', network: null, lastIndexedHeight: 0, lastIndexedHash: null, lastIndexedAt: null, lastDecodedHeight: null,
     lastSupplementedHeight: null, lastFinalizedHeight: 0, lastFinalizedHash: null, chainHeight: 0, syncStatus: 'stopped',
     reorgGeneration: 0, syncProgress: 0, blocksPerSecond: 0, lastErrorAt: null, consecutiveErrors: 0, reindexTargetHeight: null
@@ -78,14 +78,11 @@ export default class NightgateIndexerService extends cds.ApplicationService {
 
         this.on(getSyncStatus, async (req) => {
             if (!checkRateClass('read', 'read', req)) return;
-            // Read through the service's view, which leaves out the markers of the background passes.
+            // Read through the service's view. It leaves out the error text, which can name hosts and paths.
             const syncState = await this.db.run(
                 SELECT.one.from(PublicSyncState).where({ ID: 'SINGLETON' })
             );
-            if (!syncState) return NO_SYNC_STATE;
-            // The raw error text can name hosts and paths, so an anonymous caller does not get it.
-            const { lastError: _withheld, ...answer } = syncState;
-            return answer;
+            return syncState ?? NO_SYNC_STATE;
         });
 
         this.on(getHealth, async (req) => {
@@ -107,7 +104,7 @@ export default class NightgateIndexerService extends cds.ApplicationService {
 
         this.on(getRuntimeInfo, async (req) => {
             if (!checkRateClass('read', 'read', req)) return;
-            return buildRuntimeInfo();
+            return buildRuntimeInfo(Boolean(req.user?.is?.('admin')));
         });
         this.on(getWorkerStatus, async () => buildWorkerStatus());
 

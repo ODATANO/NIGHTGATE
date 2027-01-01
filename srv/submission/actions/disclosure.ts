@@ -249,14 +249,14 @@ export function registerDisclosureActions(ctx: Pick<SubmissionContext, 'srv' | '
             await db.run(UPDATE.entity(GranteeIdentities)
                 .set({ granteeId, bindingKind, modifiedAt: now })
                 .where({ ID: existing.ID }));
-            return { ID: existing.ID, granteeId, bindingKind };
+            return { granteeIdentityId: existing.ID, granteeId, bindingKind };
         }
 
-        const ID = cds.utils.uuid();
+        const granteeIdentityId = cds.utils.uuid();
         await db.run(INSERT.into(GranteeIdentities).entries({
-            ID, userId, granteeId, bindingKind, scope: scopeNorm,
+            ID: granteeIdentityId, userId, granteeId, bindingKind, scope: scopeNorm,
             createdAt: now, modifiedAt: now
         }));
-        return { ID, granteeId, bindingKind };
+        return { granteeIdentityId, granteeId, bindingKind };
     });
 }

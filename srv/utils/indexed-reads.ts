@@ -93,6 +93,22 @@ function baseEntity(served: cds.entity): cds.entity | undefined {
     return base && base.kind === 'entity' ? base as cds.entity : undefined;
 }
 
+/** The columns that place a row in the chain, by database entity. Each list is an index of its table. */
+export const CHAIN_POSITION: Readonly<Record<string, readonly string[]>> = {
+    'midnight.Blocks': ['height'],
+    'midnight.Transactions': ['blockHeight', 'indexInBlock'],
+    'midnight.ContractActions': ['blockHeight', 'indexInBlock', 'actionIndex']
+};
+
+type SortTerm = { ref?: unknown[]; sort?: 'asc' | 'desc'; implicit?: boolean };
+
+/** Sorts a read that names no order by `columns`, newest first. CAP's key order stays behind them. */
+export function sortNewestFirst(select: { orderBy?: SortTerm[] }, columns: readonly string[]): void {
+    // CAP marks the key order it adds to a read with a limit. Sorted by the key alone, a filtered read can walk the whole key index.
+    if (!select.orderBy?.length || !select.orderBy.every(term => term.implicit)) return;
+    select.orderBy.unshift(...columns.map(column => ({ ref: [column], sort: 'desc' as const })));
+}
+
 /** Why the read cannot use an index, or null when it can. A read along a key or an association is narrowed by its path. */
 export function unindexedReason(query: { SELECT?: { from?: unknown; where?: predicate; orderBy?: ordering_term[]; search?: unknown; groupBy?: unknown[]; having?: unknown } }, indexed: ReadonlySet<string>, sortable: ReadonlySet<string> = indexed): string | null {
     const select = query.SELECT;
@@ -110,10 +126,11 @@ export function unindexedReason(query: { SELECT?: { from?: unknown; where?: pred
     return null;
 }
 
-/** Refuses a read of a large table with 400 when its filter or sort would read the whole table. */
+/** Refuses a read of a large table with 400 when its filter or sort would read the whole table. A chain table without a named order answers newest first. */
 export function attachIndexedReads(srv: cds.ApplicationService, entities: readonly string[]): void {
     const indexedOf = new Map<string, Set<string>>();
     const sortableOf = new Map<string, Set<string>>();
+    const positionOf = new Map<string, readonly string[]>();
     for (const name of entities) {
         const served = srv.entities[name];
         const base = served ? baseEntity(served) : undefined;
@@ -121,14 +138,21 @@ export function attachIndexedReads(srv: cds.ApplicationService, entities: readon
         const isServed = (c: string): boolean => Object.keys(served.elements).some(e => e.toLowerCase() === c);
         indexedOf.set(name, new Set([...indexedColumns(base)].filter(isServed)));
         sortableOf.set(name, new Set([...sortableColumns(base)].filter(isServed)));
+        const position = CHAIN_POSITION[base.name];
+        if (position?.every(column => column in served.elements)) positionOf.set(name, position);
     }
     srv.before('READ', [...entities], (req: Request) => {
         const name = String(req.target?.name ?? '').slice(srv.name.length + 1);
         const indexed = indexedOf.get(name);
         if (!indexed) return;
         const sortable = sortableOf.get(name) ?? indexed;
-        const reason = unindexedReason(req.query as Parameters<typeof unindexedReason>[0], indexed, sortable);
-        if (!reason) return;
+        const query = req.query as Parameters<typeof unindexedReason>[0];
+        const reason = unindexedReason(query, indexed, sortable);
+        if (!reason) {
+            const position = positionOf.get(name);
+            if (position && query.SELECT) sortNewestFirst(query.SELECT, position);
+            return;
+        }
         const elements = Object.keys(srv.entities[name].elements);
         const named = (set: ReadonlySet<string>) => [...set].map(c => elements.find(e => e.toLowerCase() === c) ?? c).join(', ');
         return req.reject(new NightgateError('QUERY_NOT_INDEXED', `${name}: ${reason}. Indexed columns: ${named(indexed)}. A sort starts with: ${named(sortable)}`));

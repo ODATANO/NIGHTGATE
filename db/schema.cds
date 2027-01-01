@@ -330,7 +330,7 @@ entity SyncState {
         lastError               : String(500);
         lastErrorAt             : Timestamp;
         consecutiveErrors       : Integer default 0;
-        // No code writes these three. CAP's deploy cannot drop a column, so they stay. Only the admin service shows them.
+        // Unused. CAP's deploy cannot drop a column, so these three stay in the model and no service shows them.
         identifiersBackfilledAt : Timestamp;
         authorBackfillHeight    : Integer64;
         authorsBackfilledAt     : Timestamp;
@@ -417,7 +417,7 @@ entity PrivateStates {
     key contractAddress : String(200);
     key privateStateId  : String(200);
         ciphertext      : LargeString not null;
-        keyScheme       : String(16); // 'dek1'; null = key derived from the viewing key
+        keyScheme       : String(16); // 'dek1'
         createdAt       : Timestamp;
         updatedAt       : Timestamp;
 }
@@ -426,7 +426,7 @@ entity ContractSigningKeys {
     key accountId       : String(200);
     key contractAddress : String(200);
         ciphertext      : LargeString not null;
-        keyScheme       : String(16); // 'dek1'; null = key derived from the viewing key
+        keyScheme       : String(16); // 'dek1'
         createdAt       : Timestamp;
         updatedAt       : Timestamp;
 }

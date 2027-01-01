@@ -20,7 +20,7 @@ import { __resetReconciliationForTests } from './job-reconciliation';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export { declareJobKind, jobKindTraits, kindsWithTrait, __workflowParentKindsForTests, registerBackgroundJobProcessor, kindsWithoutProcessor, registerBackgroundJobReconciliationFinalizer, type BackgroundJobProcessor, type BackgroundJobReconciliationFinalizer } from './job-registry';
-export { type ReconciliationEvidence, WorkflowReconciliationRequiredError, runWithoutAmbientTx, getJobById, dropPendingJobsForClosedSessions, findLatestJob, supersedeQueuedJobs, IDEMPOTENCY_KEY_MAX_LENGTH, IdempotencyKeyInvalidError, IdempotencyConflictError, JobAdmissionBusyError, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
+export { WorkflowReconciliationRequiredError, runWithoutAmbientTx, getJobById, dropPendingJobsForClosedSessions, findLatestJob, supersedeQueuedJobs, IdempotencyKeyInvalidError, IdempotencyConflictError, JobAdmissionBusyError, markJobExternalExecution, markJobBroadcastOn, markJobSubmissionRejectedOn, markJobSubmitted } from './job-store';
 export { recoverInterruptedJobs, BROADCAST_UNCONFIRMED, BROADCAST_NOT_INCLUDED, settleRejectedSponsorAttempts, registerChainOutcomeConfirmer, reconcileBackgroundJobs, refreshSucceededChainOutcomes, confirmChainOutcomesViaIndexer } from './job-reconciliation';
 export { startBackgroundJobProcessor, stopBackgroundJobProcessor, reclaimExpiredLeases, __pollOnceForTests, __dispatchedJobIdsForTests } from './job-scheduler';
 export { REJECTED_ATTEMPT_BOOKKEEPING_PENDING, SponsorAttemptBookkeepingPendingError } from './job-execution-context';

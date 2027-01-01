@@ -783,7 +783,7 @@
         <Property Name="deduplicated" Type="Edm.Boolean"/>
       </ComplexType>
       <ComplexType Name="return_NightgateService_registerGranteeIdentity">
-        <Property Name="ID" Type="Edm.Guid"/>
+        <Property Name="granteeIdentityId" Type="Edm.Guid"/>
         <Property Name="granteeId" Type="Edm.String" MaxLength="512"/>
         <Property Name="bindingKind" Type="Edm.String" MaxLength="20"/>
       </ComplexType>

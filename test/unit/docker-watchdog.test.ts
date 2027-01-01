@@ -242,6 +242,20 @@ describe.skipIf(!hasShell)('docker/watchdog.sh', () => {
         expect(logLines().at(-1)).toContain('the server check fails, restart skipped: load 41 on 8 cores');
     });
 
+    it('logs next to the script when no log file is named, and asks no guard that is not named', async () => {
+        const copy = file('watchdog.sh');
+        fs.copyFileSync(SCRIPT, copy);
+        delete env.NIGHTGATE_WATCHDOG_LOG;
+        delete env.NIGHTGATE_HOST_GUARD;
+        fs.writeFileSync(file('host-guard.sh'), '#!/bin/sh\necho "never asked"\nexit 1\n', { mode: 0o755 });
+        scenario.checks = { ...PASSING, database: false };
+        fs.writeFileSync(file('nightgate-watchdog.count'), '2\n');
+
+        await run('sh', [copy], { env });
+        expect(restarts()).toEqual(['restart -t 90 odatano-nightgate']);
+        expect(logLines().at(-1)).toContain('docker restart -t 90 odatano-nightgate');
+    });
+
     it.skipIf(!hasFlock)('does nothing in a run that starts while another run restarts the container', async () => {
         scenario.checks = { ...PASSING, database: false };
         env.FAKE_RESTART_SECONDS = '5';

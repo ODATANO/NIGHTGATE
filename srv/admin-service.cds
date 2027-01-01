@@ -16,7 +16,7 @@ service NightgateAdminService {
     };
 
     /** Background jobs without their payloads.
-     * This is a database view. An existing database gets it only after `cds deploy` or `scripts/apply-schema-delta.mjs`. */
+     * This is a database view. An existing database gets it from the schema step of an upgrade. */
     @readonly
     entity BackgroundJobs  as
         projection on midnight.BackgroundJobs
@@ -51,9 +51,13 @@ service NightgateAdminService {
         finalizedTxData
     };
 
-    /** The crawler's state as stored. `nodeUrl` names the node the row was created with. No code writes the three backfill markers. */
+    /** The crawler's state with the text of its last error. `nodeUrl` names the node the row was created with. */
     @readonly
-    entity SyncState as projection on midnight.SyncState;
+    entity SyncState as projection on midnight.SyncState excluding {
+        identifiersBackfilledAt,
+        authorBackfillHeight,
+        authorsBackfilledAt
+    };
 
     action invalidateSession(sessionId: UUID) returns {
         sessionId : UUID;

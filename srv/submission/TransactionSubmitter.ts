@@ -2,7 +2,7 @@
 // Only rejects that a fresh build can fix are retried here. Other retries are up to the caller.
 
 import cds from '@sap/cds';
-import { findNightgateError, errorMessage, isJobErrorCode, isNodeRejectCode, type ErrorCode, type JobErrorCode, type NodeRejectCode } from '../utils/errors';
+import { findNightgateError, errorMessage, isJobErrorCode, isNodeRejectCode, messageWithoutUrls, type ErrorCode, type JobErrorCode, type NodeRejectCode } from '../utils/errors';
 import { STALE_TRANSCRIPT_LEDGER_CODE } from '../utils/node-rejects';
 import { classifySubmitFailure } from '../midnight/submit-error-classification';
 import { carriedSubmitFailure } from '../midnight/wallet-worker-protocol';
@@ -547,8 +547,9 @@ export function classifySubmissionError(err: unknown, network: NightgateNetwork,
         return { code: 'CONTRACT_CONFIG_INVALID', message: `${name}: ${message}` };
     }
 
-    // The name of an unknown error goes into the message, never into the code.
-    return { code: 'UNKNOWN_ERROR', message: name && name !== 'Error' ? `${name}: ${message}` : message };
+    // The name of an unknown error goes into the message, never into the code. The caller reads the text, so it names no URL.
+    const text = messageWithoutUrls(message);
+    return { code: 'UNKNOWN_ERROR', message: name && name !== 'Error' ? `${name}: ${text}` : text };
 }
 
 const ZSWAP_INVALID_CODE = '1010/103';
@@ -595,7 +596,7 @@ function classificationFromSubmitFailure(
             return invalidTransaction(nodeCode(ledger), ledger.startsWith('1010/') ? ledger.slice(5) : null, message);
         }
         case 'transport':
-            return { code: 'NETWORK_OR_TIMEOUT', message };
+            return { code: info.ledgerCode === 'wallet-not-synced' ? 'WALLET_NOT_SYNCED' : 'NETWORK_OR_TIMEOUT', message };
         case 'ambiguous':
             // Never rebuilt, because the sent transaction may still land.
             return { code: 'SUBMIT_AMBIGUOUS', message };
@@ -608,7 +609,7 @@ function classificationFromSubmitFailure(
         case 'gas-budget':
             return { code: 'BATCH_GAS_BUDGET_EXCEEDED', message };
         default:
-            return { code: 'UNKNOWN_ERROR', message };
+            return { code: 'UNKNOWN_ERROR', message: messageWithoutUrls(message) };
     }
 }
 

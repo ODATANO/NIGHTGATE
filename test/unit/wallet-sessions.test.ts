@@ -1732,7 +1732,8 @@ describe('wallet session handlers', () => {
                 registeredNightUtxoCount: 3, totalNightUtxoCount: 5,
                 dustBalance: null, unshieldedNight: null
             });
-            expect(result[0].lastError).toContain('timed out');
+            // The text of the error is for an admin. Any other caller learns only that the read failed.
+            expect(result[0].lastError).toBe('the sponsor wallet could not be read');
         });
 
         it('shows the stale balance amount to an admin only', async () => {

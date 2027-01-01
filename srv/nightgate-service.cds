@@ -208,10 +208,10 @@ service NightgateService {
     /** Records a document hash and its public metadata on chain, signed by the session's wallet.
      * The server does not store the document itself. Keeping the bytes at `storageRef` is up to you. */
     action   anchorDocument(payloadHash: Hex64,
-                            contentType: String(100),
-                            size: Integer64,
+                            contentType: String(100), // optional
+                            size: Integer64, // bytes; optional
                             storageRef: String(500),
-                            metadata: LargeString, // JSON
+                            metadata: LargeString, // JSON; optional
                             sessionId: UUID,
                             contractAddress: HexEncoded,
                             contractName: String, // optional, default 'attestation-vault'
@@ -234,8 +234,8 @@ service NightgateService {
         verified       : Boolean not null;
         included       : Boolean not null;
         stateChecked   : Boolean not null; // true = checked against the live contract state
-        anchoredTxHash : Hex64; // null = not anchored yet
-        anchoredAt     : Timestamp;
+        anchoredTxHash : Hex64; // null = not anchored yet, or the given hash does not match
+        anchoredAt     : Timestamp; // null = not anchored yet, or the given hash does not match
         payloadHash    : Hex64; // null = the given hash does not match; the recorded hash
     };
 
@@ -276,7 +276,8 @@ service NightgateService {
         dirs        : array of Boolean;
     }
 
-    /** One slot of the schema a document was prepared with. The comparison circuit recomputes the schema id from the list. */
+    /** One slot of the schema a document was prepared with. The comparison circuit recomputes the schema id from the list.
+     * `kind` and `scale` are the numbers the circuit takes, where a prepared field names its kind as text. */
     type SchemaSlot {
         fieldKey : Hex64;
         @assert.range: [0, 2]
@@ -666,9 +667,9 @@ service NightgateService {
     action   registerGranteeIdentity(bindingInput: String,
                                      scope: String(500) // optional, default a global link
     )                                                                         returns {
-        ID          : UUID;
-        granteeId   : HexEncoded;
-        bindingKind : GranteeBinding;
+        granteeIdentityId : UUID; // the row in GranteeIdentities
+        granteeId         : HexEncoded;
+        bindingKind       : GranteeBinding;
     };
 
     // ---- Contracts ----
@@ -740,8 +741,8 @@ service NightgateService {
     /** Pays the fee for a shielded token swap and submits it.
      * The swap comes as two matching halves, each an offer file (`swapoffer1...`) or base64.
      * Both token types must be allowed for the sponsor, and the server needs `NIGHTGATE_SPONSOR_ALLOW_SWAPS`. */
-    action   sponsorSwap(makerHalfB64: LargeString, // required unless offerId is given
-                         takerHalfB64: LargeString,
+    action   sponsorSwap(makerHalfB64: LargeString, // offer file or base64; required unless offerId is given
+                         takerHalfB64: LargeString, // offer file or base64
                          idempotencyKey: String, // optional
                          offerId: UUID // optional; a posted offer to use as the maker half
     )                                                                         returns {
@@ -753,7 +754,7 @@ service NightgateService {
 
     /** Pays the fee for a plain transfer the caller built and submits it. A shielded transfer hides its terms, so `tokenType` and `amount` are the caller's statement.
      * An unshielded transfer shows them, so both must match the transaction. */
-    action   sponsorTransfer(transferTxB64: LargeString, // base64; bound or unbound
+    action   sponsorTransfer(transferTxB64: LargeString, // offer file or base64; bound or unbound
                              tokenType: Hex64, // the type moved; must be allowed for the caller
                              amount: BigInt, // atoms the recipient receives
                              idempotencyKey: String // optional
@@ -1098,7 +1099,7 @@ service NightgateService {
         caughtUp             : Boolean;
         stale                : Boolean; // the wallet did not answer, the figures are the last known ones
         asOf                 : Timestamp;
-        lastError            : String;
+        lastError            : String; // null = none; why the wallet is behind or was not read, with the error's text for an admin only
     };
 
     /** Estimates the DUST fee of a sendToken without proving or submitting anything. */
@@ -1350,7 +1351,7 @@ service NightgateService {
         jobId               : UUID not null;
         kind                : BackgroundJobKind not null;
         status              : BackgroundJobStatus not null;
-        result              : Map; // null = no result yet; what the action returns
+        result              : Map; // null = no result yet; the job result of the action
         errorCode           : String;
         errorMessage        : LargeString;
         attempt             : Integer not null; // 1 on the first run; each restart that interrupts the job adds 1

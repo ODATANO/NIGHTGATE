@@ -307,7 +307,7 @@ Every error response carries `error.code`. It is a specific code where a client 
 | `SYNC_STATE_NETWORK_MISMATCH` | 503 |  | no | The database is bound to another network than the configured one. |
 | `TOKEN_TYPE_INVALID` | 400 |  | no | The token type or contract address is malformed. |
 | `TX_FAILED` | 409 | yes | no | The transaction landed and failed on chain. |
-| `WALLET_NOT_SYNCED` | 503 |  | yes | The wallet did not reach the chain tip in time; nothing was sent. |
+| `WALLET_NOT_SYNCED` | 503 | yes | yes | The wallet did not reach the chain tip in time; nothing was sent. |
 | `WALLET_SYNCING` | 503 |  | yes | The wallet is still catching up; retry after `Retry-After`. |
 | `WORKER_ROTATING` | 503 | yes | yes | The wallet worker is rotating; retry. |
 | `AGENT_GRANT_SCOPE` |  | yes | no | The agent grant no longer covers what the queued job would do; nothing was executed. |

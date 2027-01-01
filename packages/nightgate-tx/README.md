@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/@odatano/nightgate-tx)](https://www.npmjs.com/package/@odatano/nightgate-tx)
 [![npm downloads](https://img.shields.io/npm/dt/@odatano/nightgate-tx?logo=npm&label=downloads&color=blue)](https://www.npmjs.com/package/@odatano/nightgate-tx)
-[![License](https://img.shields.io/badge/license-Apache--2.0-yellow)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-yellow)](https://github.com/ODATANO/NIGHTGATE/blob/main/LICENSE)
 
 The NIGHTGATE client SDK. `connect()` calls a hosted NIGHTGATE.
 `createTxBuilder()` builds, proves and signs Midnight transactions on your own

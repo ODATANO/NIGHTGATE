@@ -1229,14 +1229,14 @@ describe('verifyDocument', () => {
         });
     });
 
-    test('verified: false when the given hash differs, without looking up the inclusion', async () => {
+    test('verified: false when the given hash differs, without the inclusion lookup and without the recorded transaction', async () => {
         const db = dbAnswering([
             { ID: DOC_ID, payloadHash: VALID_SHA, anchoredTxHash: TX_HASH, anchoredAt: '2026-05-19T12:00:00Z' }
         ]);
         const srv = setupWithoutContract(db);
         const req = fakeRequest({ anchorId: DOC_ID, payloadHash: 'b'.repeat(64) });
         const result: any = await srv.handlers['verifyDocument'](req);
-        expect(result).toMatchObject({ verified: false, included: false, stateChecked: false, payloadHash: null });
+        expect(result).toEqual({ verified: false, included: false, stateChecked: false, anchoredTxHash: null, anchoredAt: null, payloadHash: null });
         expect(db.run).toHaveBeenCalledTimes(1);
     });
 
@@ -1936,11 +1936,12 @@ describe('registerGranteeIdentity', () => {
         expect(req.reject).not.toHaveBeenCalled();
         expect(result.bindingKind).toBe('wallet');
         expect(result.granteeId).toMatch(HEX64_RE);
-        expect(result.ID).toEqual(expect.any(String));
+        expect(result.granteeIdentityId).toEqual(expect.any(String));
+        expect(result).not.toHaveProperty('ID');
 
         const insert = run.mock.calls.map(c => c[0]).find(q => q.INSERT);
         expect(insert.INSERT.entries[0]).toMatchObject({
-            userId: 'u1', granteeId: result.granteeId, bindingKind: 'wallet', scope: null
+            ID: result.granteeIdentityId, userId: 'u1', granteeId: result.granteeId, bindingKind: 'wallet', scope: null
         });
     });
 
@@ -1951,7 +1952,7 @@ describe('registerGranteeIdentity', () => {
         const req = reqWithUser('u1', { bindingInput: PUBKEY });
         const result: any = await srv.handlers['registerGranteeIdentity'](req);
 
-        expect(result.ID).toBe('existing-1');
+        expect(result.granteeIdentityId).toBe('existing-1');
         const queries = run.mock.calls.map(c => c[0]);
         expect(queries.some(q => q.UPDATE)).toBe(true);
         expect(queries.some(q => q.INSERT)).toBe(false);

@@ -75,11 +75,8 @@ AGENTS.md
 
 # Internal planning notes, kept local only
 docs/feature-requests/
-scripts/probe-dust-sync-rate.mjs
-scripts/zz-make-api-sponsors.mjs
 docs/release-*.md
 docs/code-review-*.md
-docs/cap10-upgrade-assessment.md
 .ng-types-probe/
 
 # @odatano/nightgate-tx is GENERATED from this tree by `npm run build:slim`.
@@ -89,14 +86,6 @@ packages/nightgate-tx/srv/
 packages/nightgate-tx/LICENSE
 packages/nightgate-tx/.probe/
 packages/nightgate-tx/example/node_modules/
-scripts/probe-dust-notes.mjs
-scripts/probe-dust-merge.mjs
-scripts/probe-parallel-sponsor.mjs
-scripts/split-night-utxos.mjs
-scripts/probe-single-unbound.mjs
-scripts/probe-parallel-vaults.mjs
-scripts/probe-tx-cost.mjs
-scripts/zz-backings.mjs
 # local experiments (prebuilt unbound txs, probe logs, one-off probes)
 scratch/
 # DB backups taken by hand (e.g. before a wallet-state swap)
@@ -121,7 +110,3 @@ local_docs/
 # wallet pre-sync: seeds in, sync states out
 *.local.json
 presync/
-
-# Local working copies of another tool
-improve.blue/
-plutus-ml-dsa-44/

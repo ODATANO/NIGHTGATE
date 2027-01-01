@@ -497,6 +497,8 @@ describe('classifySubmissionError', () => {
         expect(classifySubmissionError(codedSubmitError('pre-mempool-reject', { ledgerCode: '1010/103' }), 'preprod')).toMatchObject({ code: '1010/103', message: expect.stringMatching(/already spent.*no fee was spent.*build a new half/) });
         expect(classifySubmissionError(new Error('Transaction submission failed <- RpcError: 1010: Invalid Transaction: Custom error: 103'), 'preprod')).toMatchObject({ code: '1010/103', message: expect.stringMatching(/Shielded offer refused/) });
         expect(classifySubmissionError(codedSubmitError('transport'), 'preprod')).toMatchObject({ code: 'NETWORK_OR_TIMEOUT' });
+        expect(classifySubmissionError(codedSubmitError('transport', { ledgerCode: 'not-sent' }), 'preprod')).toMatchObject({ code: 'NETWORK_OR_TIMEOUT' });
+        expect(classifySubmissionError(codedSubmitError('transport', { ledgerCode: 'wallet-not-synced' }), 'preprod')).toMatchObject({ code: 'WALLET_NOT_SYNCED' });
         // Ambiguous is NOT retried by rebuilding: the identifier may land.
         expect(classifySubmissionError(codedSubmitError('ambiguous', {}, 'submit watch timed out after 60000ms'), 'preprod')).toMatchObject({ code: 'SUBMIT_AMBIGUOUS' });
         expect(classifySubmissionError(codedSubmitError('landed-not-applied'), 'preprod')).toMatchObject({ code: 'TX_FAILED' });
@@ -793,6 +795,11 @@ describe('classifySubmissionError: job codes from coded errors', () => {
         expect(classifySubmissionError(new TypeError('x is not a function'), 'preprod')).toEqual({ code: 'UNKNOWN_ERROR', message: 'TypeError: x is not a function' });
         expect(classifySubmissionError(new Error('something exotic'), 'preprod')).toEqual({ code: 'UNKNOWN_ERROR', message: 'something exotic' });
         expect(classifySubmissionError(Object.assign(new Error('a text of another library'), { code: 'E_WHATEVER' }), 'preprod').code).toBe('UNKNOWN_ERROR');
+        // The text of an unknown error reaches the caller, so a URL in it is replaced.
+        expect(classifySubmissionError(new Error('bad answer of https://indexer.internal:8088/api/v3/graphql?key=abc (500)'), 'preprod'))
+            .toEqual({ code: 'UNKNOWN_ERROR', message: 'bad answer of <url> (500)' });
+        expect(classifySubmissionError(codedSubmitError('internal', {}, 'bad answer of wss://node.internal:9944'), 'preprod'))
+            .toEqual({ code: 'UNKNOWN_ERROR', message: 'bad answer of <url>' });
         // The worker client names an error after its job code.
         const rotated = Object.assign(new Error('wallet-worker rotated with in-flight calls'), { name: 'WORKER_ROTATED' });
         expect(classifySubmissionError(rotated, 'preprod')).toEqual({ code: 'WORKER_ROTATED', message: 'wallet-worker rotated with in-flight calls' });

@@ -427,8 +427,9 @@ export async function buildMetricsText(db: DbRunner): Promise<string> {
 }
 
 /** Version, network, proving mode, the crawler's node and a hash of each contract's compiled files.
- *  The hashes show why writes are refused after contract files changed on disk. */
-export async function buildRuntimeInfo(): Promise<Answer<typeof getRuntimeInfo>> {
+ *  The hashes show why writes are refused after contract files changed on disk.
+ *  Error texts can name hosts and paths, so only an admin gets them. */
+export async function buildRuntimeInfo(admin: boolean): Promise<Answer<typeof getRuntimeInfo>> {
     const config = getNightgateConfig();
     const topology = getRuntimeTopology(config);
 
@@ -444,7 +445,7 @@ export async function buildRuntimeInfo(): Promise<Answer<typeof getRuntimeInfo>>
             artifactDigest = getArtifactGenerationDigest(name);
             currentDigest = getCurrentArtifactDigest(name);
         } catch (err) {
-            digestError = errorMessage(err);
+            digestError = admin ? errorMessage(err) : 'the contract files could not be read';
         }
         return {
             name,
@@ -470,7 +471,7 @@ export async function buildRuntimeInfo(): Promise<Answer<typeof getRuntimeInfo>>
         runtimeMode: topology.runtimeMode,
         databaseKind: topology.databaseKind,
         uptime: Math.floor((Date.now() - processStartTime) / 1000),
-        node: provider ? await readNodeInfo(provider) : null,
+        node: provider ? await readNodeInfo(provider, admin) : null,
         contracts
     };
 }

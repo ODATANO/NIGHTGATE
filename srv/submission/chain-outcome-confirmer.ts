@@ -64,7 +64,7 @@ interface IndexedTxSlice {
     failedSegments: number[];
 }
 
-/** What a job knows of its transaction. A job stored before both were kept may carry only one of them. */
+/** What a job knows of its transaction. Either value finds it, and a job can hold only one of them. */
 export interface TxRef { txId?: string | null; txHash?: string | null }
 
 /**

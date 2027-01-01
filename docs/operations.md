@@ -9,7 +9,7 @@ Running, monitoring, upgrading and recovering NIGHTGATE. Configuration keys: [re
 | `npm run dev` | `cds watch` with a 12 GB heap. For code changes only. Needs `@sap/cds-dk` installed globally |
 | `npm run serve:sync` | `cds-serve` with a 12 GB heap, no watch. Use it for long syncs and e2e lanes |
 | `npm run serve` | Plain `cds-serve` |
-| `npm run deploy` | Deploys the model to the configured database, `db/midnight.db` by default |
+| `npm run deploy` | Deploys the model to the configured database, `db/midnight.db` by default. On SQLite it creates every table anew, so it is the step for an empty database only |
 | `npm run sync:start` | `connectWallet` and `connectWalletForSigning` against `localhost:4004`, keys from `.env` |
 | `npm run sync:probe` | Probes the local indexer on `localhost:8088` |
 | `npm run check:server` | Health, readiness and sponsor state of a running server. Optional URL argument, sponsor via `NIGHTGATE_SPONSOR_SESSION_ID` |
@@ -25,7 +25,7 @@ Operator tools, run with `node` from the repository root, or in the image with t
 
 ## Environment
 
-`.env` in the repo root is read by CDS and by the scripts. Template: [.env.example](../.env.example).
+`.env` in the repo root is read by the scripts and by the server in the development profile. With `NODE_ENV=production` the server reads only the variables of its process. Template: [.env.example](../.env.example).
 
 ```env
 NIGHTGATE_NETWORK=mainnet

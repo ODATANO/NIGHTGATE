@@ -28,7 +28,7 @@
       <EntityContainer Name="EntityContainer">
         <EntitySet Name="SyncState" EntityType="NightgateIndexerService.SyncState"/>
         <EntitySet Name="ReorgLog" EntityType="NightgateIndexerService.ReorgLog"/>
-        <FunctionImport Name="getSyncStatus" Function="NightgateIndexerService.getSyncStatus"/>
+        <FunctionImport Name="getSyncStatus" Function="NightgateIndexerService.getSyncStatus" EntitySet="SyncState"/>
         <FunctionImport Name="getHealth" Function="NightgateIndexerService.getHealth"/>
         <FunctionImport Name="getReorgHistory" Function="NightgateIndexerService.getReorgHistory" EntitySet="ReorgLog"/>
         <FunctionImport Name="getLiveness" Function="NightgateIndexerService.getLiveness"/>
@@ -60,7 +60,6 @@
         <Property Name="reorgGeneration" Type="Edm.Int64" DefaultValue="0"/>
         <Property Name="syncProgress" Type="Edm.Decimal" Precision="5" Scale="2" DefaultValue="0"/>
         <Property Name="blocksPerSecond" Type="Edm.Decimal" Precision="10" Scale="2" DefaultValue="0"/>
-        <Property Name="lastError" Type="Edm.String" MaxLength="500"/>
         <Property Name="lastErrorAt" Type="Edm.DateTimeOffset" Precision="7"/>
         <Property Name="consecutiveErrors" Type="Edm.Int32" DefaultValue="0"/>
         <Property Name="reindexTargetHeight" Type="Edm.Int64"/>
@@ -82,25 +81,6 @@
         <Property Name="blocksReIndexed" Type="Edm.Int32" DefaultValue="0"/>
         <Property Name="status" Type="Edm.String" MaxLength="20"/>
       </EntityType>
-      <ComplexType Name="PublicSyncStatus">
-        <Property Name="ID" Type="Edm.String" MaxLength="10" DefaultValue="SINGLETON"/>
-        <Property Name="network" Type="Edm.String" MaxLength="32"/>
-        <Property Name="lastIndexedHeight" Type="Edm.Int64" DefaultValue="0"/>
-        <Property Name="lastIndexedHash" Type="Edm.String" MaxLength="512"/>
-        <Property Name="lastIndexedAt" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Property Name="lastDecodedHeight" Type="Edm.Int64"/>
-        <Property Name="lastSupplementedHeight" Type="Edm.Int64"/>
-        <Property Name="lastFinalizedHeight" Type="Edm.Int64" DefaultValue="0"/>
-        <Property Name="lastFinalizedHash" Type="Edm.String" MaxLength="512"/>
-        <Property Name="chainHeight" Type="Edm.Int64" DefaultValue="0"/>
-        <Property Name="syncStatus" Type="Edm.String" MaxLength="20" DefaultValue="stopped"/>
-        <Property Name="reorgGeneration" Type="Edm.Int64" DefaultValue="0"/>
-        <Property Name="syncProgress" Type="Edm.Decimal" Precision="5" Scale="2" DefaultValue="0"/>
-        <Property Name="blocksPerSecond" Type="Edm.Decimal" Precision="10" Scale="2" DefaultValue="0"/>
-        <Property Name="lastErrorAt" Type="Edm.DateTimeOffset" Precision="7"/>
-        <Property Name="consecutiveErrors" Type="Edm.Int32" DefaultValue="0"/>
-        <Property Name="reindexTargetHeight" Type="Edm.Int64"/>
-      </ComplexType>
       <ComplexType Name="return_NightgateIndexerService_getHealth">
         <Property Name="status" Type="Edm.String"/>
         <Property Name="chainHeight" Type="Edm.Int64"/>
@@ -241,7 +221,7 @@
       </ComplexType>
       <TypeDefinition Name="CrawlerActionStatus" UnderlyingType="Edm.String"/>
       <Function Name="getSyncStatus" IsBound="false" IsComposable="false">
-        <ReturnType Type="NightgateIndexerService.PublicSyncStatus"/>
+        <ReturnType Type="NightgateIndexerService.SyncState"/>
       </Function>
       <Function Name="getHealth" IsBound="false" IsComposable="false">
         <ReturnType Type="NightgateIndexerService.return_NightgateIndexerService_getHealth"/>
@@ -424,64 +404,6 @@
             <Record Type="Validation.AllowedValue">
               <Annotation Term="Core.SymbolicName" String="failed"/>
               <PropertyValue Property="Value" String="failed"/>
-            </Record>
-          </Collection>
-        </Annotation>
-      </Annotations>
-      <Annotations Target="NightgateIndexerService.PublicSyncStatus/network">
-        <Annotation Term="Validation.AllowedValues">
-          <Collection>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="preview"/>
-              <PropertyValue Property="Value" String="preview"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="preprod"/>
-              <PropertyValue Property="Value" String="preprod"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="mainnet"/>
-              <PropertyValue Property="Value" String="mainnet"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="stagenet"/>
-              <PropertyValue Property="Value" String="stagenet"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="undeployed"/>
-              <PropertyValue Property="Value" String="undeployed"/>
-            </Record>
-          </Collection>
-        </Annotation>
-      </Annotations>
-      <Annotations Target="NightgateIndexerService.PublicSyncStatus/lastIndexedHeight">
-        <Annotation Term="Common.Label" String="Last Indexed Height"/>
-      </Annotations>
-      <Annotations Target="NightgateIndexerService.PublicSyncStatus/lastIndexedHash">
-        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
-      </Annotations>
-      <Annotations Target="NightgateIndexerService.PublicSyncStatus/lastFinalizedHash">
-        <Annotation Term="Validation.Pattern" String="^(0[xX])?[0-9a-fA-F]*$"/>
-      </Annotations>
-      <Annotations Target="NightgateIndexerService.PublicSyncStatus/syncStatus">
-        <Annotation Term="Common.Label" String="Sync Status"/>
-        <Annotation Term="Validation.AllowedValues">
-          <Collection>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="syncing"/>
-              <PropertyValue Property="Value" String="syncing"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="synced"/>
-              <PropertyValue Property="Value" String="synced"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="error"/>
-              <PropertyValue Property="Value" String="error"/>
-            </Record>
-            <Record Type="Validation.AllowedValue">
-              <Annotation Term="Core.SymbolicName" String="stopped"/>
-              <PropertyValue Property="Value" String="stopped"/>
             </Record>
           </Collection>
         </Annotation>

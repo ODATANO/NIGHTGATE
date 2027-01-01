@@ -76,7 +76,7 @@ export const ERROR_CODES = {
     SYNC_STATE_NETWORK_MISMATCH: { status: 503, doc: 'The database is bound to another network than the configured one.' },
     TOKEN_TYPE_INVALID: { status: 400, doc: 'The token type or contract address is malformed.' },
     TX_FAILED: { status: 409, job: true, doc: 'The transaction landed and failed on chain.' },
-    WALLET_NOT_SYNCED: { status: 503, retryable: true, doc: 'The wallet did not reach the chain tip in time; nothing was sent.' },
+    WALLET_NOT_SYNCED: { status: 503, retryable: true, job: true, doc: 'The wallet did not reach the chain tip in time; nothing was sent.' },
     WALLET_SYNCING: { status: 503, retryable: true, doc: 'The wallet is still catching up; retry after `Retry-After`.' },
     WORKER_ROTATING: { status: 503, retryable: true, job: true, doc: 'The wallet worker is rotating; retry.' },
 

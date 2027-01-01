@@ -447,6 +447,8 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
         // So each sponsor read gets its own timeout.
         const perSponsorTimeoutMs = configMs('NIGHTGATE_SPONSOR_STATUS_TIMEOUT_MS');
         const noAnswer = () => new Error(`sponsor status read did not answer within ${perSponsorTimeoutMs}ms (facade still warming up?)`);
+        // The text of a caught error can name hosts and paths, so only an admin gets it.
+        const reasonOf = (err: unknown) => isAdmin ? errorMessage(err) : 'the sponsor wallet could not be read';
 
         // A busy worker must not make the pool look empty. In that case the last known dust
         // figures are returned instead, marked stale and not usable.
@@ -528,7 +530,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
                     lastError: gate.reason
                 };
             } catch (err) {
-                const msg = errorMessage(err);
+                const msg = reasonOf(err);
                 return lastKnown(sessionId, msg) ?? {
                     ...unusable(sessionId, msg),
                     caughtUp: syncGateReading(walletGetSyncProgress(sess.accountId)).caughtUp
@@ -547,7 +549,7 @@ export function registerWalletSessionHandlers(srv: cds.ApplicationService, db: D
                 try {
                     rows[index] = await withTimeout(readSponsor(id), perSponsorTimeoutMs, noAnswer);
                 } catch (err) {
-                    const msg = errorMessage(err);
+                    const msg = reasonOf(err);
                     rows[index] = lastKnown(id, msg) ?? unusable(id, msg);
                 }
             }

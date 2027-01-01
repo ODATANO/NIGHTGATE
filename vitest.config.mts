@@ -39,7 +39,7 @@ export default defineConfig({
             // The sources and their compiled .js twins: cds.test() boots the services through Node's require,
             // so that execution shows only on the .js. The v8 provider maps it back through the sourcemaps.
             include: ['srv/**/*.ts', 'srv/**/*.js'],
-            exclude: ['srv/**/*.d.ts', 'srv/**/index.{ts,js}', 'srv/types/**', 'srv/**/*.js.map']
+            exclude: ['srv/**/*.d.ts', 'srv/**/index.{ts,js}', 'srv/**/*.js.map']
         }
     }
 });

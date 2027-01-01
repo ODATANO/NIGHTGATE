@@ -15,6 +15,7 @@ service NightgateIndexerService {
         projection on midnight.SyncState
         excluding {
             nodeUrl,
+            lastError,
             identifiersBackfilledAt,
             authorBackfillHeight,
             authorsBackfilledAt
@@ -24,14 +25,9 @@ service NightgateIndexerService {
     @requires: 'authenticated-user'
     entity ReorgLog  as projection on midnight.ReorgLog;
 
-    /** The crawler's state for anonymous callers. The text of the last error needs the SyncState entity. */
-    type PublicSyncStatus : projection on SyncState excluding {
-        lastError
-    };
-
-    // Public probe. Holds no secrets and no per-user data.
+    // Public probe. Holds no secrets and no per-user data. The text of the last error is in the admin service.
     @requires: 'any'
-    function getSyncStatus()                      returns PublicSyncStatus;
+    function getSyncStatus()                      returns SyncState;
 
     // Public probe. Holds no secrets and no per-user data.
     @requires: 'any'
@@ -133,14 +129,14 @@ service NightgateIndexerService {
             ledgerVersion      : String;
             peers              : Integer;
             isSyncing          : Boolean;
-            errors             : array of String;
+            errors             : array of String; // the node calls that failed; an admin also gets each reason
         };
         contracts    : array of {
             name           : String;
             artifactDigest : HexEncoded;
             currentDigest  : HexEncoded;
             digestStale    : Boolean;
-            digestError    : String;
+            digestError    : String; // null = both hashes were read; the reason for an admin, a fixed text for any other caller
             package        : String;
             version        : String;
             slotWidth      : Integer;

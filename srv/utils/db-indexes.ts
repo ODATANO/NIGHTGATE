@@ -13,8 +13,6 @@ export interface IndexSpec {
     unique?: boolean;
     /** The rows the index holds, as a condition. Without it every row. */
     where?: string;
-    /** Older indexes this one stands for. They are dropped once it exists. */
-    replaces?: readonly string[];
 }
 
 export const NIGHTGATE_INDEXES: readonly IndexSpec[] = [
@@ -24,10 +22,10 @@ export const NIGHTGATE_INDEXES: readonly IndexSpec[] = [
     { name: 'ng_blocks_createdat_desc', table: 'midnight_Blocks', columns: ['createdAt DESC'], postgres: 'createdAt DESC NULLS LAST' },
     // Chain order: blockHeight, indexInBlock, then the row's own index. Read forwards such an index gives the newest
     // rows first, read backwards the oldest.
-    { name: 'ng_transactions_position', table: 'midnight_Transactions', columns: ['blockHeight DESC', 'indexInBlock DESC'], replaces: ['ng_transactions_createdat_desc'] },
-    { name: 'ng_transactions_type_position', table: 'midnight_Transactions', columns: ['txType', 'blockHeight DESC', 'indexInBlock DESC'], replaces: ['ng_transactions_type_createdat'] },
-    { name: 'ng_contractactions_position', table: 'midnight_ContractActions', columns: ['blockHeight DESC', 'indexInBlock DESC', 'actionIndex DESC'], replaces: ['ng_contractactions_createdat_desc'] },
-    { name: 'ng_transactions_hash_position', table: 'midnight_Transactions', columns: ['extrinsicHash', 'blockHeight DESC', 'indexInBlock DESC'], replaces: ['ng_transactions_hash_createdat'] },
+    { name: 'ng_transactions_position', table: 'midnight_Transactions', columns: ['blockHeight DESC', 'indexInBlock DESC'] },
+    { name: 'ng_transactions_type_position', table: 'midnight_Transactions', columns: ['txType', 'blockHeight DESC', 'indexInBlock DESC'] },
+    { name: 'ng_contractactions_position', table: 'midnight_ContractActions', columns: ['blockHeight DESC', 'indexInBlock DESC', 'actionIndex DESC'] },
+    { name: 'ng_transactions_hash_position', table: 'midnight_Transactions', columns: ['extrinsicHash', 'blockHeight DESC', 'indexInBlock DESC'] },
     { name: 'ng_transactions_ledgerhash', table: 'midnight_Transactions', columns: ['txHash'] },
     { name: 'ng_transactions_block', table: 'midnight_Transactions', columns: ['block_ID'] },
     { name: 'ng_transactions_sender', table: 'midnight_Transactions', columns: ['senderAddress'] },
@@ -41,15 +39,15 @@ export const NIGHTGATE_INDEXES: readonly IndexSpec[] = [
     { name: 'ng_contractbalances_action', table: 'midnight_ContractBalances', columns: ['contractAction_ID'] },
     { name: 'ng_zswapledgerevents_tx', table: 'midnight_ZswapLedgerEvents', columns: ['transaction_ID'] },
     { name: 'ng_dustledgerevents_tx', table: 'midnight_DustLedgerEvents', columns: ['transaction_ID'] },
-    { name: 'ng_contractactions_address_position', table: 'midnight_ContractActions', columns: ['contractAddress', 'blockHeight DESC', 'indexInBlock DESC', 'actionIndex DESC'], replaces: ['ng_contractactions_address_createdat'] },
+    { name: 'ng_contractactions_address_position', table: 'midnight_ContractActions', columns: ['contractAddress', 'blockHeight DESC', 'indexInBlock DESC', 'actionIndex DESC'] },
     { name: 'ng_contractactions_tx', table: 'midnight_ContractActions', columns: ['transaction_ID'] },
-    { name: 'ng_unshieldedutxos_owner_position', table: 'midnight_UnshieldedUtxos', columns: ['owner', 'blockHeight DESC', 'indexInBlock DESC', 'outputIndex DESC'], replaces: ['ng_unshieldedutxos_owner_createdat'] },
-    { name: 'ng_unshieldedutxos_spent_position', table: 'midnight_UnshieldedUtxos', columns: ['spentAtTransaction_ID', 'blockHeight DESC', 'indexInBlock DESC', 'outputIndex DESC'], replaces: ['ng_unshieldedutxos_spent_createdat'] },
+    { name: 'ng_unshieldedutxos_owner_position', table: 'midnight_UnshieldedUtxos', columns: ['owner', 'blockHeight DESC', 'indexInBlock DESC', 'outputIndex DESC'] },
+    { name: 'ng_unshieldedutxos_spent_position', table: 'midnight_UnshieldedUtxos', columns: ['spentAtTransaction_ID', 'blockHeight DESC', 'indexInBlock DESC', 'outputIndex DESC'] },
     // PostgreSQL takes no order from an index whose first column is only compared with NULL, so the unspent rows get their own.
     { name: 'ng_unshieldedutxos_unspent_position', table: 'midnight_UnshieldedUtxos', columns: ['blockHeight DESC', 'indexInBlock DESC', 'outputIndex DESC'], where: 'spentAtTransaction_ID IS NULL' },
     { name: 'ng_nightbalances_balance_desc', table: 'midnight_NightBalances', columns: ['balance DESC'], postgres: 'balance DESC NULLS LAST' },
     { name: 'ng_unshieldedutxos_created', table: 'midnight_UnshieldedUtxos', columns: ['createdAtTransaction_ID'] },
-    { name: 'ng_pendingsubmissions_txid', table: 'midnight_PendingSubmissions', columns: ['txId'], replaces: ['ng_pendingsubmissions_txhash'] },
+    { name: 'ng_pendingsubmissions_txid', table: 'midnight_PendingSubmissions', columns: ['txId'] },
     { name: 'ng_backgroundjobs_status', table: 'midnight_BackgroundJobs', columns: ['status', 'kind'] },
     { name: 'ng_backgroundjobs_parent', table: 'midnight_BackgroundJobs', columns: ['parentJobId'] },
     { name: 'ng_backgroundjobs_grant', table: 'midnight_BackgroundJobs', columns: ['grantId', 'queuedAt'] }
@@ -61,8 +59,7 @@ export function indexStatement(spec: IndexSpec, kind?: string): string {
     return `CREATE ${spec.unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS ${spec.name} ON ${spec.table} (${columns})${spec.where ? ` WHERE ${spec.where}` : ''}`;
 }
 
-/** Creates every missing index. `kind` is the CAP database kind.
- *  A failing index is logged and skipped, and the older indexes it replaces stay. */
+/** Creates every missing index. `kind` is the CAP database kind. A failing index is logged and skipped. */
 export async function ensureIndexes(
     db: DbRunner,
     kind: string | undefined,
@@ -77,14 +74,6 @@ export async function ensureIndexes(
         } catch (err) {
             warn(`index ${spec.name} on ${spec.table} not created: ${errorMessage(err)}` +
                 (spec.unique ? ` (duplicate ${spec.columns.join(', ')} values in ${spec.table}?)` : ''));
-            continue;
-        }
-        for (const older of spec.replaces ?? []) {
-            try {
-                await db.run(`DROP INDEX IF EXISTS ${older}`);
-            } catch (err) {
-                warn(`index ${older} not dropped: ${errorMessage(err)}`);
-            }
         }
     }
     return created;

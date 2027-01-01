@@ -30,12 +30,10 @@ npm-debug.log*
 # local experiments (see .gitignore)
 scratch
 OPERATIONS.local.md
-# never part of the image: the generated client package, CI definitions
-# and local one-off scripts
+# never part of the image: the generated client package and CI definitions
 packages
 .github
-scripts/zz-*
-# local notes, agent files, wallet files and one-off probes (all gitignored) stay out of every image
+# local notes, agent files and wallet files (all gitignored) stay out of every image
 local_docs
 .claude
 .vscode
@@ -45,10 +43,4 @@ AGENTS.md
 **/*.local.md
 **/*.local.json
 presync
-scripts/probe-*.mjs
-!scripts/probe-indexer.mjs
-scripts/split-night-utxos.mjs
 .ng-types-probe
-# local working copies of another tool
-**/improve.blue
-plutus-ml-dsa-44

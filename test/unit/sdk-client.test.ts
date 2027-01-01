@@ -217,6 +217,19 @@ describe('connect: jobs', () => {
         expect(pollOf(calls[1])).toBe("(jobId='j1',sessionId='s1',waitMs=20000)");
     });
 
+    test('a write action keeps what its start answered, and the job result wins where both name a field', async () => {
+        const { connect } = await importClient();
+        const { fn } = fakeFetch([
+            { body: { jobId: 'j1', status: 'pending', deduplicated: false, anchorId: 'd1', attesterId: 'aa', payloadHash: 'start', envelopeJson: '{"v":1}' } },
+            { body: { status: 'succeeded', result: { txId: '00ab', payloadHash: 'result' } } }
+        ]);
+        const ng = connect({ baseUrl: 'https://ng.example', fetchFn: fn as any, pollMs: 1 });
+        const out = await ng.attestAgentOutput({ agentId: 'a', sessionId: 's1', contractAddress: 'c' });
+        expect(out).toMatchObject({ jobId: 'j1', sessionId: 's1', txId: '00ab', deduplicated: false, anchorId: 'd1', attesterId: 'aa', envelopeJson: '{"v":1}', payloadHash: 'result' });
+        // The state of the job at its start says nothing about the finished job.
+        expect(out).not.toHaveProperty('status');
+    });
+
     test('sponsorFinalized polls under the SPONSOR session the server returns', async () => {
         const { connect } = await importClient();
         const { fn, calls } = fakeFetch([

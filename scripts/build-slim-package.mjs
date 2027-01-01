@@ -83,8 +83,6 @@ const FILES = [
     { path: 'srv/utils/errors.d.ts', buildOutput: true },
     { path: 'src/shared/error-message.mjs', buildOutput: true },
     { path: 'src/shared/error-message.d.mts', buildOutput: true },
-    { path: 'srv/midnight/runtime-config.js', buildOutput: true },
-    { path: 'srv/midnight/runtime-config.d.ts', buildOutput: true },
     { path: 'srv/midnight/wasm-proof-provider.js', buildOutput: true },
     { path: 'srv/midnight/wasm-proof-provider.d.ts', buildOutput: true },
     { path: 'srv/midnight/transaction-shapes.js', buildOutput: true },

@@ -111,18 +111,16 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
         if (!doc) return req.reject(404, `Document ${anchorId} not found`);
 
         // The stored contract and network win. Otherwise another contract that attests the same
-        // public hash could verify this document. Old rows without them use the caller's values.
+        // public hash could verify this document.
         const recordedContract: string | null = doc.contractAddress ?? null;
         if (recordedContract && contractAddress
             && contractAddress.toLowerCase() !== recordedContract.toLowerCase()) {
             return req.reject(400, 'contractAddress does not match the vault this document was anchored in');
         }
-        const effectiveContract = recordedContract ?? contractAddress;
         const recordedArtifact: string | null = doc.contractName ?? null;
         if (recordedArtifact && contractName && contractName !== recordedArtifact) {
             return req.reject(400, 'contractName does not match the artifact this document was anchored with');
         }
-        const effectiveArtifact = recordedArtifact ?? contractName;
         const recordedNetwork = isNightgateNetwork(doc.network) ? doc.network : undefined;
 
         const hashMatches = doc.payloadHash?.toLowerCase() === payloadHash.toLowerCase();
@@ -135,10 +133,10 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
         let current = false;
         if (anchoredOk && hashMatches) {
             included = await landedOnChain(db, doc.anchoredTxHash);
-            if (effectiveContract && doc.attesterId && liveProviderConfigured(recordedNetwork)) {
+            if (recordedContract && doc.attesterId && liveProviderConfigured(recordedNetwork)) {
                 const attesterId = doc.attesterId;
                 const reading = await runVerify(req, () => verifyDocumentViaState(
-                    effectiveContract, attesterId, doc.payloadHash, effectiveArtifact, recordedNetwork,
+                    recordedContract, attesterId, doc.payloadHash, recordedArtifact, recordedNetwork,
                     doc.artifactDigest ?? null));
                 stateChecked = reading !== null;
                 current = reading === true;
@@ -149,9 +147,9 @@ export function registerDocumentActions(ctx: Pick<SubmissionContext, 'srv' | 'db
             verified: hashMatches && anchoredOk && stateChecked && current,
             included,
             stateChecked,
-            anchoredTxHash: doc.anchoredTxHash ?? null,
-            anchoredAt: doc.anchoredAt ?? null,
-            // Only returned on a match, so a document id alone does not reveal the hash.
+            // Only returned on a match, so a document id alone reveals neither the hash nor its transaction.
+            anchoredTxHash: hashMatches ? doc.anchoredTxHash ?? null : null,
+            anchoredAt: hashMatches ? doc.anchoredAt ?? null : null,
             payloadHash: hashMatches ? doc.payloadHash ?? null : null
         };
     });

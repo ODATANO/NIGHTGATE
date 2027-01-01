@@ -22,14 +22,6 @@ describe('db-indexes', () => {
         expect(names).toEqual(NIGHTGATE_INDEXES.map(i => i.name).sort());
     });
 
-    it('the createdAt index of ContractActions gives way to the position index', async () => {
-        await db.run('DROP INDEX IF EXISTS ng_contractactions_address_position');
-        await db.run('CREATE INDEX IF NOT EXISTS ng_contractactions_address_createdat ON midnight_ContractActions (contractAddress, createdAt)');
-        await ensureIndexes(db, 'sqlite');
-        const names = (await db.run("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'ng_contractactions_address%'")).map((r: any) => r.name);
-        expect(names).toEqual(['ng_contractactions_address_position']);
-    });
-
     it('the index of the unspent UTXOs holds only those rows', async () => {
         const [index] = await db.run("SELECT sql FROM sqlite_master WHERE type='index' AND name = 'ng_unshieldedutxos_unspent_position'");
         expect(index.sql).toMatch(/\(blockHeight DESC, indexInBlock DESC, outputIndex DESC\) WHERE spentAtTransaction_ID IS NULL$/);
@@ -56,16 +48,6 @@ describe('db-indexes', () => {
         });
         expect(await ensureIndexes({ run }, 'sqlite', m => warnings.push(m))).toBe(NIGHTGATE_INDEXES.length - 1);
         expect(warnings).toEqual(['index ng_blocks_height_unique on midnight_Blocks not created: UNIQUE constraint failed (duplicate height values in midnight_Blocks?)']);
-    });
-
-    it('drops the indexes a new one replaces only once the new one exists', async () => {
-        const run = vi.fn(async (q: unknown): Promise<any> => {
-            if (String(q).includes('ng_transactions_position ')) throw new Error('disk full');
-        });
-        await ensureIndexes({ run }, 'sqlite');
-        const statements = run.mock.calls.map((c: any[]) => String(c[0]));
-        expect(statements).not.toContain('DROP INDEX IF EXISTS ng_transactions_createdat_desc');
-        expect(statements).toContain('DROP INDEX IF EXISTS ng_transactions_type_createdat');
     });
 
     it('is a no-op on HANA (its deployer owns indexes)', async () => {

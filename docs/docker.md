@@ -91,7 +91,7 @@ The HEALTHCHECK asks `getReadiness()` every 30 s after a 90 s start period. Five
 Docker does not restart an unhealthy container. Run `docker/watchdog.sh` from cron every minute:
 
 ```sh
-crontab -l | { cat; echo '* * * * * /root/nightgate-api/watchdog.sh'; } | crontab -
+crontab -l | { cat; echo '* * * * * /opt/nightgate/watchdog.sh'; } | crontab -
 ```
 
 After three unhealthy checks it asks `getReadiness()` which check fails:
@@ -109,7 +109,8 @@ After three unhealthy checks it asks `getReadiness()` which check fails:
 - A server that still answers `getLiveness()` gets `NIGHTGATE_WATCHDOG_STOP_WAIT` seconds to save its wallet states before the restart, default 90. One that does not answer is stopped after 5.
 - No restart within `NIGHTGATE_WATCHDOG_START_GRACE` seconds of the start, default 900.
 - The server opens a new node connection only when the old one closes. Where `NIGHTGATE_NODE_URL` names several nodes behind one address, a connection to a node that stands is kept and the `node` check keeps failing. Restart the container by hand, or name one node.
-- `NIGHTGATE_CONTAINER` names the container, default `odatano-nightgate`. `NIGHTGATE_WATCHDOG_LOG` sets the log file, `NIGHTGATE_WATCHDOG_STATE_DIR` the directory of its counters, default `/run`. `NIGHTGATE_HOST_GUARD` names a command that can veto a restart.
+- `NIGHTGATE_CONTAINER` names the container, default `odatano-nightgate`. `NIGHTGATE_WATCHDOG_LOG` sets the log file, default `watchdog.log` next to the script. `NIGHTGATE_WATCHDOG_STATE_DIR` sets the directory of its counters, default `/run`.
+- `NIGHTGATE_HOST_GUARD` names a command that can veto a restart, for example while the host itself stalls. It exits with a status other than 0 and prints the reason, which goes into the log. Unset, nothing vetoes. Variables for the script go in front of the command in the cron line.
 - The script needs a server of version 0.47.12 or later. An earlier server reports a stalled crawler as a failing `node` check, which this script does not restart.
 
 ## Notes

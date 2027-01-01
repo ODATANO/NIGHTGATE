@@ -92,10 +92,7 @@ async function main() {
         if (/@odatano\/nightgate(?!-tx)/.test(text)) dirty.push(`${relative(PKG_DIR, f)} still names @odatano/nightgate`);
         // A shipped runtime file may only load files that ship with it.
         if (/\.m?js$/.test(f)) {
-            for (const [line, spec] of text.matchAll(/^.*?(?:from|require\(|import\()\s*['"](\.{1,2}\/[^'"]+)['"].*$/gm)) {
-                // the one sanctioned exception: a require marked slim-optional
-                // (runtime-config's guarded lookup of the server config table)
-                if (/slim-optional/.test(line)) continue;
+            for (const [, spec] of text.matchAll(/^.*?(?:from|require\(|import\()\s*['"](\.{1,2}\/[^'"]+)['"].*$/gm)) {
                 const base = resolve(dirname(f), spec);
                 const candidates = [base, `${base}.js`, `${base}.mjs`, `${base}.cjs`, join(base, 'index.js'), join(base, 'index.mjs')];
                 if (!(await Promise.all(candidates.map(exists))).some(Boolean)) dirty.push(`${relative(PKG_DIR, f)} requires ${spec}, which is not in the package`);
@@ -149,11 +146,7 @@ async function main() {
             "import '@odatano/nightgate-tx/set-root';",
             // The proof provider loads lazily, so require it here to catch a server-only require inside it.
             "import { createRequire } from 'node:module';",
-            "const wpp = createRequire(import.meta.url)('./node_modules/@odatano/nightgate-tx/srv/midnight/wasm-proof-provider.js');",
-            "process.env.NIGHTGATE_PROVING_MODE = 'wasm';",
-            "if (wpp.isWasmProvingMode() !== true) throw new Error('wasm-proof-provider: NIGHTGATE_PROVING_MODE=wasm not seen from the environment');",
-            "delete process.env.NIGHTGATE_PROVING_MODE;",
-            "if (wpp.isWasmProvingMode() !== false) throw new Error('wasm-proof-provider: unset NIGHTGATE_PROVING_MODE reads as wasm');",
+            "createRequire(import.meta.url)('./node_modules/@odatano/nightgate-tx/srv/midnight/wasm-proof-provider.js');",
             "console.log('install-probe ok');"
         ].join('\n'));
         const out = execFileSync(process.execPath, [probeMjs], { cwd: probeRoot, encoding: 'utf8' }).trim();

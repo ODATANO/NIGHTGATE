@@ -10,10 +10,7 @@ const log = cds.log('nightgate:crawler');
 
 const NODE_DISCONNECT_MS = 5_000;
 
-export { BlockProcessor } from './BlockProcessor';
-export type { ProcessResult } from './BlockProcessor';
-export { MidnightCrawler, emptyIndexStartHeight } from './Crawler';
-export type { CrawlerConfig } from './Crawler';
+export { emptyIndexStartHeight } from './Crawler';
 
 let activeCrawler: MidnightCrawler | null = null;
 let activeNodeProvider: MidnightNodeProvider | null = null;

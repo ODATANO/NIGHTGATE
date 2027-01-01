@@ -4,7 +4,6 @@
 import type { KeyMaterialProvider } from '@midnightntwrk/zkir-v2';
 import type * as MidnightJsTypes from '@midnightntwrk/midnight-js-types';
 import type * as CompactJs from '@midnightntwrk/compact-js';
-import { runtimeConfigEnum } from './runtime-config';
 import { errorMessage } from '../utils/errors';
 
 /** Supplies the standard circuits' keys and the BLS parameters, as the SDK's `makeDefaultKeyMaterialProvider` does. */
@@ -53,11 +52,6 @@ async function loadDeps(): Promise<WasmProofDeps> {
 /** Key provider for the standard circuits, shared so wallet and contract proving use one download cache. */
 export async function getSharedKeyMaterialProvider(): Promise<StandardKeyMaterialProvider> {
     return (await loadDeps()).fallbackKeys;
-}
-
-/** Uses runtime-config because this file also ships in the nightgate-tx package, which has no server config. */
-export function isWasmProvingMode(): boolean {
-    return runtimeConfigEnum('NIGHTGATE_PROVING_MODE') === 'wasm';
 }
 
 /** Drop-in for `httpClientProofProvider(url, zkConfigProvider)` without a proof server.

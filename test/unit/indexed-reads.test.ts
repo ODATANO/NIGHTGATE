@@ -1,7 +1,9 @@
 /** A read of a large chain table filters and sorts only by indexed columns, so the database never scans the whole table.
  *  Runs on the booted services and the in-memory database. */
 import cds from '@sap/cds';
-import { indexedColumns, sortableColumns, unindexedReason, whereUsesIndex } from '../../srv/utils/indexed-reads';
+import { ContractActions } from '#cds-models/midnight';
+import { CHAIN_POSITION, indexedColumns, sortableColumns, sortNewestFirst, unindexedReason, whereUsesIndex } from '../../srv/utils/indexed-reads';
+import { NIGHTGATE_INDEXES } from '../../srv/utils/db-indexes';
 import { clearChainTables, seedBlock, seedTransaction } from '../fixtures/chain-rows';
 
 const cap = cds.test(__dirname + '/../..');
@@ -13,13 +15,25 @@ const ANY = { validateStatus: () => true };
 const get = (path: string) => cap.axios.get(path, ANY);
 const read = (entity: string, options: string) => get(`${API}/${entity}?${options}`);
 
+const CONTRACT = 'c0'.repeat(32);
+
 let blockId: string;
 
 beforeAll(async () => {
     const db = await cds.connect.to('db');
     await clearChainTables(db);
     blockId = await seedBlock(db, 7, { hash: 'ab'.repeat(32) });
-    await seedTransaction(db, blockId, { extrinsicHash: '1a'.repeat(32), txHash: '2b'.repeat(32), txType: 'system', size: 10 });
+    const deployTx = await seedTransaction(db, blockId, { extrinsicHash: '1a'.repeat(32), txHash: '2b'.repeat(32), txType: 'system', size: 10 });
+    // Stored out of the order of the chain, so the order of an answer comes from the sort.
+    const newest = await seedBlock(db, 9);
+    await seedBlock(db, 5);
+    await seedBlock(db, 8);
+    const calls = [await seedTransaction(db, newest), await seedTransaction(db, newest)];
+    const action = (transaction_ID: string, blockHeight: number, indexInBlock: number, actionType: 'DEPLOY' | 'CALL') =>
+        ({ ID: cds.utils.uuid(), contractAddress: CONTRACT, blockHeight, indexInBlock, actionIndex: 0, actionType, transaction_ID });
+    await db.run(cds.ql.INSERT.into(ContractActions).entries([
+        action(calls[0], 9, 0, 'CALL'), action(deployTx, 7, 0, 'DEPLOY'), action(calls[1], 9, 1, 'CALL')
+    ]));
 });
 
 describe('the indexed columns of a table', () => {
@@ -77,6 +91,64 @@ describe('a filter', () => {
     test('along a key or an association is narrowed by its path', () => {
         const from = { ref: [{ id: 'NightgateService.Blocks', where: [ref('ID'), '=', val('x')] }, 'transactions'] };
         expect(unindexedReason({ SELECT: { from, where: [ref('size'), '>', val(0)] as never } }, indexed)).toBeNull();
+    });
+});
+
+describe('a read that names no order', () => {
+    const keyOrder = { ref: ['ID'], sort: 'asc' as const, implicit: true };
+
+    test('sorts by the place in the chain, newest first, in front of the key order CAP adds', () => {
+        const select = { orderBy: [keyOrder] };
+        sortNewestFirst(select, ['blockHeight', 'indexInBlock']);
+        expect(select.orderBy).toEqual([{ ref: ['blockHeight'], sort: 'desc' }, { ref: ['indexInBlock'], sort: 'desc' }, keyOrder]);
+    });
+
+    test('keeps the order a caller names, and a read without any order stays without one', () => {
+        const named = { orderBy: [{ ref: ['blockHeight'], sort: 'asc' as const }, keyOrder] };
+        sortNewestFirst(named, ['blockHeight']);
+        expect(named.orderBy).toEqual([{ ref: ['blockHeight'], sort: 'asc' }, keyOrder]);
+        const single: { orderBy?: never[] } = {};
+        sortNewestFirst(single, ['blockHeight']);
+        expect(single.orderBy).toBeUndefined();
+    });
+
+    test.each(Object.entries(CHAIN_POSITION))('of %s sorts by the columns of an index', (entity, columns) => {
+        const table = entity.replace(/\./g, '_');
+        const served = NIGHTGATE_INDEXES.some(spec => spec.table === table && !spec.where
+            && spec.columns.map(c => c.split(' ')[0]).join() === columns.join());
+        expect(served).toBe(true);
+    });
+
+    const heightsOf = (rows: Array<{ height?: string; blockHeight?: string; indexInBlock?: number }>) =>
+        rows.map(r => r.height === undefined ? `${r.blockHeight}.${r.indexInBlock}` : String(r.height));
+
+    test.each([
+        ['Blocks', `${API}/Blocks?$select=hash,height`, ['9', '8', '7', '5']],
+        ['Blocks with a filter', `${API}/Blocks?$filter=height le 8&$top=2`, ['8', '7']],
+        ['Transactions', `${API}/Transactions`, ['9.1', '9.0', '7.0']],
+        ['the actions of a contract', `${API}/ContractActions?$filter=contractAddress eq '${CONTRACT}'`, ['9.1', '9.0', '7.0']],
+        ['the block statistics', `${ANALYTICS}/BlockStatistics?$top=3`, ['9', '8', '7']]
+    ])('answers %s newest first', async (_name, path, expected) => {
+        const r = await get(path);
+        expect(r.status, JSON.stringify(r.data)).toBe(200);
+        expect(heightsOf(r.data.value)).toEqual(expected);
+    });
+
+    test('answers in the order the caller names', async () => {
+        const r = await get(`${API}/Blocks?$orderby=height`);
+        expect(heightsOf(r.data.value)).toEqual(['5', '7', '8', '9']);
+    });
+
+    test('finds the deploy of a contract behind its calls', async () => {
+        const r = await read('ContractActions', `$filter=contractAddress eq '${CONTRACT}' and actionType eq 'DEPLOY'&$top=1`);
+        expect(r.status, JSON.stringify(r.data)).toBe(200);
+        expect(heightsOf(r.data.value)).toEqual(['7.0']);
+    });
+
+    test('reads one row by its key', async () => {
+        const r = await get(`${API}/Blocks(${blockId})`);
+        expect(r.status, JSON.stringify(r.data)).toBe(200);
+        expect(String(r.data.height)).toBe('7');
     });
 });
 

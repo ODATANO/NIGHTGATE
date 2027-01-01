@@ -12,14 +12,15 @@ interface SystemHealth {
     isSyncing: boolean;
 }
 
-/** Version, runtime, ledger and sync state of the node the crawler reads. Each part that fails is null, `errors` says why. */
-export async function readNodeInfo(provider: Pick<MidnightNodeProvider, 'rpc' | 'getRuntimeVersion'>): Promise<NodeInfo> {
+/** Version, runtime, ledger and sync state of the node the crawler reads. Each part that fails is null and named in `errors`.
+ *  `withReasons` adds the error text, which can name the node's host. */
+export async function readNodeInfo(provider: Pick<MidnightNodeProvider, 'rpc' | 'getRuntimeVersion'>, withReasons: boolean): Promise<NodeInfo> {
     const errors: string[] = [];
     const ask = async <T>(name: string, call: () => Promise<unknown>): Promise<T | null> => {
         try {
             return await withTimeout(call(), NODE_INFO_TIMEOUT_MS) as T;
         } catch (err) {
-            errors.push(`${name}: ${errorMessage(err)}`);
+            errors.push(withReasons ? `${name}: ${errorMessage(err)}` : name);
             return null;
         }
     };

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Additive SQLite schema migration: creates missing tables and columns, rebuilds changed constraints, refreshes views.
 // Run with the server stopped: node scripts/apply-schema-delta.mjs [dbPath]
-// Target: first CLI arg, else NIGHTGATE_DB_PATH, else db/midnight.db. PostgreSQL needs no such step: `cds deploy` evolves its schema.
+// Target: first CLI arg, else NIGHTGATE_DB_PATH, else db/midnight.db. PostgreSQL needs no such step: `scripts/deploy-schema.mjs` evolves its schema.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -286,9 +286,7 @@ const migrate = () => {
                 db.exec(indexStatement(spec) + ';');
             } catch (err) {
                 console.warn(`[delta] ! index ${spec.name} not created (${err.message})`);
-                continue;
             }
-            for (const older of spec.replaces ?? []) db.exec(`DROP INDEX IF EXISTS ${older};`);
         }
         console.log(`[delta] = ensured ${NIGHTGATE_INDEXES.length} secondary index(es)`);
     } catch (err) {

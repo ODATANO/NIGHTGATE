@@ -193,7 +193,7 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
         }
         let vkOpens: boolean | undefined;
         let vkUnknownKey: UnknownEncryptionKeyError | undefined;
-        if (storagePassword && row.wrappedDekByViewingKey) {
+        if (storagePassword) {
             try {
                 const viaVk = openDekByViewingKey(row.wrappedDekByViewingKey, storagePassword, ring, accountId);
                 vkOpens = !dek || viaVk.equals(dek);
@@ -220,9 +220,7 @@ async function resolveUncached(args: ResolveAccountDekArgs, token: symbol): Prom
         if (keyId !== ring.activeId || ringError) {
             set.wrappedDek = wrapDek(dek, ring, accountId);
         }
-        if (storagePassword && !row.wrappedDekByViewingKey) {
-            set.wrappedDekByViewingKey = sealDekByViewingKey(dek, storagePassword, ring, accountId);
-        } else if (row.wrappedDekByViewingKey && !vkUnknownKey) {
+        if (!vkUnknownKey) {
             const sealed = inspectCiphertext(row.wrappedDekByViewingKey);
             if (sealed.keyId !== ring.activeId) {
                 // Re-encrypt only the outer server-key layer. The viewing-key layer stays.

@@ -533,7 +533,7 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
     test('a document attested in the contract state is verified before the index has its transaction', async () => {
         const reader = vi.fn(async () => ({ attested: true, contentRootOk: false, schemaOk: false, attesterId: 'x' }));
         const db = dbAnswering([
-            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: '2026-07-06T00:00:00Z' },
+            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: '2026-07-06T00:00:00Z', contractAddress: VAULT },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader }, db);
@@ -546,7 +546,7 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
     test('a document the contract state does not attest is not verified', async () => {
         const reader = vi.fn(async () => ({ attested: false, contentRootOk: false, schemaOk: false, attesterId: null }));
         const db = dbAnswering([
-            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null },
+            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null, contractAddress: VAULT },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader }, db);
@@ -558,7 +558,7 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
     test('a state read that fails reaches the caller, never a false negative', async () => {
         const reader = vi.fn(async () => { throw new Error('indexer unreachable'); });
         const db = dbAnswering([
-            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null },
+            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null, contractAddress: VAULT },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader }, db);
@@ -570,7 +570,7 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
     test('an indexer that cannot serve the state answers 502 with its reason and Retry-After', async () => {
         const reader = vi.fn(async () => { throw new NightgateError('BAD_GATEWAY', 'indexer could not serve the newest state'); });
         const db = dbAnswering([
-            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null },
+            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null, contractAddress: VAULT },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader }, db);
@@ -587,7 +587,7 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
             return RESOLVED;
         });
         const db = dbAnswering([
-            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null, artifactDigest: 'f'.repeat(64) },
+            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null, contractAddress: VAULT, artifactDigest: 'f'.repeat(64) },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader, resolveContractImpl }, db);
@@ -598,14 +598,14 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
         expect(resolveContractImpl).toHaveBeenCalledWith('attestation-vault', 'f'.repeat(64), { stateRead: true });
     });
 
-    test('without a contract address the state is not read and the document is not verified', async () => {
+    test('a document without a recorded contract is not read from the state, whatever contract the caller names', async () => {
         const reader = vi.fn(async () => ({ attested: true, contentRootOk: false, schemaOk: false, attesterId: 'x' }));
         const db = dbAnswering([
             { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader }, db);
-        const req = fakeRequest({ anchorId: DOC_ID, payloadHash: SHA });
+        const req = fakeRequest({ anchorId: DOC_ID, payloadHash: SHA, contractAddress: VAULT });
         const r = await srv.handlers['verifyDocument'](req);
         expect(r).toMatchObject({ verified: false, stateChecked: false });
         expect(reader).not.toHaveBeenCalled();
@@ -615,7 +615,7 @@ describe('verifyDocument: the verdict comes from the contract state', () => {
         runtimeConfig = NO_PROVIDER;
         const reader = vi.fn(async () => ({ attested: true, contentRootOk: false, schemaOk: false, attesterId: 'x' }));
         const db = dbAnswering([
-            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null },
+            { ID: DOC_ID, payloadHash: SHA, attesterId: ATTESTER, anchoredTxHash: TX_HASH, anchoredAt: null, contractAddress: VAULT },
             undefined
         ]);
         const srv = setup({ attestationStateReader: reader }, db);
