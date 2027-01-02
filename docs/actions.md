@@ -32,9 +32,9 @@ Where a number is taken, send an integer above 2^53 as a decimal string. JSON ro
 
 ## API versioning
 
-From 1.0 the API follows semantic versioning. A major release is needed when a correct call answers differently or fails after the upgrade. A minor release may add an answer field, an optional parameter or an enum value, and may refuse an invalid input earlier than before, so read answers by field name and accept enum values you do not know. What goes away is marked `@deprecated` in the CDS doc and here, and stays for at least one minor release and 90 days. A patch release never changes the API.
+The API follows semantic versioning. A major release is needed when a correct call answers differently or fails after the upgrade. A minor release may add an answer field, an optional parameter or an enum value, and may refuse an invalid input earlier than before, so read answers by field name and accept enum values you do not know. What goes away is marked `@deprecated` in the CDS doc and here, and stays for at least one minor release and 90 days. A patch release never changes the API.
 
-Before 1.0, a minor release may change or remove an action, and a patch release never does. `getRuntimeInfo().apiVersion` reports the running major.minor.
+`getRuntimeInfo().apiVersion` reports the running major.minor.
 
 ## Async job model (write actions)
 

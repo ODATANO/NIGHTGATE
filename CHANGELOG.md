@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.0.0-rc.1 - 2027-01-02
+
+The release candidate for 1.0.0. `@odatano/nightgate-tx` 1.0.0-rc.1 ships
+with it under the npm tag `rc`. The API is the one of 0.53.0: no action,
+answer, error code, table or column changes, and `$metadata` is the same.
+From 1.0.0 the API follows semantic versioning.
+
+### Changes
+
+- API versioning, as `docs/actions.md` states it: a major release is
+  needed when a correct call answers differently or fails after the
+  upgrade. A minor release may add an answer field, an optional parameter
+  or an enum value. What goes away is marked `@deprecated` and stays for
+  at least one minor release and 90 days. A patch release never changes
+  the API.
+- `@odatano/nightgate-tx` 1.0.0-rc.1 has the functions and answer types of
+  0.31.0. Install it with `npm install @odatano/nightgate-tx@rc`; a range
+  such as `^1.0.0` does not match a candidate. Keep the client on the same
+  major version as the server.
+- The image tag `latest` and the npm tag `latest` stay on 0.53.0 and
+  nightgate-tx 0.31.0.
+- Dependencies: `@sap/cds` 10.2.3 and `@odatano/cap-auth` 0.2.0. The
+  lockfile carries `@noble/hashes` 2.5.1 for the Midnight packages.
+- With `@odatano/cap-auth` 0.2.0 the login throttle counts a caller by
+  its address without the port and without the brackets of an IPv6
+  literal.
+- The message of a 409 `IDEMPOTENCY_KEY_CONFLICT` names no key.
+- `docker/docker-compose.yml` runs image 1.0.0-rc.1 unless
+  `NIGHTGATE_IMAGE_TAG` names another.
+- The script `check:server:hosted` is gone. `npm run check:server -- <url>`
+  checks any server.
+- The lanes `txbuilder:e2e`, `burst-sponsor:e2e`, `sponsored-deploy:e2e`
+  and `width32:e2e` build through the server's API and sync no wallet.
+  They need a server whose index is at the chain's tip and no longer read
+  `NIGHTGATE_INDEXER_HTTP_URL`, `NIGHTGATE_INDEXER_WS_URL` and
+  `NIGHTGATE_NODE_URL`.
+
+### Upgrade
+
+- From 0.53.0: replace the image or update the clone. No schema step, on
+  PostgreSQL or on SQLite.
+- From 0.50.x to 0.52.x: follow the entries below. A database older than
+  0.50 starts once on 0.50.2 first, see `docs/operations.md`.
+
 ## 0.53.0 - 2027-01-01
 
 `@odatano/nightgate-tx` 0.31.0 ships with it. BREAKING for readers of
@@ -3471,7 +3515,7 @@ Schema delta: three tables, no column change; `nightgate-schema-delta` on SQLite
   getMetrics, getSyncStatus, getHealth) are public now, as their test
   claimed; SyncState, ReorgLog, getReorgHistory, getRuntimeInfo and
   getWorkerStatus stay `authenticated-user`, pause/resume/reindex stay
-  `admin`. Behind api.nightgate.dev the gateway still requires a key for
+  `admin`. The hosted gateway still requires a key for
   `/api/v1/indexer/*`. A model test pins the layout
   (`test/unit/service-auth-annotations.test.ts`).
 - `eslint` is pinned exactly (10.11.0). `@sap/cds-dk` bundles `@eslint/js`,
@@ -4103,7 +4147,7 @@ Graceful container stop. No schema change, no SDK change.
   node in between and `sh -c` does not forward the signal: every
   `docker stop` ended in SIGKILL after 10 s ("Container failed to exit
   within 10s of kill" in the docker journal), and one recreate raced on the
-  kill and left the new container in `Created` (api.nightgate.dev, ~10 min
+  kill and left the new container in `Created` (a hosted server, ~10 min
   outage, 2026-08-28 12:54 UTC).
 - Compose `nightgate` service: `stop_grace_period: 90s`.
 - `test/unit/docker-cds-config.test.ts` pins the entrypoint's exec form and
@@ -4190,7 +4234,7 @@ CAP connection pool under load. No schema change, no SDK change.
   built-in pool (`@cap-js/db-service` 3.0.x, `generic-pool.js` `#dispense`)
   loses a connection whenever it dispenses one to a request that already
   timed out: with the kind default of 1 s the pool emptied on
-  api.nightgate.dev after a night of checkpoint stalls and every request
+  a hosted server after a night of checkpoint stalls and every request
   failed with `Pool resource could not be acquired` (2026-08-28 04:25 UTC).
   `generic-pool` (new dependency) does not have the defect; the repro is
   pinned against the installed db-service in `test/unit/cap-db-pool.test.ts`.
@@ -4212,7 +4256,7 @@ Sponsored deploys under a circuit floor. No schema change, no SDK change.
   on one of them. The contract list and the byte ceiling still apply. On a
   server with `NIGHTGATE_SPONSOR_ALLOWED_CIRCUITS` (or a policy file with
   `allowedCircuits`) the deploy used to land and every follow-up call was
-  refused with `circuit '<name>' is not sponsorable` (api.nightgate.dev,
+  refused with `circuit '<name>' is not sponsorable` (a hosted server,
   `counter.increment`, 2026-08-27).
 
 ## 0.21.1 - 2026-08-27

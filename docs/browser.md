@@ -9,8 +9,8 @@ A NIGHTGATE server supplies the list of its contracts under
 every contract in that list.
 
 The page and the server must use the same compact-runtime. The page uses
-`@odatano/nightgate-tx` 0.28 or later, the server NIGHTGATE 0.49 or later,
-and both use runtime 0.22. Files of another runtime are refused with
+`@odatano/nightgate-tx` 1.0, the server NIGHTGATE 1.0, and both use
+runtime 0.22. Files of another runtime are refused with
 `EraMismatchError`.
 
 ## Use

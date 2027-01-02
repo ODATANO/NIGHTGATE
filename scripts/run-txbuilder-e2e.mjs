@@ -1,28 +1,18 @@
 // Builds, proves and signs an attest locally with a throwaway key, then the server's sponsor pool pays and submits it.
 // Run: NIGHTGATE_VAULT=<vault> node --env-file=.env scripts/run-txbuilder-e2e.mjs against `npm run serve:sync`
+// Env: NIGHTGATE_URL, NIGHTGATE_VAULT, NIGHTGATE_NETWORK.
 
 import { randomBytes } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createTxBuilder } from '../src/txbuilder/index.mjs';
 import { prepareAttest } from '../src/browser/index.mjs';
 import { Contract } from '@odatano/contract-attestation-vault';
-import { URL_BASE, fail, step, post, get, fn, pollJob } from './lib/e2e-client.mjs';
-
-const require = createRequire(import.meta.url);
+import { URL_BASE, fail, step, post, get, fn, pollJob, loginOptions } from './lib/e2e-client.mjs';
 
 const VAULT = process.env.NIGHTGATE_VAULT;
-const INDEXER_HTTP = process.env.NIGHTGATE_INDEXER_HTTP_URL;
-const NODE_URL = process.env.NIGHTGATE_NODE_URL;
 
 if (!VAULT) fail('NIGHTGATE_VAULT (the shared vault address) is required');
-if (!INDEXER_HTTP) fail('NIGHTGATE_INDEXER_HTTP_URL is required');
-if (!NODE_URL) fail('NIGHTGATE_NODE_URL is required');
-// Use the server's own derivation: the indexer path is versioned (/api/v4/…),
-// so a hand-rolled regex silently drops the /ws suffix and the wallet never syncs.
-const { deriveIndexerWsUrl } = require('../srv/utils/nightgate-config.js');
-const INDEXER_WS = process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(INDEXER_HTTP);
 
 (async () => {
     step('1. LOCAL builder: fresh identity, prover keys fetched + cached');
@@ -32,9 +22,9 @@ const INDEXER_WS = process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(IN
     const builder = await createTxBuilder({
         seedHex,
         networkId: process.env.NIGHTGATE_NETWORK || 'preview',
-        indexerHttpUrl: INDEXER_HTTP,
-        indexerWsUrl: INDEXER_WS,
-        nodeUrl: NODE_URL,
+        // An attest moves no coin, so the chain is read through the server and no wallet syncs.
+        api: { baseUrl: URL_BASE, ...loginOptions() },
+        walletSync: false,
         zkConfigBaseUrl: `${URL_BASE}/zk-config/attestation-vault`,
         contractClass: Contract,
         cacheDir,
@@ -42,7 +32,6 @@ const INDEXER_WS = process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(IN
     });
     console.log(`\nOK   builder ready in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     console.log(`     zk assets: ${builder.zkAssets.fetched} fetched, ${builder.zkAssets.cached} from cache (${cacheDir})`);
-    console.log(`     indexer ws ${INDEXER_WS}`);
     console.log(`     attesterId ${builder.attesterId.slice(0, 24)}… (derived locally; the server never sees the seed)`);
 
     step('2. Build + prove + sign LOCALLY (nothing submitted, nothing secret sent)');

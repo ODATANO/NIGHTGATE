@@ -1,6 +1,6 @@
 // Bursts N prebuilt unbound attest txs at the server's sponsor pool in parallel and passes when every one landed.
 // Run: NIGHTGATE_VAULT=<v1> NIGHTGATE_VAULT2=<v2> npm run burst-sponsor:e2e against `npm run serve` with both vaults allow-listed.
-// Env: NIGHTGATE_INDEXER_HTTP_URL, NIGHTGATE_NODE_URL, NIGHTGATE_BURST_N, NIGHTGATE_URL, optional REUSE=1.
+// Env: NIGHTGATE_URL, NIGHTGATE_BURST_N, NIGHTGATE_NETWORK, optional NIGHTGATE_AGENT_TOKEN and REUSE=1.
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,11 +12,8 @@ import { connect } from '../src/sdk/client.mjs';
 import { URL_BASE as BASE, loginOptions } from './lib/e2e-client.mjs';
 
 const V = [process.env.NIGHTGATE_VAULT, process.env.NIGHTGATE_VAULT2].filter(Boolean);
-const IHTTP = process.env.NIGHTGATE_INDEXER_HTTP_URL, NODE = process.env.NIGHTGATE_NODE_URL;
 const N = Number(process.env.NIGHTGATE_BURST_N || '4');
-if (!V.length || !IHTTP || !NODE) { console.error('need NIGHTGATE_VAULT + indexer/node'); process.exit(1); }
-const { deriveIndexerWsUrl } = await import('../srv/utils/nightgate-config.js');
-const IWS = process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(IHTTP);
+if (!V.length) { console.error('need NIGHTGATE_VAULT'); process.exit(1); }
 const DIR = join(process.cwd(), 'scratch', 'unbound');
 mkdirSync(DIR, { recursive: true });
 // NIGHTGATE_AGENT_TOKEN: run under an agent grant; the sponsor policy is floor ∩ grant.
@@ -30,7 +27,7 @@ async function build(i) {
   const vault = V[i % V.length];
   const b = await createTxBuilder({
     seedHex: randomBytes(64).toString('hex'), networkId: process.env.NIGHTGATE_NETWORK || 'preview',
-    indexerHttpUrl: IHTTP, indexerWsUrl: IWS, nodeUrl: NODE,
+    api: ng, walletSync: false,
     zkConfigBaseUrl: `${BASE}/zk-config/attestation-vault`, contractClass: Contract,
     cacheDir: join(tmpdir(), 'nightgate-two-machine-proof'), circuits: ['attest']
   });
@@ -64,7 +61,7 @@ console.log(`\nburst settled in ${dt}s`);
 
 // The sponsor returns the transaction identifier, the key probeLanded looks up.
 async function blockOf(txId) {
-  try { return (await probeLanded(txId, { indexerHttpUrl: IHTTP }))?.height ?? null; } catch { return null; }
+  try { return (await probeLanded(txId, { api: ng }))?.height ?? null; } catch { return null; }
 }
 
 const landed = [], failed = [];

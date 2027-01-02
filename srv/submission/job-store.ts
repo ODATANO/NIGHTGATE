@@ -236,8 +236,8 @@ export class IdempotencyConflictError extends NightgateError {
     /** Sent with the error body. Pass `job` only for the caller that started it. */
     declare readonly '@nightgate.job'?: ConflictingJob;
 
-    constructor(idempotencyKey: string, job?: ConflictingJob) {
-        super('IDEMPOTENCY_KEY_CONFLICT', `Idempotency key '${idempotencyKey}' was already used with a different request payload.`);
+    constructor(job?: ConflictingJob) {
+        super('IDEMPOTENCY_KEY_CONFLICT', 'The idempotency key was already used with a different request payload.');
         if (job) this['@nightgate.job'] = job;
     }
 }

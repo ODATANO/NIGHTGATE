@@ -288,7 +288,7 @@ async function dedupExisting<TIn, TOut>(
     }
     if (existing.payloadFingerprint && existing.payloadFingerprint !== payloadFingerprint) {
         const own = startedBy(existing, caller);
-        throw new IdempotencyConflictError(idempotencyKey, own
+        throw new IdempotencyConflictError(own
             ? { jobId: existing.ID, status: existing.status, chainStatus: existing.chainStatus ?? null }
             : undefined);
     }

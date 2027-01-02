@@ -8,7 +8,7 @@ describe('resolveManifestUrl', () => {
         expect(resolveManifestUrl('https://api.example/zk-config/vault', 'https://other/contract-manifest')).toBe('https://api.example/zk-config/vault');
     });
     it('resolves a relative URL against the manifest URL', () => {
-        expect(resolveManifestUrl('/zk-config/attestation-vault', 'https://api.nightgate.dev/contract-manifest')).toBe('https://api.nightgate.dev/zk-config/attestation-vault');
+        expect(resolveManifestUrl('/zk-config/attestation-vault', 'https://ng.example/contract-manifest')).toBe('https://ng.example/zk-config/attestation-vault');
     });
     it('throws with guidance when relative and nothing to resolve against', () => {
         expect(() => resolveManifestUrl('/zk-config/x', undefined)).toThrow(/pass opts.manifestUrl/);

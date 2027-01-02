@@ -299,7 +299,7 @@ consumers, no circuit change.
   token 401 non-leaking, out-of-scope event 403, principal swapped to the
   grant's operator). All other services keep requiring basic auth; wrong basic
   credentials never fall through to the token lane. Found live: the first
-  cross-machine sponsoring run against api.nightgate.dev.
+  cross-machine sponsoring run against a hosted server.
 - `@odatano/nightgate-tx` 0.1.2: `circuits` restricts only the heavy prover
   keys; verifier keys are always fetched for the contract's full circuit list
   (findDeployedContract reads them all, so 0.1.1's restricted first build

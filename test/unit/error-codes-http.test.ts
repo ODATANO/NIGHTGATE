@@ -26,8 +26,8 @@ beforeAll(() => {
         const a = req.data.contractAddress;
         if (a === 'throw-coded') throw new NightgateError('WALLET_NOT_SYNCED', 'wallet not at tip');
         if (a === 'throw-503') throw Object.assign(new Error('upstream secret'), { status: 503 });
-        if (a === 'throw-conflict-own') throw new IdempotencyConflictError('k1', { jobId: 'job-1', status: 'succeeded', chainStatus: 'success' });
-        if (a === 'throw-conflict-foreign') throw new IdempotencyConflictError('k1');
+        if (a === 'throw-conflict-own') throw new IdempotencyConflictError({ jobId: 'job-1', status: 'succeeded', chainStatus: 'success' });
+        if (a === 'throw-conflict-foreign') throw new IdempotencyConflictError();
         if (a === 'throw-502-extras') {
             throw Object.assign(new Error('upstream secret'), { status: 502, reason: 'SECRET_REASON', innererror: { secret: 'INNER' }, details: [{ message: 'DETAIL' }] });
         }

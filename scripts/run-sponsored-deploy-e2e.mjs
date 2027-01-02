@@ -1,25 +1,17 @@
 // Checks a caller-built sponsored deploy under an allowDeploy grant, a follow-up call, and refusal of a second deploy.
 // Run: node --env-file=.env scripts/run-sponsored-deploy-e2e.mjs against `npm run serve`
 import { randomBytes } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createTxBuilder } from '../src/txbuilder/index.mjs';
 import { connect } from '../src/sdk/client.mjs';
 import { URL_BASE as BASE, fail, step, pretty, post, loginOptions, walletCredentials } from './lib/e2e-client.mjs';
 
-const require = createRequire(import.meta.url);
-
 // The wallet of this lane pays as the sponsor.
 const { viewingKey: VK, mnemonic: MN } = walletCredentials();
-const IHTTP = process.env.NIGHTGATE_INDEXER_HTTP_URL;
-const NODE = process.env.NIGHTGATE_NODE_URL;
 const ARTIFACT = process.env.DEPLOY_E2E_ARTIFACT || 'counter';
 const EXTRA_CONTRACTS = (process.env.NIGHTGATE_GRANT_CONTRACTS || '').split(',').map(s => s.trim()).filter(Boolean);
 
-if (!IHTTP || !NODE) fail('NIGHTGATE_INDEXER_HTTP_URL + NIGHTGATE_NODE_URL are required');
-const { deriveIndexerWsUrl } = require('../srv/utils/nightgate-config.js');
-const IWS = process.env.NIGHTGATE_INDEXER_WS_URL || deriveIndexerWsUrl(IHTTP);
 const auth = loginOptions();
 const artifactModule = `@odatano/contract-${ARTIFACT}`;
 const { Contract } = await import(artifactModule);
@@ -53,7 +45,7 @@ const t0 = Date.now();
 const builder = await createTxBuilder({
     seedHex: randomBytes(64).toString('hex'),
     networkId: process.env.NIGHTGATE_NETWORK || 'preview',
-    indexerHttpUrl: IHTTP, indexerWsUrl: IWS, nodeUrl: NODE,
+    api: agent, walletSync: false,
     zkConfigBaseUrl: `${BASE}/zk-config/${ARTIFACT}`,
     contractClass: Contract,
     contractName: ARTIFACT,

@@ -1,6 +1,6 @@
 {
     "name": "@odatano/nightgate-tx",
-    "version": "0.31.0",
+    "version": "1.0.0-rc.1",
     "description": "NIGHTGATE client SDK: drive a hosted NIGHTGATE (ZK attestations, verification, disclosure, fee sponsoring) and build transactions locally with your own key.",
     "license": "Apache-2.0",
     "author": "ODATANO",
@@ -30,7 +30,8 @@
         "prepublishOnly": "npm --prefix ../.. run build && node ../../scripts/build-slim-package.mjs && node ../../scripts/check-slim-package.mjs && git -C ../.. diff --quiet -- packages/nightgate-tx"
     },
     "publishConfig": {
-        "access": "public"
+        "access": "public",
+        "tag": "rc"
     },
     "exports": {
         ".": {

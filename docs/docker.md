@@ -111,7 +111,6 @@ After three unhealthy checks it asks `getReadiness()` which check fails:
 - The server opens a new node connection only when the old one closes. Where `NIGHTGATE_NODE_URL` names several nodes behind one address, a connection to a node that stands is kept and the `node` check keeps failing. Restart the container by hand, or name one node.
 - `NIGHTGATE_CONTAINER` names the container, default `odatano-nightgate`. `NIGHTGATE_WATCHDOG_LOG` sets the log file, default `watchdog.log` next to the script. `NIGHTGATE_WATCHDOG_STATE_DIR` sets the directory of its counters, default `/run`.
 - `NIGHTGATE_HOST_GUARD` names a command that can veto a restart, for example while the host itself stalls. It exits with a status other than 0 and prints the reason, which goes into the log. Unset, nothing vetoes. Variables for the script go in front of the command in the cron line.
-- The script needs a server of version 0.47.12 or later. An earlier server reports a stalled crawler as a failing `node` check, which this script does not restart.
 
 ## Notes
 

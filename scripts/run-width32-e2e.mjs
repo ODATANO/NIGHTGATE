@@ -1,6 +1,6 @@
 // Checks the 32-slot attestation vault live: deploy, document proofs, sponsored txbuilder batches and predicate checks.
 // Run: npm run width32:e2e against `npm run serve`
-// Env: NIGHTGATE_URL, LACE_VIEWING_KEY, LACE_MNEMONIC.
+// Env: NIGHTGATE_URL, NIGHTGATE_NETWORK, LACE_VIEWING_KEY, LACE_MNEMONIC.
 
 import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
@@ -22,16 +22,8 @@ const { prepareAttest, prepareAnchorContentRoot, prepareProveFieldsDiffer } =
     await import(pathToFileURL(path.join(repoRoot, 'src/browser/index.mjs')).href);
 const artifact = await import(pathToFileURL(path.join(MANAGED, 'contract', 'index.js')).href);
 const ContractClass = artifact.Contract ?? artifact.default;
-const cfgMod = await import(pathToFileURL(path.join(repoRoot, 'srv/utils/nightgate-config.js')).href);
 
 const NETWORK = process.env.NIGHTGATE_NETWORK || 'preview';
-const IHTTP = process.env.NIGHTGATE_INDEXER_HTTP_URL || cfgMod.DEFAULT_INDEXER_URLS?.[NETWORK]?.http;
-const IWS = process.env.NIGHTGATE_INDEXER_WS_URL
-    || (process.env.NIGHTGATE_INDEXER_HTTP_URL && cfgMod.deriveIndexerWsUrl
-        ? cfgMod.deriveIndexerWsUrl(process.env.NIGHTGATE_INDEXER_HTTP_URL)
-        : cfgMod.DEFAULT_INDEXER_URLS?.[NETWORK]?.ws);
-const NODE = process.env.NIGHTGATE_NODE_URL || cfgMod.DEFAULT_NODE_URLS?.[NETWORK];
-if (!IHTTP || !NODE) { console.error(`no indexer or node URL for network ${NETWORK}: set NIGHTGATE_INDEXER_HTTP_URL and NIGHTGATE_NODE_URL`); process.exit(2); }
 
 const ng = connect({ baseUrl: BASE, timeoutMs: 60 * 60 * 1000, ...loginOptions() });
 
@@ -119,7 +111,7 @@ const PROOF_URL = process.env.NIGHTGATE_PROOF_SERVER_URL;
 const E2E_PROVING = process.env.NIGHTGATE_E2E_PROVING === 'wasm' ? 'wasm' : (PROOF_URL ? 'server' : 'wasm');
 const b = await createTxBuilder({
     seedHex: randomBytes(64).toString('hex'), networkId: NETWORK,
-    indexerHttpUrl: IHTTP, indexerWsUrl: IWS, nodeUrl: NODE,
+    api: ng, walletSync: false,
     zkConfigBaseUrl: `${BASE}/zk-config/attestation-vault-32`,
     contractClass: ContractClass, contractName: 'attestation-vault-32',
     cacheDir: MANAGED,
